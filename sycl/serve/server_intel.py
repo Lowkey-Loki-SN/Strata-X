@@ -17,6 +17,7 @@ upstream merges stay clean); this wrapper adds, at run time:
 from __future__ import annotations
 
 import collections
+import http.client
 import json
 import sys
 import time
@@ -55,15 +56,19 @@ def model_switcher(url: str, port, model, mode: str = "") -> dict:
         body = json.dumps({"mode": mode} if mode else {}).encode()
         req = urllib.request.Request(url, body, {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=10) as r:
-            res = json.load(r)
-        st = res.get("result", res)
-    except (OSError, ValueError) as e:
+            raw = r.read()
+    except (OSError, ValueError, http.client.HTTPException) as e:   # (ValueError, InvalidURL: a URL it cannot use)
         return {"enabled": True, "error": f"the model switcher did not answer ({e})"}
-    urls = st.get("urls") or {}
-    mine = {k: v for k, v in (st.get("choices") or {}).items()
-            if not urls or str(urllib.parse.urlsplit(str(urls.get(k, ""))).port) == str(port)}
-    return {"enabled": True, "mode": st.get("mode"), "up": st.get("up"), "starting": st.get("starting"),
-            "choices": mine, "model": model}
+    try:                                    # an answer that is not the object read here: an error, not a dropped
+        res = json.loads(raw)               # connection
+        st = res.get("result", res)
+        urls = st.get("urls") or {}
+        mine = {str(k): str(v) for k, v in (st.get("choices") or {}).items()     # (the menu shows them as text)
+                if not urls or str(urllib.parse.urlsplit(str(urls.get(k, ""))).port) == str(port)}
+        return {"enabled": True, "mode": st.get("mode"), "up": st.get("up"), "starting": st.get("starting"),
+                "choices": mine, "model": model}
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        return {"enabled": True, "error": "the model switcher's answer was not understood"}
 
 
 def install_switcher(argv):
@@ -119,9 +124,22 @@ def install_switcher(argv):
             def do_POST(self):
                 path = self.path.split("?")[0].rstrip("/")
                 if path == "/switcher":
-                    if not self._authorized():
+                    # as /load and /unload in serve/server.py: JSON from Strata's own page only - the swap stops this
+                    # server, and without an API key a page of any site could POST it as text/plain, which needs no
+                    # CORS preflight (the menu's own request is JSON from this page)
+                    if not self._authorized() or not self._own_page("the model can be switched"):
                         return
-                    req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                    try:
+                        req = json.loads(self._body() or b"{}")
+                    except S.BadBody as e:
+                        self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    except (ValueError, RecursionError):       # (nested past the decoder's depth too)
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": "the body is not JSON"}})
+                        return
+                    if not isinstance(req, dict):
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": "send a JSON object"}})
+                        return
                     self._json(200, model_switcher(url, port, svc.model, str(req.get("mode") or "")))
                     return
                 super().do_POST()
@@ -177,9 +195,9 @@ def install_logprobs():
 
     keys = Eng.sampling_keys
 
-    def sampling_keys(sampling):
+    def sampling_keys(sampling, *a, **kw):   # serve/server.py's arguments as they are (full_vocab since 2026-10-19)
         k = top_logprobs(sampling or {})
-        return keys(sampling) + (f" logprobs={k}" if k is not None else "")
+        return keys(sampling, *a, **kw) + (f" logprobs={k}" if k is not None else "")
     Eng.sampling_keys = staticmethod(sampling_keys)
 
     generate = Eng.generate
@@ -210,7 +228,9 @@ def install_logprobs():
         eng = svc.engine
         for c in chunks(svc, req, *a, **kw):
             lp = getattr(eng, "lp_lines", None)
-            if c and c.get("choices") and lp:
+            # the role-only chunk carries no token: it goes out right before the first data chunk (moex, upstream
+            # #2391's port), when the first tokens' lines are already queued - they belong to that data chunk
+            if c and c.get("choices") and lp and "role" not in (c["choices"][0].get("delta") or {}):
                 got = []
                 while lp:
                     t, line = lp.popleft()

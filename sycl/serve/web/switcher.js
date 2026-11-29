@@ -39,9 +39,22 @@
     try { from = (await (await fetch("health", {cache: "no-store"})).json()).model; } catch (e) { /* going down */ }
     switching = {from, t0: Date.now()};
     sel.disabled = true;
+    let refused = null;
     try {
-      await fetch("switcher", {method: "POST", headers: headers(true), body: JSON.stringify({mode})});
+      const r = await fetch("switcher", {method: "POST", headers: headers(true), body: JSON.stringify({mode})});
+      // refused by this server before the host was asked (400/401/403/415, with this server's JSON error): say why
+      // and wait for nothing.  Any other answer - a proxy's 502 while this server goes down for the swap, or the
+      // host's swapper slow to answer - can come from a swap under way: wait for it, as before
+      if (r.status >= 400 && r.status < 500) {
+        try { refused = (await r.json()).error.message || null; } catch (e) { /* not this server's answer */ }
+      }
     } catch (e) { /* this server may already be going down */ }
+    if (refused) {
+      switching = null;
+      toast("error", "Model not switched", refused, 8000);
+      load();
+      return;
+    }
     const wait = async () => {
       try {
         const h = await (await fetch("health", {cache: "no-store"})).json();

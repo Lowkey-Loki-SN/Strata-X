@@ -17,14 +17,16 @@ class ReferenceParser(OutputParser):
                 line, self.line = self.line + part, ""
                 s = line.lstrip()
                 if self.fence:
-                    if s.startswith(self.fence * 3):
+                    if len(s) - len(s.lstrip(self.fence[0])) >= len(self.fence):   # upstream 209dcadb3: as many as opened it
                         self.fence = ""
                 elif s[:3] in ("```", "~~~") and (s[0] * 3) not in s[3:]:
-                    self.fence = s[0]
+                    self.fence = s[0] * (len(s) - len(s.lstrip(s[0])))
                 elif not s:
                     self.ticks = 0
-                else:
-                    self.ticks += line.count("`")
+                elif self.ticks % 2:                                               # upstream 05e60735e: a span opened at a
+                    self.ticks = (self.ticks + line.count("`")) % 2                # line's end goes on until closed
+                else:                                                              # ... any other unpaired backtick is not carried
+                    self.ticks = 1 if line.count("`") % 2 and line[line.rfind("`") + 1:].strip()[:1] in ("", "<") else 0
             else:
                 self.line += part
         return text
@@ -39,7 +41,7 @@ class TrackTests(unittest.TestCase):
 
     def test_fragment_state_from_varied_initial_states(self):
         fragments = ("", "a", "é🙂", "`", "``", "```", "~~~", "\r", "\n", "\r\n",
-                     "\n\n", "  ```python\n", "```quoted```\n", "~\ntext", "\t\nrest")
+                     "\n\n", "  ```python\n", "````md\n", "```quoted```\n", "say `<b>\n", "~\ntext", "\t\nrest")
         for fence, line, ticks, text in itertools.product(("", "`", "~"),
                                                          ("", "  ", "``", "code `"),
                                                          (0, 1, 2, 3), fragments):

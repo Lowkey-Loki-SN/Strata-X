@@ -437,7 +437,13 @@ The GPU phases (P3, P4's KLD on the engine, P6) need the user's server stopped; 
     +- 0.002018 against the default path's 0.062521 +- 0.002023, median 0.00668 / 0.00680, the same top 93.26 / 93.31%, PPL
     3.1750 / 3.1791 - inside noise. The 24K read 47.9 / 47.8 -> 44.6 s; with it split 22 beats 23 (42.5 against 43.7 /
     43.5 s; the DSA layers stay three a GPU). Through the server (the run config): decode 32.8 tok/s, the 2,663-token read
-    381.8 tok/s (328.5-334.1 before), 20,582 tokens 591.0 (495.5-499.3); the 8 API checks PASS.
+    381.8 tok/s (328.5-334.1 before), 20,582 tokens 591.0 (495.5-499.3); the 8 API checks PASS. Since 2026-11-28 a NaN in x
+    keeps a NaN hi part, so its products are NaN as on the SGEMM path: the split's rounding read CUDA's NaN 0x7FFFFFFF as -0
+    (65,536 of the 16,777,214 NaN patterns came out as zeros, 65,536 as infinities). A non-finite hi part's mid and lo are
+    set outright (the bits these inputs always had on CUDA); every other input's three parts are as they were on CUDA -
+    the kernel itself over all 2^32 patterns on the GPU against the previous arithmetic
+    (moex/tools/ernie55/ernie_kernels_check), and x_kernels_parity's split3 test (300,000 chosen and random inputs). The
+    indexer's FP8 rounding (keys and queries) still reads a NaN as a number: DSV41_BACKLOG #154.
   - The FP8 warp GEMV against its read pattern (fp8_pattern_bench): the pattern alone reads at 670-705 GB/s on the big
     shapes, the kernel at 470-560. Three exact variants (the next step's loads issued first; deeper unrolls; E4M3 -> FP16 by
     moving bits, exact for every code, then widened and scaled) are bit for bit the kernel's and inside the bench's spread;

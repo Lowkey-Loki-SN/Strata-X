@@ -49,7 +49,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -392,6 +392,61 @@ def engine_frozen(base: tuple[float, int], now: tuple[float, int]) -> bool:
 VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
 VISION_ENCODE_S = _timeout_env("STRATA_VISION_ENCODE_S", 300.0)
 ENGINE_READY_S = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
+# upstream #7060 (89ef8456a): ENGINE_READY_S is how long a start may go WITHOUT A SIGN OF LIFE, not how long it may take in
+# all - a model read from a slow drive (this fork's drive in its slow state after a power-on, or a cold DeepSeek-V4.1 start)
+# can need longer.  A sign of life is a new line in the engine's log or more bytes read from disk by the engine process; each
+# moves the deadline to ENGINE_READY_S after it.  The whole start ends at READY_CEILING_S (or four windows, the longer) after
+# it began, whatever it does.
+READY_CEILING_S = 7200.0
+READY_POLL_S = 5.0
+
+
+class ReadyDeadline:
+    """The READY deadline of an engine start: `window_s` after the start, moved to `window_s` after the latest sign of life.
+    `probe()` returns counters that only grow while the engine works (log size, bytes read); any one growing is a sign of
+    life.  A probe that fails (psutil missing, the process gone) shows no sign: the deadline stays where it is, as before."""
+
+    def __init__(self, window_s: float, probe, now=time.monotonic, ceiling_s: float = READY_CEILING_S):
+        self.window = float(window_s)
+        self.probe, self.now = probe, now
+        self.start = now()
+        self.deadline = self.start + self.window
+        self.hard = self.start + max(float(ceiling_s), 4.0 * self.window)
+        self.moved = False
+        self.seen = self._look()
+
+    def _look(self):
+        try:
+            return tuple(self.probe())
+        except Exception:  # noqa: BLE001 - a probe that cannot be read is no sign of life
+            return None
+
+    def left(self) -> float:
+        """Seconds until the deadline now (<= 0: it has passed), after looking for a sign of life."""
+        t = self.now()
+        cur = self._look()
+        if cur is not None:
+            if self.seen is not None and any(c > s for c, s in zip(cur, self.seen)):
+                later = min(t + self.window, self.hard)
+                if later > self.deadline:
+                    self.deadline, self.moved = later, True
+            self.seen = cur
+        return self.deadline - t
+
+    def elapsed(self) -> float:
+        return self.now() - self.start
+
+
+# upstream #4759 (99b1b27b1): a peer that stalls must give its handler thread and the engine's turn back.  Every socket
+# operation of a connection is bounded by this: one read that gets nothing, or one write (a whole frame or body, sendall)
+# the client does not take in.  Waiting for the engine is no socket operation, and a client that reads at any normal speed
+# never reaches it - only a very slow link can, for one large frame.  0: unbounded, as before.
+PEER_STALL_S = _timeout_env("STRATA_PEER_STALL_S", 120.0)
+# upstream #4271 (c08fd2ec): a streaming client that stops reading (a hung process, a network that dropped) leaves the
+# thread writing to it blocked once the socket buffers are full - and that thread holds the engine's turn.  A stream write
+# (one frame) that cannot complete within this ends the request as a disconnect (the engine stopped, the turn given back).
+# 0: no limit, as before.
+STREAM_WRITE_TIMEOUT_S = _timeout_env("STRATA_STREAM_WRITE_TIMEOUT_S", 60.0)
 
 
 # ------------------------------------------------------------------------------------------------ engines
@@ -428,6 +483,18 @@ class MockEngine:
 
 class EngineDied(RuntimeError):
     """The engine process ended in the middle of a request (issue #27: on Linux, the out-of-memory killer)."""
+
+
+class EngineCutOff(EngineDied):
+    """upstream #6055, adapted: the engine ended a request it had accepted with "cancel" although neither the client nor
+    the request stopped it - a STOP from outside the request (the server closing the engine: a restart, an unload, its
+    own stop) or a signal the engine takes as QUIT (Ctrl+C and SIGTERM reach it directly).  The request failed - a 503,
+    or the stream's error event - where it used to end as a reply with the tokens so far and finish "length", which a
+    client cannot tell from a reply that ran out of tokens, so it did not send it again.  Also a write to an engine whose
+    stdin close() has closed (a ValueError that reached the client as a 400 "malformed request")."""
+
+
+CLOSED_UNDER = "the engine was being closed under this request (a restart, an unload or the server's stop)"
 
 
 class EngineStarting(RuntimeError):
@@ -668,6 +735,7 @@ class ConvCacheLog:
 
     def __init__(self):
         self.key, self.pos = None, 0
+        self.lock = threading.Lock()                    # polls come from several request / monitor threads at once
         self.reset()
 
     def reset(self):
@@ -675,7 +743,13 @@ class ConvCacheLog:
                       "last_tokens": None, "last_at": None}
 
     def poll(self, path, start) -> dict:
-        """The state after the log's new lines; `start` is where the engine's current run began in it."""
+        """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
+        time (upstream 3f6960f1): concurrent /metrics calls counted the same parks twice, or moved `pos` between the
+        size check and the read (a negative read length: ValueError)."""
+        with self.lock:
+            return self._poll(path, start)
+
+    def _poll(self, path, start) -> dict:
         if not path or start is None:
             return dict(self.state)
         if self.key != (path, start):                   # another start of the engine: its cache starts empty
@@ -826,22 +900,43 @@ class StrataEngine:
         pin = {}
         if cpus and hasattr(os, "sched_setaffinity"):    # replicas: this engine's own physical cores (serve/replicas.py)
             pin["preexec_fn"] = lambda: os.sched_setaffinity(0, cpus)
-        self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env, **pin)
-        contain(self.proc)                               # ends with the server, however it ends (Windows)
+        try:
+            self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env,
+                              **pin)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            # upstream #2496: nothing started (missing, not executable, mid-rebuild; a failed CPU pinning; a NUL byte):
+            # the narrator stops, the log handle goes back, and the request path answers a 503 with the reason - a bare
+            # OSError read as a client that left (no answer at all).  restart() does not try it again.
+            loading.set()
+            if log:
+                self.log.close()
+            err = EngineDied(f"the engine could not be started: {e}")
+            err.unstartable = True
+            raise err from e
+        proc = self.proc                                 # THIS start's process: a close() on another thread may clear
+        #                                                  self.proc meanwhile (upstream #4792)
+        # upstream b3c63386: one byte that is not UTF-8 in the engine's output ended the reader thread (a waiting request
+        # with it only at the silence watchdog); stdout only - stdin stays strict, so a path that cannot be written fails
+        # instead of reaching the engine changed
+        if hasattr(proc.stdout, "reconfigure"):           # (a real pipe always; a test's stand-in may not)
+            proc.stdout.reconfigure(errors="replace")
+        contain(proc)                                    # ends with the server, however it ends (Windows)
         # the READY read has a timeout (#1317): the lines come from a thread, up to READY, so the rest of the stream
         # stays for _pump (one reader at a time)
         ready_q: queue.Queue = queue.Queue()
-        threading.Thread(target=self._ready_pump, args=(self.proc, ready_q), daemon=True).start()
-        ready_deadline = None if ENGINE_READY_S is None else time.monotonic() + ENGINE_READY_S
+        threading.Thread(target=self._ready_pump, args=(proc, ready_q), daemon=True).start()
+        ready_window = ENGINE_READY_S                    # (read once for this start)
+        ready_deadline = None if ready_window is None else ReadyDeadline(ready_window, self._ready_signs,
+                                                                         ceiling_s=READY_CEILING_S)
         timed_out = False
         while True:
-            left = None if ready_deadline is None else ready_deadline - time.monotonic()
+            left = None if ready_deadline is None else ready_deadline.left()
             if left is not None and left <= 0:
                 timed_out = True
                 break
             try:
-                line = ready_q.get(timeout=left)
+                line = ready_q.get(timeout=None if left is None else min(left, READY_POLL_S))   # look again every 5 s
             except queue.Empty:
                 continue
             if line is None:
@@ -859,23 +954,43 @@ class StrataEngine:
         if self.max_context <= 0:
             if timed_out:                               # still loading, or hung: end it, so the turn is not held for good
                 try:
-                    self.proc.kill()
+                    proc.kill()
                 except OSError:
                     pass
-            try:                                        # its pipes and our handle on its log (the log stays)
-                self.proc.wait(timeout=5)
-                self.proc.stdin.close()
-                self.proc.stdout.close()
-                if log:
-                    self.log.close()
-            except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:           # its output ended but it still runs (or the kill is slow): end it
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            except OSError:
                 pass
-            why = (f"the engine did not report READY within {ENGINE_READY_S:.0f} s" if timed_out else
+            # its stdin and our handle on its log (the log stays) whatever the wait did; its stdout only once it has ended -
+            # the ready pump may still be blocked reading it, and a close then waits on that read for as long as it lives
+            for handle in (proc.stdin, self.log if log else None, proc.stdout if proc.poll() is not None else None):
+                try:
+                    if handle is not None:
+                        handle.close()
+                except OSError:
+                    pass
+            why = (f"the engine did not report READY within {ready_window:.0f} s" if timed_out else
                    "the engine exited before it was ready")
+            if timed_out:                               # upstream #7060: counted from the last sign of life
+                if ready_deadline.moved:
+                    why += f" of its last sign of life (it ran {ready_deadline.elapsed():.0f} s in all)"
+                why += ("; STRATA_ENGINE_READY_S (seconds, 0 = no limit) sets how long a start may stay without a sign of "
+                        "life (a new line in its log, a read from disk)")
             # EngineDied, not bare RuntimeError: a request waiting on this load must end with a 503
             # through the request path's handler - a RuntimeError there left the turn with no answer (#1527)
-            raise EngineDied(why + (f" (see {log})" if log else "") +
+            err = EngineDied(why + (f" (see {log})" if log else "") +
                              start_failure_hint(log, log_start) + start_log_tail(log, log_start))
+            # a start still working when it reached the ceiling is not tried again by restart(): it would read the same
+            # slow drive again, each try up to READY_CEILING_S; a start that went quiet before (a hang after loading)
+            # and one that exited before READY are tried again, as before
+            err.ready_ceiling = timed_out and ready_deadline.deadline >= ready_deadline.hard
+            raise err
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
@@ -1019,6 +1134,23 @@ class StrataEngine:
 
     RESTART_RETRY_S = 15.0   # between the tries of restart(): a dying engine's VRAM may take a while to come back
 
+    def _ready_signs(self) -> tuple[int, int]:
+        """upstream #7060: (the size of the engine's log, the bytes this engine process has read from disk) - both only
+        grow while a start works, so a start that is slow but moving is not ended by the READY deadline.  A part that
+        cannot be read counts as 0 (no log with "diagnostics": false; psutil missing: the log alone)."""
+        size = read = 0
+        if self.log_path:
+            try:
+                size = os.path.getsize(self.log_path)
+            except OSError:
+                pass
+        try:
+            import psutil
+            read = psutil.Process(self.proc.pid).io_counters().read_bytes
+        except Exception:  # noqa: BLE001 - psutil missing, the process gone, no permission
+            pass
+        return size, read
+
     @staticmethod
     def _ready_pump(proc, out: queue.Queue) -> None:
         """The engine's first lines up to READY, for a read that can time out; None when its output closed first."""
@@ -1052,12 +1184,14 @@ class StrataEngine:
                 try:
                     self.__init__(*self.spawn)
                     break
-                except RuntimeError:
-                    try:
-                        self.proc.wait(timeout=60)
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
-                    if i == tries - 1:
+                except RuntimeError as e:
+                    proc = self.proc                    # None when the program could not be started at all
+                    if proc is not None:
+                        try:
+                            proc.wait(timeout=60)
+                        except (subprocess.TimeoutExpired, OSError):
+                            pass
+                    if i == tries - 1 or getattr(e, "ready_ceiling", False) or getattr(e, "unstartable", False):
                         raise
                     print(f"[strata] the engine did not start (try {i + 1} of {tries}); again in "
                           f"{self.RESTART_RETRY_S:g} s", flush=True)
@@ -1094,8 +1228,13 @@ class StrataEngine:
         with the engine's reason (e.g. it was not started with --vram-elastic), EngineDied when it ended."""
         if not self.alive():
             raise EngineDied("the engine is not running")
-        self.proc.stdin.write("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}") + "\n")
-        self.proc.stdin.flush()
+        try:
+            self.proc.stdin.write("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}") + "\n")
+            self.proc.stdin.flush()
+        except (ValueError, AttributeError):             # close() closed its stdin, or took the process
+            raise EngineCutOff(CLOSED_UNDER) from None
+        except OSError:
+            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         deadline = time.time() + timeout
         while True:
             try:
@@ -1264,7 +1403,9 @@ class StrataEngine:
             with self.wlock:
                 self.proc.stdin.write(text + "\n")
                 self.proc.stdin.flush()
-        except (OSError, AttributeError):                # the pipe is gone (or a restart's close() took the process):
+        except (ValueError, AttributeError):             # close() closed its stdin, or took the process (upstream #6055:
+            raise EngineCutOff(CLOSED_UNDER) from None   # a ValueError reached the client as a 400 "malformed")
+        except OSError:                                  # the pipe is gone: the engine ended
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
 
     def _control(self, cancel, on_token, stop_when=None):
@@ -1929,9 +2070,12 @@ class StrataEngine:
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, self.full_vocab)} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, self.full_vocab)}"
+        line = f"{head} {','.join(map(str, ids))}\n"
         try:
-            self.proc.stdin.write(f"{head} {','.join(map(str, ids))}\n")
+            self.proc.stdin.write(line)
             self.proc.stdin.flush()
+        except (ValueError, AttributeError):             # close() closed its stdin, or took the process
+            raise EngineCutOff(CLOSED_UNDER) from None
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         done = False
@@ -2013,6 +2157,11 @@ class StrataEngine:
                     done = True
                     if self.last.get("finish") == "nonfinite":   # #879
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                    if self.last.get("finish") == "cancel" and not cancel.is_set():
+                        # this request sends its STOP only in the finally below, after a DONE read here: the cancel
+                        # came from outside it (upstream #6055)
+                        raise EngineCutOff("the engine ended this request before it finished: it was stopped from "
+                                           "outside the request (the server closing it, or a signal)")
                     return
                 elif line.startswith("ERR"):
                     done = True
@@ -2023,7 +2172,7 @@ class StrataEngine:
                     try:
                         self.proc.stdin.write("STOP\n")
                         self.proc.stdin.flush()
-                    except OSError:
+                    except (OSError, ValueError, AttributeError):   # gone, or close() closed its stdin: nothing to stop
                         pass
                 # #481: never an untimed wait here - it holds the request FIFO, and an engine that lost step never
                 # answers.  An engine that honours STOP gets the current allowance in all (a STOP during a prompt
@@ -2115,6 +2264,8 @@ class StrataEngine:
         try:
             self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
             self.proc.stdin.flush()
+        except (ValueError, AttributeError):             # close() closed its stdin, or took the process
+            raise EngineCutOff(CLOSED_UNDER) from None
         except OSError:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         silence = float(self.silence_s or 0)
@@ -2389,6 +2540,8 @@ class Vision:
         self.proc = popen("the image encoder", args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1, env=env,
                           cwd=self.dir)
+        if hasattr(self.proc.stdout, "reconfigure"):      # upstream b3c63386, as the engine's (stdout only; a
+            self.proc.stdout.reconfigure(errors="replace")   # test's stand-in may have none)
         contain(self.proc)
         self._since = since
         self._await_ready(early)
@@ -3996,8 +4149,9 @@ class Service:
                     Path(self.shared_path).write_text(json.dumps(self.shared, indent=1), encoding="utf-8")
                 else:
                     Path(self.shared_path).unlink(missing_ok=True)
-            except OSError as e:
-                print(f"[strata] could not save the shared settings: {e}", flush=True)
+            except OSError as e:                        # (the file's name only: an OSError's text has the path)
+                print(f"[strata] could not save the shared settings to {Path(self.shared_path).name}: "
+                      f"{e.strerror or type(e).__name__}", flush=True)
         return self.shared
 
     def chat_defaults(self) -> dict:
@@ -4696,6 +4850,7 @@ class Service:
                 budget = max(1, max_new - reserve)
         parser = self.new_parser(thinking, tools)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
+        history_entry = None                            # this request's /metrics history row, once it is written
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
         stop_list = stop_strings(sampling)
@@ -4947,7 +5102,10 @@ class Service:
                             nonfinite = True
                         except EngineDied as e:
                             finish = "error"
-                            self._say_died(e)
+                            if isinstance(e, EngineCutOff):    # the engine was stopped, not dead: no death note
+                                print(f"[strata] {e}.", flush=True)
+                            else:
+                                self._say_died(e)
                             raise
                         except ValueError as e:             # the engine's ERR line (it may have ended after it)
                             finish = "error"
@@ -5110,7 +5268,7 @@ class Service:
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
                             seen = prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read
-                            self.history.append({
+                            self.history.append(history_entry := {
                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
                                 if loaded else None,
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
@@ -5196,6 +5354,15 @@ class Service:
                 "reasoning_recoveries": recovery_count}
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
+            if finish == "length":
+                # upstream #4035 (6c8b0ddee): the stop string was found and cut from the answer, so the answer ended at
+                # it - "stop", not the token cap that fell on the same token (the parser holds a trailing newline until
+                # the reply ends, so such a stop is found only after the token loop set "length"; the Anthropic route
+                # already says stop_sequence)
+                done["finish"] = "stop"
+                if history_entry is not None:           # (moex) the Monitor's history row says what the client got;
+                    with self.status_lock:              # the "done:" log line keeps the token loop's own end
+                        history_entry["finish"] = "stop"
         yield "done", done
 
 
@@ -5422,7 +5589,18 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
-    yield chunk({"role": "assistant", "content": ""})
+    # upstream #2391 / #4758 (f7734779b): the role-only chunk goes out right before the first data chunk, not before the
+    # prompt is read - a client that times the first data chunk (llama-benchy's TTFR) saw a prompt read of ~0 ms.  vLLM
+    # and llama.cpp send it with the engine's first output too.  The keep-alive comments are not data and go first.
+    opened = False
+
+    def first():
+        nonlocal opened
+        if opened:
+            return ()
+        opened = True
+        return (chunk({"role": "assistant", "content": ""}),)
+
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came (#211)
@@ -5431,33 +5609,42 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
             # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
             pp = prompt_progress(svc) if want_progress else None
+            if pp is not None:
+                yield from first()
             yield None if pp is None else {**chunk({}), "prompt_progress": pp}
         elif kind == "mcp":
+            yield from first()
             c = chunk({})
             c["strata_mcp"] = x
             yield c
         elif kind == "event":
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:
+                yield from first()
                 yield chunk({"reasoning_content": ev.text})
             elif ev.kind == "content" and ev.text:
+                yield from first()
                 yield chunk({"content": ev.text})
             elif ev.kind == "tool_start":
                 streamed[ev.call.id] = calls
                 calls += 1
+                yield from first()
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name, "arguments": ""}}]})
             elif ev.kind == "tool_args":
+                yield from first()
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
             elif ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
             elif ev.kind == "tool_call":
+                yield from first()
                 yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name,
                                                           "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
                 calls += 1
         else:
             # a streamed call without its final tool_call is one the output ended inside: not "tool_calls" (#211)
+            yield from first()                     # an empty answer still opens with the role
             whole = calls and streamed.keys() <= finished
             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
@@ -5500,7 +5687,9 @@ def openai_collect(chunks) -> dict:
     calls = [by_index[i] for i in sorted(by_index)]
     if last["choices"][0]["finish_reason"] != "tool_calls":
         calls = [c for c in calls if _is_json(c["function"]["arguments"])]   # a call the output ended inside (#211)
-    msg = {"role": "assistant", "content": "".join(content) or None}
+    # upstream #5249 (47b5dcda1): null content only beside tool calls, as OpenAI sends it; a reply that ran out of tokens
+    # while thinking gets "", so strict clients and proxies that require a string do not fail on it
+    msg = {"role": "assistant", "content": "".join(content) or (None if calls else "")}
     if "".join(reasoning):
         msg["reasoning_content"] = "".join(reasoning)
     if calls:
@@ -5666,8 +5855,18 @@ class BadBody(Exception):
         self.status = status
 
 
+def anthropic_error_type(code: int, current) -> str:
+    """error.type on /v1/messages (upstream #4834), by the status rows of Anthropic's errors page
+    (platform.claude.com/docs/en/api/errors).  502 and 503 have no row and keep their type: a 503 must not read as
+    overloaded_error, which Claude Code treats as an overload."""
+    known = {401: "authentication_error", 403: "permission_error", 404: "not_found_error", 409: "conflict_error",
+             413: "request_too_large", 429: "rate_limit_error", 500: "api_error"}.get(code)
+    return known or ("invalid_request_error" if code < 500 else current or "api_error")
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
+        timeout = PEER_STALL_S                              # the connection's socket deadline (None: unbounded), set in setup()
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
 
         record = None                                       # #332: this request's monitor record, if kept
@@ -5961,6 +6160,15 @@ def make_handler(svc: Service):
             self.end_headers()
 
         def _json(self, code, obj, headers=None):
+            path = getattr(self, "path", "").split("?")[0].rstrip("/")
+            if code >= 400 and path in ("/v1/messages", "/v1/messages/count_tokens") and isinstance(obj, dict) \
+                    and isinstance(obj.get("error"), dict):
+                # upstream #4834 (25d88c4a5): Anthropic's error shape - @ai-sdk/anthropic drops the message of a body
+                # without the top-level type and shows "Bad Request"
+                request_id = "req_" + (self.record["id"] if self.record is not None else uuid.uuid4().hex[:12])
+                error = {**obj["error"], "type": anthropic_error_type(code, obj["error"].get("type"))}
+                obj = {"type": "error", **obj, "error": error, "request_id": request_id}
+                headers = {**(headers or {}), "request-id": request_id}
             if self.record is not None:
                 with svc.status_lock:
                     self.record["http_status"] = code
@@ -6095,11 +6303,17 @@ def make_handler(svc: Service):
                 for k in ("started", "first_token"):
                     s.pop(k, None)
                 self._json(200, s)
-            elif path in ("/v1/models", "/models"):
+            elif path in ("/v1/models", "/models") or path.startswith(("/v1/models/", "/models/")):
                 if self._authorized():
                     loaded = svc.loaded()
-                    model = {"id": svc.model, "object": "model", "status": {"value": "loaded"},
-                             "meta": {"n_ctx": svc.reported_ctx()},
+                    ctx = svc.reported_ctx()
+                    # upstream #1882 / #6675 (dd6da3a9d, 6bd3485da): the context size under the names other APIs use
+                    # too (vLLM's max_model_len, OpenRouter's context_length), so a client that sizes its window from
+                    # /v1/models reads it; created and owned_by, which OpenAI's model object has
+                    model = {"id": svc.model, "object": "model", "created": int(getattr(svc, "started_at", 0) or time.time()),
+                             "owned_by": "strata",
+                             "status": {"value": "loaded"},
+                             "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx, "meta": {"n_ctx": ctx},
                              "architecture": {"input_modalities": ["text", "image"] if svc.vision is not None else ["text"],
                                               "output_modalities": ["text"]}}
                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
@@ -6108,7 +6322,19 @@ def make_handler(svc: Service):
                     if svc.aliases:                       # #297: the aliases, and each one listed under its own id
                         model["aliases"] = list(svc.aliases)
                     data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
-                    self._json(200, {"object": "list", "data": data if loaded else []})
+                    data = data if loaded else []
+                    if path in ("/v1/models", "/models"):
+                        self._json(200, {"object": "list", "data": data})
+                    else:                                 # upstream #5460 (23d94d00a): OpenAI's model retrieve
+                        head = "/v1/models/" if path.startswith("/v1/models/") else "/models/"
+                        asked = unquote(path[len(head):])
+                        item = next((m for m in data if m["id"] == asked), None)
+                        if item is None:
+                            self._json(404, {"error": {"message": f"The model '{asked}' does not exist",
+                                                       "type": "invalid_request_error", "param": "model",
+                                                       "code": "model_not_found"}})
+                        else:
+                            self._json(200, item)
             elif path == "/props":
                 if self._authorized():
                     self._props()
@@ -6177,10 +6403,14 @@ def make_handler(svc: Service):
                 try:
                     svc.load()
                     self._json(200, {"status": "loaded"})
-                except GpuBusy as e:
+                except (GpuBusy, EngineStarting) as e:
                     ra = getattr(e, "retry_after", None)
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}},
                                headers={"Retry-After": int(ra)} if ra else None)
+                except EngineDied as e:                      # upstream #2497: a program that cannot start (or died at
+                    self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # READY) is a 503 with
+                except EngineStuck as e:                     # the reason, as on the request routes - not a dropped
+                    self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # connection
                 return
             try:
                 req = json.loads(self._body() or b"{}")
@@ -6285,9 +6515,20 @@ def make_handler(svc: Service):
 
             except ClientGone:                               # #1999: the client left while the request was prepared
                 self._note(outcome="disconnected")
-            except OSError:
+            except (ConnectionError, TimeoutError):          # the client's connection (upstream #4757: these only)
                 self._note(outcome="disconnected")
                 raise                                        # as before #332: the server's own handling
+            except BadBody:
+                raise                                        # do_POST answers it (400 / 413)
+            except Exception as e:                           # upstream #4757: an unexpected error (a full disk while the
+                if getattr(self, "answer_started", False):   # pictures are written, a bug) is a 500 with its reason, not
+                    raise                                    # a dropped connection - unless the answer began
+                import traceback
+                print(f"[strata] 500 internal error ({type(e).__name__}: {e}):\n" + traceback.format_exc(), flush=True)
+                message = f"internal server error ({type(e).__name__}: {e})"
+                self._note(error={"type": "server_error", "message": message})
+                self._json(500, responses_error_body(message, "server_error") if path == "/v1/responses"
+                           else {"error": {"type": "server_error", "message": message}})
             finally:
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
                 if self.watch_done is not None:
@@ -6469,6 +6710,14 @@ def make_handler(svc: Service):
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
             self._cors()
             self.end_headers()
+            # upstream #4271: a stuck write ends as OSError - a disconnect, the engine stopped - and the connection's own
+            # PEER_STALL_S stays the bound when it is the shorter one (self.timeout: PEER_STALL_S when the class was made)
+            limits = [x for x in (STREAM_WRITE_TIMEOUT_S, self.timeout) if x]
+            if limits:
+                try:
+                    self.connection.settimeout(min(limits))
+                except OSError:
+                    pass
 
         def _capture(self, items, api):
             """Retain bounded input/output for the monitor without changing the API response (the items as they
@@ -6555,10 +6804,23 @@ def make_handler(svc: Service):
                 return self._json(200, openai_collect(chunks))
             if not early:
                 self._sse()
+            # upstream #2870 / #5448 (517e0baa5): OpenAI's streaming contract - with "stream_options": {"include_usage":
+            # true} the usage rides in its own last chunk, "choices": [] (LiteLLM and the AI SDK read it there and
+            # counted 0 tokens, or recounted too low, from a usage on the finish_reason chunk).  Without the option the
+            # chunk is unchanged.  A value that is not an object is ignored: an exception here, after the headers are
+            # out, would end the stream with an empty 200.
+            stream_options = req.get("stream_options")
+            split_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
             try:
                 for c in chunks:
                     if c is None:
                         self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                    elif split_usage and c.get("usage") is not None:
+                        head = {k: v for k, v in c.items() if k != "usage"}
+                        tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
+                                "choices": [], "usage": c["usage"]}
+                        for part in (head, tail):
+                            self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
                     else:
                         self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
@@ -6568,17 +6830,37 @@ def make_handler(svc: Service):
                 cancel.set()                                 # client went away: stop the engine
                 chunks.close()
             except EngineDied as e:                          # mid-stream: say so, then end the stream properly
-                err = {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}}
-                self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self._chat_failed(f"{e}; the next request restarts it")
             except StructuredOutputError as e:
-                err = {"error": {"type": "structured_output_failed", "code": "structured_output_failed", "message": str(e)}}
-                self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
             except ValueError as e:                          # the engine's ERR after the stream started: the
-                err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
-                self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self._chat_failed(str(e))                    # headers are sent, so no 400 now
+            # upstream #4829 (cf0743747): any other error after the 200 is the API's own last frame - _post's handler
+            # would write a second HTTP response into the stream's body, and anything it does not catch ended the
+            # stream with no [DONE] and no error, which a client may take for a whole answer
+            except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
+                self._chat_failed(str(e))
+            except ClientGone:
+                raise
+            except Exception:
+                self._chat_failed(self._stream_crashed())
+
+        def _stream_crashed(self):
+            """An unexpected error in a started stream: the traceback for the log, a plain sentence for the client."""
+            import traceback
+            print("[strata] error in a started stream:\n" + traceback.format_exc(), flush=True)
+            return "the server failed while answering; the server's log has the details"
+
+        def _chat_failed(self, message, kind="server_error", code=None):
+            """A chat stream that cannot finish (upstream #4829, #5633): the error object, then [DONE]; a write the client
+            cannot take is a disconnect."""
+            error = {"type": kind, **({"code": code} if code else {}), "message": message}
+            self._note(error=error)
+            try:
+                self.wfile.write(b"data: " + json.dumps({"error": error}).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.flush()
+            except OSError:
+                self._note(outcome="disconnected")
 
         def _responses_ready(self, req, events):
             """Send a finished Responses result that did not run on the engine."""
@@ -6626,11 +6908,23 @@ def make_handler(svc: Service):
             def events():
                 yield from asm.start()
                 done = None
+                # upstream #7132 (e83de74d7): a custom tool's input (Codex's apply_patch) is held by the assembler until
+                # the call ends, while the token loop counts its tool_args events as output, so its own ping never
+                # fires: nothing went out for the whole call, and a client or proxy that cuts an idle stream ended a
+                # healthy request.  A keep-alive when nothing has gone out for KEEPALIVE_S.
+                quiet = time.monotonic()
                 for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel):
                     if kind == "ping":
+                        quiet = time.monotonic()
                         yield None
                     elif kind == "event":
-                        yield from asm.feed(x)
+                        out = asm.feed(x)
+                        if out:
+                            quiet = time.monotonic()
+                            yield from out
+                        elif time.monotonic() - quiet >= KEEPALIVE_S:
+                            quiet = time.monotonic()
+                            yield None
                     elif kind == "done":
                         done = x
                 if done is not None and done["finish"] != "cancel" and not cancel.is_set():
@@ -6682,6 +6976,12 @@ def make_handler(svc: Service):
                 self._responses_failed(asm, str(e), "structured_output_failed", send)
             except ValueError as e:                          # the engine's ERR after the stream started
                 self._responses_failed(asm, str(e), "server_error", send)
+            except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # upstream #4829: as the chat stream's
+                self._responses_failed(asm, str(e), "server_error", send)
+            except ClientGone:
+                raise
+            except Exception:
+                self._responses_failed(asm, self._stream_crashed(), "server_error", send)
 
         def _responses_failed(self, asm, message, code, send):
             e = asm.failed(message, code)
@@ -6805,13 +7105,25 @@ def make_handler(svc: Service):
                 cancel.set()
                 events.close()
             except EngineDied as e:                          # mid-stream: Anthropic's error event
-                err = {"type": "error", "error": {"type": "api_error", "message": f"{e}; the next request restarts it"}}
-                self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._anthropic_failed(f"{e}; the next request restarts it", "api_error")
             except ValueError as e:                          # the engine's ERR after the stream started
-                err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-                self._note(error=err["error"])
+                self._anthropic_failed(str(e), "api_error")
+            except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # upstream #4829: as the chat stream's
+                self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
+            except ClientGone:
+                raise
+            except Exception:
+                self._anthropic_failed(self._stream_crashed(), "api_error")
+
+        def _anthropic_failed(self, message, kind):
+            """An Anthropic stream that cannot finish: its error event; a write the client cannot take is a disconnect."""
+            err = {"type": "error", "error": {"type": kind, "message": message}}
+            self._note(error=err["error"])
+            try:
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self.wfile.flush()
+            except OSError:
+                self._note(outcome="disconnected")
 
     return Handler
 
@@ -7113,6 +7425,37 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
 
 SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
                "experimental_speed_projection")
+
+
+def load_shared_settings(path, warn=print) -> dict:
+    """The Chat settings kept next to a config between starts, read so that one bad key cannot erase the others
+    (upstream #4933 / #4934, c79654b6a).
+
+    The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong.  At start
+    nobody is: the old code called the same reader and caught its ValueError with `svc.shared = {}`, so one unknown key
+    - a typo, a key from a newer version - dropped every other setting in the file, reasoning_effort included, without a
+    word in the log.  A file that cannot be read, or is not a JSON object, is still ignored as a whole (and says so); in
+    one that is, each key the server does not take is named on one line and skipped, and the others apply."""
+    name = Path(path).name          # (the file's name only: a server log is shared, its folder can name the user)
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}                   # no file yet: the normal case on a first start, nothing to report
+    except (OSError, ValueError) as e:
+        why = (e.strerror or type(e).__name__) if isinstance(e, OSError) else str(e)   # an OSError's text has the path
+        warn(f"[strata] the Chat settings in {name} are ignored ({why}); other apps use their own settings")
+        return {}
+    if not isinstance(doc, dict):
+        warn(f"[strata] the Chat settings in {name} are ignored (a JSON object was expected, found "
+             f"{type(doc).__name__}); other apps use their own settings")
+        return {}
+    out = {}
+    for key, value in doc.items():
+        try:
+            out.update(clean_shared_defaults({key: value}))
+        except ValueError as e:
+            warn(f"[strata] one Chat setting in {name} is skipped ({e}); the others still apply")
+    return out
 
 
 def clean_shared_defaults(d) -> dict:
@@ -7665,13 +8008,10 @@ def main() -> int:
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
-        try:
-            svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")))
-            if svc.shared:
-                print("[strata] other apps use the Chat settings: " +
-                      ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
-        except (OSError, ValueError):
-            svc.shared = {}
+        svc.shared = load_shared_settings(svc.shared_path)      # upstream #4933: one bad key no longer clears the rest
+        if svc.shared:
+            print("[strata] other apps use the Chat settings: " +
+                  ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
     if hub is not None:
         import atexit
         svc.mcp = hub

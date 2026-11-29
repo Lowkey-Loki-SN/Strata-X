@@ -1201,14 +1201,22 @@ class OutputParser:
                 self._line_blocks = None
                 s = line.lstrip()
                 if self.fence:
-                    if s.startswith(self.fence * 3):
+                    # upstream 209dcadb3 (#4702): a fence is closed only by a line of at least as many of the same
+                    # character as opened it (CommonMark), so a ``` example inside a ```` block stays inside it
+                    if len(s) - len(s.lstrip(self.fence[0])) >= len(self.fence):
                         self.fence = ""
                 elif s[:3] in ("```", "~~~") and (s[0] * 3) not in s[3:]:
-                    self.fence = s[0]
+                    self.fence = s[0] * (len(s) - len(s.lstrip(s[0])))
                 elif not s:
                     self.ticks = 0
+                elif self.ticks % 2:
+                    self.ticks = (self.ticks + line.count("`")) % 2      # a span opened at a line's end goes on until closed
                 else:
-                    self.ticks += line.count("`")
+                    # upstream 05e60735e (#4923): an unmatched backtick followed by prose on its line ("Let me use
+                    # `run_commands to check.") is a stray mark, not a code span going on into the next line - carried, it
+                    # made every later <tool_call> in the paragraph read as quoted code; a span goes on only from a
+                    # backtick that ends its line or is followed by a tag ("Use `" and a line break, "Use `<tool_call>`")
+                    self.ticks = 1 if line.count("`") % 2 and line[line.rfind("`") + 1:].strip()[:1] in ("", "<") else 0
             else:
                 if part:
                     self._line_parts.append(part)

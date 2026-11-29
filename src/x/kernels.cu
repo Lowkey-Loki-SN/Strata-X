@@ -1,6 +1,7 @@
 // src/x/kernels.cu - moex: strata-x's decode kernels, first written for GLM-5.3-Flash.  See include/strata/x/kernels.hpp; the
 // arithmetic of each is moex/ref/glm_ref.cpp's (named per function), which matches llama.cpp op by op.
 #include "strata/x/kernels.hpp"
+#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/glu_act.hpp"
 
 #include <cuda_fp16.h>
@@ -2422,21 +2423,31 @@ __global__ void fp8_bf16_kernel(const uint8_t* __restrict__ src, const uint8_t* 
 }
 
 /// x as three BF16 parts, x = hi + mid + lo exactly: hi = bf16(x), mid = bf16(x - hi), lo = (x - hi) - mid (each difference
-/// exact in F32; the rest has at most 8 significant bits).  Planes of n: hi, mid, lo.  (Activations far from BF16's subnormals.)
-__device__ __forceinline__ uint32_t bf16_rn_bits(float v) {   // round to nearest even, finite values
-    const uint32_t u = __float_as_uint(v);
-    return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
-}
+/// exact in F32; the rest has at most 8 significant bits).  Planes of n: hi, mid, lo.  (Activations far from BF16's subnormals
+/// - below 2^-110 x's last bits fall under BF16's smallest step - and from its overflow: a finite |x| of about 3.40e38 or
+/// more, the bits 0x7F7F8000 up, rounds hi to an infinity.)  Each part is bf16_bits.hpp's bf16_from_f32.  A NaN gets a NaN
+/// hi part (quiet), so every product of it is NaN and goes on toward the logits' guard (the rounding without its NaN test
+/// read CUDA's NaN 0x7FFFFFFF as -0; ERNIE's indexer rounding still reads one as a number: DSV41_BACKLOG #154).  A
+/// non-finite hi part (x a NaN, an infinity, or finite past the overflow) gets mid and lo set outright, as an infinity and
+/// the inputs past the overflow always had them on CUDA (from its NaN of inf - inf, rounded): -0 and -0, past the overflow
+/// mid the other infinity (kept: the products there are NaN, as before).  So the rounding sees only finite differences, and
+/// every x but a NaN keeps the three parts it had on CUDA.
 __global__ void split3_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ p, size_t n) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
         const float v = x[i];
-        const uint32_t h = bf16_rn_bits(v);
-        const float r1 = __fsub_rn(v, __uint_as_float(h << 16));
-        const uint32_t m = bf16_rn_bits(r1);
-        const float r2 = __fsub_rn(r1, __uint_as_float(m << 16));
+        const uint32_t h = strata::kernels::bf16_from_f32(v);
+        uint32_t m = 0x8000u, l = 0x8000u;
+        if ((h & 0x7F80u) != 0x7F80u) {                                   // a finite hi part: the exact split
+            const float r1 = __fsub_rn(v, __uint_as_float(h << 16));
+            m = strata::kernels::bf16_from_f32(r1);
+            const float r2 = __fsub_rn(r1, __uint_as_float(m << 16));
+            l = strata::kernels::bf16_from_f32(r2);
+        } else if ((__float_as_uint(v) & 0x7F800000u) != 0x7F800000u) {
+            m = h ^ 0x8000u;                                  // finite x past the overflow: x - hi, the other infinity
+        }
         p[i] = (uint16_t) h;
         p[n + i] = (uint16_t) m;
-        p[2 * n + i] = (uint16_t) bf16_rn_bits(r2);
+        p[2 * n + i] = (uint16_t) l;
     }
 }
 

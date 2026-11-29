@@ -1642,6 +1642,67 @@ void bench_hc_v41() {
     cudaEventDestroy(b);
 }
 
+/// split3_bf16 (ERNIE-5.5's STRATA_X_TC3 prompt GEMMs), every class of input exactly, against a reference that shares no
+/// code with the kernel (the round-to-nearest-even written out here, not bf16_bits.hpp's): a finite x below BF16's overflow
+/// splits into the roundings of x, x - hi and that less mid - subnormals included - which sum back to x for 2^-110 <= |x|;
+/// a NaN - CUDA's 0x7FFFFFFF among them, which the rounding without a NaN test read as -0 - gets (a quiet NaN with x's sign
+/// and top bits, -0, -0); an infinity (inf, -0, -0); a finite x past the overflow (inf, the other inf, -0).  300,000 values
+/// from its own generator (the same in the full run and alone): the kernel's grid-stride loop takes a second pass (its launch
+/// has at most 1,024 blocks of 256).  moex/tools/ernie55/ernie_kernels_check runs it over all 2^32 bit patterns.
+void test_split3() {
+    auto rne = [](uint32_t u) { return (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16); };
+    auto bits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+    auto flt = [](uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; };
+    std::vector<uint32_t> in = {0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u, 0x3F808000u, 0x3F818000u,   // ties
+                                0x00000001u, 0x807FFFFFu, 0x00800000u, 0x08800000u, 0x88800001u, 0x08FFFFFFu,  // small
+                                0x7EFFFFFFu, 0xFF000001u, 0x3F80FFFFu, 0x7F7F7FFFu, 0xFF7F7FFFu,             // to the edge
+                                0x7F7F8000u, 0xFF7F8000u, 0x7F7FFFFFu, 0xFF7FFFFFu,                          // past it
+                                0x7F800000u, 0xFF800000u,                                                    // +-inf
+                                0x7FFFFFFFu, 0xFFFFFFFFu, 0x7FC00000u, 0x7F800001u, 0xFF800001u, 0x7FFF8000u, 0x7F808000u};
+    const size_t chosen = in.size();
+    std::mt19937 r(20261128);
+    std::uniform_int_distribution<uint32_t> d;
+    while (in.size() < 300000) {   // random finite values below the overflow, subnormals included
+        const uint32_t u = d(r);
+        if ((u & 0x7FFFFFFFu) < 0x7F7F8000u)
+            in.push_back(u);
+    }
+    std::vector<float> x(in.size());
+    for (size_t i = 0; i < in.size(); ++i)
+        x[i] = flt(in[i]);
+    const size_t n = x.size();
+    Dev<float> dx(x);
+    Dev<uint16_t> dp(3 * n);
+    g::split3_bf16(dx.p, dp.p, n, nullptr);
+    CK(cudaGetLastError());
+    const std::vector<uint16_t> p = dp.down();
+    int bad_finite = 0, bad_sum = 0, bad_past = 0, bad_inf = 0, bad_nan = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t u = in[i], a = u & 0x7FFFFFFFu, h = p[i], m = p[n + i], l = p[2 * n + i];
+        if (a > 0x7F800000u) {   // a quiet NaN with x's sign and top bits, mid and lo -0
+            bad_nan += h != ((u >> 16) | 0x40u) || m != 0x8000u || l != 0x8000u;
+        } else if (a == 0x7F800000u) {
+            bad_inf += h != (u >> 16) || m != 0x8000u || l != 0x8000u;
+        } else if (a >= 0x7F7F8000u) {
+            bad_past += h != ((u >> 16 & 0x8000u) | 0x7F80u) || m != (h ^ 0x8000u) || l != 0x8000u;
+        } else {
+            const uint16_t eh = rne(u);
+            const float r1 = x[i] - flt((uint32_t) eh << 16);
+            const uint16_t em = rne(bits(r1));
+            const uint16_t el = rne(bits(r1 - flt((uint32_t) em << 16)));
+            bad_finite += h != eh || m != em || l != el;
+            if (a >= 0x08800000u)   // 2^-110 up: the parts hold x's last bit
+                bad_sum += (double) flt(h << 16) + (double) flt(m << 16) + (double) flt(l << 16) != (double) x[i];
+        }
+    }
+    printf("split3_bf16: %zu inputs (%zu chosen): finite parts off %d, sums not exact %d, past the overflow off %d, "
+           "infinities off %d, NaNs off %d\n", n, chosen, bad_finite, bad_sum, bad_past, bad_inf, bad_nan);
+    if (bad_finite || bad_sum || bad_past || bad_inf || bad_nan) {
+        ++g_fail;
+        printf("FAIL split3_bf16\n");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1691,6 +1752,11 @@ int main() {
         printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (const char* only = std::getenv("STRATA_X_PARITY_ONLY"); only && std::string(only) == "split3") {
+        test_split3();
+        printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
+        return g_fail ? 1 : 0;
+    }
     test_generic();
     test_mhc();
     test_kda();
@@ -1706,6 +1772,7 @@ int main() {
     test_gqa_noncausal();
     test_q8_mma();
     test_gqa_shared();
+    test_split3();
     printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -177,6 +177,19 @@ def _extract_json(text: str) -> str:
     start = s.find("{")
     if start == -1:
         return s
+    # upstream #4755 (71a29f304): a reply that is a JSON array ([{...}, {...}] for an array schema) is the array, not the
+    # first object inside it
+    for i, ch in enumerate(s[:start]):
+        if ch != "[":
+            continue
+        if not s[i + 1:start].replace("[", "").strip():
+            return s[i:]
+        try:
+            value, end = json.JSONDecoder().raw_decode(s, i)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, list) and end > start:
+            return s[i:end]
     depth = 0
     in_str = False
     esc = False
@@ -218,7 +231,7 @@ def validated_json(text, validator, finish):
     try:
         value = json.loads(_extract_json(text), object_pairs_hook=pairs, parse_constant=constant)
         canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:      # (an array root nested past the decoder's depth too)
         raise StructuredOutputError(f"model did not return valid JSON: {exc}") from exc
     try:
         error = next(validator.iter_errors(value), None)

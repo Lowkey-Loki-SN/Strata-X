@@ -4,7 +4,8 @@
 //     ernie_kernels_check            (exit 0 when every check holds)
 //
 // Bitwise where the CPU can follow the kernel's operation order (MultiMax, the E4M3 rounding, the cells, the routing's ids),
-// else within a stated tolerance against double sums (VHA, the RMS factor, SiTU-GLU's tanh / exp).
+// else within a stated tolerance against double sums (VHA, the RMS factor, SiTU-GLU's tanh / exp).  split3_bf16 (TC3's
+// activation split) over all 2^32 float bit patterns on the GPU, against its arithmetic before the NaN fix.
 #include "strata/x/dsv4_kernels.hpp"
 #include "strata/x/ernie_kernels.hpp"
 #include "strata/x/kernels.hpp"
@@ -27,6 +28,35 @@ using namespace strata::x;
 namespace {
 
 int g_fail = 0;
+
+// split3_bf16's arithmetic before the NaN fix of 2026-11-28 (its rounding had no NaN test): the reference for every input
+// but a NaN
+__device__ __forceinline__ uint32_t split3_old_rn(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+}
+__global__ void split3_fill(float* x, uint64_t base, size_t n) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        x[i] = __uint_as_float((uint32_t) (base + i));
+}
+// The mismatches only (c[0] non-NaN, c[1] NaN): the sweep's 2^32 inputs and their 16,777,214 NaNs are known by construction
+__global__ void split3_compare(const float* x, const uint16_t* p, size_t n, unsigned long long* c) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        const float v = x[i];
+        const uint32_t u = __float_as_uint(v), h = p[i], m = p[n + i], l = p[2 * n + i];
+        if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+            if (h != ((u >> 16) | 0x40u) || m != 0x8000u || l != 0x8000u)   // a quiet NaN with x's sign and top bits
+                atomicAdd(&c[1], 1ull);
+        } else {
+            const uint32_t h0 = split3_old_rn(v);
+            const float r1 = __fsub_rn(v, __uint_as_float(h0 << 16));
+            const uint32_t m0 = split3_old_rn(r1);
+            const uint32_t l0 = split3_old_rn(__fsub_rn(r1, __uint_as_float(m0 << 16)));
+            if (h != h0 || m != m0 || l != l0)
+                atomicAdd(&c[0], 1ull);
+        }
+    }
+}
 
 void check(bool ok, const char* what, const char* detail = "") {
     printf("%s  %s%s%s\n", ok ? "ok  " : "FAIL", what, *detail ? ": " : "", detail);
@@ -398,17 +428,47 @@ int main() {
         bool ok = true;
         for (int t = 0; t < T; ++t)
             for (int i = 0; i < width; ++i) {
-                uint32_t bits = 0;
                 const uint16_t hv = c[(size_t) ((p0 + t) * width + i)];
                 const int e = (hv >> 10) & 31, m = hv & 1023;
                 float f = e == 0 ? std::ldexp((float) m, -24) : std::ldexp(1.0f + (float) m / 1024.0f, e - 15);
                 if (hv & 0x8000) f = -f;
-                (void) bits;
                 if (std::fabs(f - x[(size_t) (t * width + i)]) > std::fabs(x[(size_t) (t * width + i)]) * 1e-3f) ok = false;
             }
         check(ok, "the index keys into F16 rows at their positions");
         cudaFree(dc);
         cudaFree(dx);
+    }
+
+    // ---- split3_bf16 (src/x/kernels.cu; the STRATA_X_TC3 prompt GEMMs) over every float bit pattern, in chunks of 2^24 on
+    //      the GPU: every non-NaN x's three parts bitwise the split's before the NaN fix, every NaN (a quiet NaN with x's
+    //      sign and top bits, -0, -0); about 160 MiB of the GPU
+    {
+        const size_t chunk = (size_t) 1 << 24;
+        float* dx = nullptr;
+        uint16_t* dp = nullptr;
+        unsigned long long* dc = nullptr;
+        if (cudaMalloc(&dx, chunk * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&dp, 3 * chunk * sizeof(uint16_t)) != cudaSuccess ||
+            cudaMalloc(&dc, 2 * sizeof(unsigned long long)) != cudaSuccess ||
+            cudaMemset(dc, 0, 2 * sizeof(unsigned long long)) != cudaSuccess) {
+            check(false, "split3_bf16, all 2^32 bit patterns", "no room on the GPU for its 2^24-value chunks");
+            cudaGetLastError();   // the failed allocation is this check's error, not the next one's
+        } else {
+            for (uint64_t base = 0; base < (1ull << 32); base += chunk) {
+                split3_fill<<<1024, 256>>>(dx, base, chunk);
+                split3_bf16(dx, dp, chunk, nullptr);
+                split3_compare<<<1024, 256>>>(dx, dp, chunk, dc);
+            }
+            unsigned long long c[2] = {};
+            const cudaError_t se = cudaMemcpy(c, dc, sizeof c, cudaMemcpyDeviceToHost);   // after the launches: their errors
+            snprintf(msg, sizeof msg,
+                     "%s; non-NaN 4278190082, parts unlike the old split's %llu; NaN 16777214, not (a quiet NaN with x's top "
+                     "bits, -0, -0) %llu", cudaGetErrorString(se), c[0], c[1]);
+            check(se == cudaSuccess && c[0] == 0 && c[1] == 0, "split3_bf16, all 2^32 bit patterns", msg);
+        }
+        cudaFree(dx);
+        cudaFree(dp);
+        cudaFree(dc);
     }
 
     const cudaError_t e = cudaGetLastError();

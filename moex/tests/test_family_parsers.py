@@ -113,6 +113,10 @@ QWEN_CASES = {
     "closer_missing": ("<tool_call>\n<function=foo>\n</function>\n", False),
     "cut_in_head": ("text <tool_call>\n<function=fo", False),
     "unknown_function": ("<tool_call>\n<function=nope>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>", False),
+    "stray_backtick": ("Let me use `get_weather to check.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n"
+                       "</parameter>\n</function>\n</tool_call>", False),
+    "fence_four": ("Example:\n````\n```\n<tool_call>\n<function=foo>\n</function>\n</tool_call>\n```\n````\n<tool_call>\n"
+                   "<function=foo>\n</function>\n</tool_call>", False),
 }
 
 
@@ -303,6 +307,90 @@ class Deepseek(unittest.TestCase):
         evs, _ = events("deepseek4", text, thinking=False)
         self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "plain answer")
         self.assertEqual([e.call.name for e in evs if e.kind == "tool_call"], ["foo"])
+
+
+# ------------------------------------------------------- upstream #4923, #4702 (quoting), #2371 (the union reading)
+ERNIE_CALL = '<ernie:tool_call>\n<invoke name="get_weather"><parameter name="city">{}</parameter></invoke>\n</ernie:tool_call>'
+TYPED = [{"name": "t", "parameters": {"type": "object", "properties": {
+    "s": {"type": ["string", "null"]}, "a": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+    "u": {"anyOf": [{"type": "string"}, {"type": "integer"}]}, "n": {"type": ["integer", "null"]},
+    "o": {"type": ["string", "null"]}, "q": {"type": ["string", "null"]},
+    "e": {"oneOf": [{"type": "string"}, {"$ref": "#/defs/x"}]}}}}]
+
+
+class StrayBacktickAndTypes(unittest.TestCase):
+    """A stray backtick, a four-backtick fence and a parameter typed through a union, with ERNIE-5.5's syntax, which writes
+    its call block right after the answer text on the same line (ernie55.jinja, encoding_ernie.py), as MiMo, Hy4-flash
+    and GLM-5 do; serve/test_parser_stray_backtick.py has the same for OutputParser, and QWEN_CASES' stray_backtick /
+    fence_four keep the two in step."""
+
+    def calls(self, key, text, thinking, tools=TOOLS):
+        out = set()
+        for mode in ("whole", "char", "random"):
+            evs, _ = events(key, text, thinking=thinking, mode=mode, tools=tools)
+            out.add(json.dumps([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"]))
+        self.assertEqual(len(out), 1, "the same calls in every chunking")
+        return json.loads(out.pop())
+
+    def test_a_stray_backtick_no_longer_hides_the_call(self):
+        # one unmatched backtick on an earlier line of the paragraph read every later opener as quoted inline code
+        # (upstream #4923) - the call here right after the next line's text, as ERNIE writes it
+        text = "I'll use `grep to look.\nLet me check the weather." + ERNIE_CALL.format("Paris")
+        self.assertEqual(self.calls("ernie55", text, False), [["get_weather", {"city": "Paris"}]])
+        text = "need the weather; `grep first.\n" + ERNIE_CALL.format("Rome") + "\n</ernie:think>"
+        self.assertEqual(self.calls("ernie55", text, True), [["get_weather", {"city": "Rome"}]])
+
+    def test_a_backtick_on_the_openers_own_line_still_quotes(self):
+        # the opener's own line is not decided by the finished-line rule: an unpaired backtick before it there reads as
+        # inline code, so a one-line quoted example never runs - and a stray one there still hides the call (#155)
+        self.assertEqual(self.calls("ernie55", "Write `an example " + ERNIE_CALL.format("Oslo") + "` like that.", False), [])
+        self.assertEqual(self.calls("ernie55", "I'll check `the forecast first." + ERNIE_CALL.format("Paris"), False), [])
+
+    def test_a_span_opened_at_a_line_end_still_quotes(self):
+        self.assertEqual(self.calls("ernie55", "Use `\n" + ERNIE_CALL.format("Paris") + "\n`", False), [])
+        # a backtick followed by a tag goes on into the next line too ("say `<b>" and the rest after it)
+        self.assertEqual(self.calls("ernie55", "say `<b>\n" + ERNIE_CALL.format("Paris") + "\n</b>`", False), [])
+
+    def test_a_four_backtick_fence_holds_its_inner_three(self):
+        text = "Example:\n````\n```\n" + ERNIE_CALL.format("Oslo") + "\n```\n````\n" + ERNIE_CALL.format("Paris")
+        self.assertEqual(self.calls("ernie55", text, False), [["get_weather", {"city": "Paris"}]])
+
+    def test_a_union_that_allows_a_string_keeps_the_text(self):
+        # ["string", "null"] / anyOf string-or-null: "123", "true", a JSON object's text and a quoted value (its quotes
+        # included, as for a "string" parameter) stay the text as written (the reading the schema allows, as
+        # decoding_ernie.py resolves it); a union that allows the JSON type, or no string, reads JSON; a branch with no
+        # type (a $ref) is no schema
+        ps = {"s": "123", "a": "true", "u": "123", "n": "null", "o": '{"k": 1}', "q": '"exact phrase"', "e": "7"}
+        body = "".join(f'<parameter name="{k}">{v}</parameter>' for k, v in ps.items())
+        text = f'<ernie:tool_call>\n<invoke name="t">{body}</invoke>\n</ernie:tool_call>'
+        want = {"s": "123", "a": "true", "u": 123, "n": None, "o": '{"k": 1}', "q": '"exact phrase"', "e": 7}
+        self.assertEqual(self.calls("ernie55", text, False, tools=TYPED), [["t", want]])
+        evs, _ = events("ernie55", text, thinking=False, tools=TYPED)      # the streamed JSON says the same
+        self.assertEqual(json.loads("".join(e.text for e in evs if e.kind == "tool_args")), want)
+
+    def test_declared_type(self):
+        dt = FP.declared_type
+        self.assertEqual(dt({"type": "string"}), "string")
+        self.assertEqual(dt({"type": ["string", "null"]}), ["string", "null"])
+        self.assertEqual(dt({"anyOf": [{"type": "string"}, {"type": "null"}]}), ["string", "null"])
+        self.assertEqual(dt({"oneOf": [{"anyOf": [{"type": "integer"}, {"type": "null"}]}, {"type": "integer"}]}),
+                         ["integer", "null"])                                            # nested, merged in order
+        self.assertEqual(dt({"anyOf": [{"type": "string"}]}), "string")
+        self.assertIsNone(dt({"anyOf": [{"type": "string"}, {"$ref": "#/x"}]}))            # a branch with no type
+        self.assertIsNone(dt({"anyOf": []}))
+        self.assertIsNone(dt("string"))
+        self.assertIsNone(dt(None))
+        deep = {"type": "string"}
+        for _ in range(12):
+            deep = {"anyOf": [deep]}
+        self.assertIsNone(dt(deep))                                                      # past the depth bound
+
+    def test_a_syntax_that_marks_its_strings_keeps_its_mark(self):
+        d = "｜DSML｜"
+        text = (f'</think><{d}tool_calls><{d}invoke name="t"><{d}parameter name="s" string="false">123</{d}parameter>'
+                f'</{d}invoke></{d}tool_calls>')
+        evs, _ = events("deepseek4", text, tools=TYPED)
+        self.assertEqual([e.call.arguments for e in evs if e.kind == "tool_call"], [{"s": 123}])
 
 
 class Mimo(unittest.TestCase):

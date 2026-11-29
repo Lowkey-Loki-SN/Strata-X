@@ -414,7 +414,10 @@ time:
   `gpustat.service` as its header says).
 - **A Model menu.** A run config may name a `model_switcher` (an RPC taking `{"mode": m}`) for a host that swaps
   models on one card. The web app's header then gets a Model menu (`sycl/serve/web/switcher.js`, injected into
-  the page).
+  the page). The swap (`POST /switcher`) takes JSON (`Content-Type: application/json`) and no other site's page
+  (an `Origin` other than this server's own or one listed in `trusted_origins`), as `/load` does: it stops this
+  server, and without an API key any web page could otherwise send it. A swap this server refuses (the host is
+  not asked) says why at once; any other answer is waited out, as a swap under way.
 
 **Speed depends on the text.** Decode with speculative decoding tracks how often the draft layer guesses right.
 The served engine at 32K context: 45-51 tok/s on the test prompt (continuing a Fibonacci function, 77-85%
@@ -508,7 +511,12 @@ wherever upstream touched a file they mirror. They are refreshed by re-migration
 
 1. Merge upstream into `b70`. No shared file should conflict: the Intel code is all in `sycl/`. Then check that
    `sycl/setup_intel.py --check` and `sycl/serve/server_intel.py --engine mock` still run against the new
-   setup.py and server.py.
+   setup.py and server.py, and run `python -m unittest serve.test_intel_logprobs serve.test_intel_switcher`. The
+   mock engine builds no GEN line and the check starts no model menu, so only these tests run the patches as
+   requests do: the logprobs ones (sampling_keys and generate through StrataEngine.generate, openai_chunks /
+   openai_collect) and the menu's `POST /switcher` (on server.py's `_own_page` and `_body`, against a fake
+   model_switcher). A signature server.py changed on 2026-10-19 failed every generation request on this server,
+   unseen until 2026-11-29. The `_pump` copy is still compared with serve/server.py's by hand.
 2. Migrate the *old* upstream tree (a `git archive` of the pre-merge commit) with `migrate.sh` into
    `sycl-base`, and the merged tree into `sycl-new`; about 3 minutes each in the dev image.
 3. `sycl/tools/normalize.sh <dir> <commit>` on both: dpct's file names, the unchanged files, the

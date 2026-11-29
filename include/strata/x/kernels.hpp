@@ -225,7 +225,8 @@ void gemv_fp8_heads(const uint8_t* W, const uint8_t* S, const float* x, float* y
 void fp8_widen(const uint8_t* src, const uint8_t* S, float* dst, size_t n, void* stream);
 /// moex (ERNIE55_PLAN, opt-in STRATA_X_TC3=1): the same values as BF16 (exact: fp8_widen's floats have zero low halves)
 void fp8_bf16(const uint8_t* src, const uint8_t* S, uint16_t* dst, size_t n, void* stream);
-/// x (n floats) as three BF16 planes hi, mid, lo with x = hi + mid + lo exactly
+/// x (n floats) as three BF16 planes hi, mid, lo with x = hi + mid + lo exactly (2^-110 <= |x| < about 3.40e38, BF16's
+/// overflow: the bits 0x7F7F8000); a NaN x gets a NaN hi part (mid and lo -0), so its products stay NaN
 void split3_bf16(const float* x, uint16_t* parts, size_t n, void* stream);
 /// gemv_f32_w for a few long rows, T <= 8: each row split gemv_f32_split_parts(n_in) ways across blocks, the partial sums
 /// (part: T * n_out * parts floats) reduced in a fixed order - the same products, summed in another order

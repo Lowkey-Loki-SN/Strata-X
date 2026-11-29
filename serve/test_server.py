@@ -1358,6 +1358,25 @@ class UnfinishedToolCall(unittest.TestCase):
         msg = openai_collect([chunk({"tool_calls": [cut]}), chunk({}, "stop")])["choices"][0]["message"]
         self.assertNotIn("tool_calls", msg)
 
+    def test_collect_content_is_null_only_beside_tool_calls(self):
+        # upstream #5249 (47b5dcda1)
+        from serve.server import openai_collect
+
+        def chunk(delta, finish=None):
+            return {"id": "c", "created": 1, "model": "m", "usage": {},
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        call = {"index": 0, "id": "a", "type": "function", "function": {"name": "f", "arguments": '{"x": 1}'}}
+        # out of tokens while still thinking: no answer text, no call - a string, not null
+        msg = openai_collect([chunk({"reasoning_content": "still thinking"}), chunk({}, "length")])["choices"][0]["message"]
+        self.assertEqual(msg["content"], "")
+        self.assertEqual(msg["reasoning_content"], "still thinking")
+        # a tool call with no text keeps null content, as OpenAI sends it
+        msg = openai_collect([chunk({"tool_calls": [call]}), chunk({}, "tool_calls")])["choices"][0]["message"]
+        self.assertIsNone(msg["content"])
+        # text is passed through unchanged
+        msg = openai_collect([chunk({"content": "hi"}), chunk({}, "stop")])["choices"][0]["message"]
+        self.assertEqual(msg["content"], "hi")
+
     def test_a_whole_call(self):
         whole = {"path": "notes.txt", "content": "all of it"}
         a = self.answers(self.WHOLE)
@@ -1857,6 +1876,74 @@ class HipEnvGuard(unittest.TestCase):
             self.assertNotIn("HIP_PATH", child_env({"backend": "hip"}))
         finally:
             del os.environ["HIP_PATH"]
+
+
+class StreamUsageChunk(unittest.TestCase):
+    """upstream #2870 / #5448 (517e0baa5) - OpenAI's streaming contract: with "stream_options": {"include_usage": true}
+    the usage rides in its own last chunk, "choices": [].  LiteLLM (and the AI SDK) read it there; a usage on the
+    finish_reason chunk is ignored by LiteLLM, which then recounts the tokens itself, too low.  Without the option the
+    usage stays on the finish_reason chunk, as before."""
+
+    @classmethod
+    def setUpClass(cls):
+        tok = ByteTokenizer()
+        cls.svc = Service(MockEngine(tok, "</think>\n\nanswer", max_context=CTX), tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def stream(self, **extra):
+        body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64, "stream": True, **extra}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            lines = r.read().decode().split("\n\n")
+        data = [x[len("data: "):] for x in lines if x.startswith("data: ")]
+        self.assertEqual(data[-1], "[DONE]")
+        return [json.loads(x) for x in data[:-1]]
+
+    def test_usage_in_its_own_last_chunk(self):
+        chunks = self.stream(stream_options={"include_usage": True})
+        last, finish = chunks[-1], chunks[-2]
+        self.assertEqual(last["choices"], [])
+        self.assertGreater(last["usage"]["prompt_tokens"], 0)
+        self.assertGreater(last["usage"]["completion_tokens"], 0)
+        self.assertEqual(last["usage"]["total_tokens"], last["usage"]["prompt_tokens"] + last["usage"]["completion_tokens"])
+        self.assertIn("cached_tokens", last["usage"]["prompt_tokens_details"])
+        self.assertEqual(last["id"], finish["id"])
+        self.assertEqual(finish["choices"][0]["finish_reason"], "stop")
+        self.assertNotIn("usage", finish)
+        self.assertEqual(sum(1 for c in chunks if "usage" in c), 1)        # exactly one usage chunk
+
+    def test_without_the_option_the_usage_stays_on_the_finish_chunk(self):
+        for extra in ({}, {"stream_options": {"include_usage": False}}, {"stream_options": None}):
+            chunks = self.stream(**extra)
+            self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop", extra)
+            self.assertGreater(chunks[-1]["usage"]["prompt_tokens"], 0, extra)
+            self.assertTrue(all(c["choices"] for c in chunks), extra)
+
+    def test_a_stream_options_that_is_not_an_object_is_ignored(self):
+        # the spec allows an object or null; anything else must not become an empty 200 (the split runs after the SSE
+        # headers are out, so an exception there leaves no body at all)
+        for extra in ({"stream_options": "yes"}, {"stream_options": True}, {"stream_options": 1}, {"stream_options": [1]}):
+            chunks = self.stream(**extra)
+            self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop", extra)
+            self.assertGreater(chunks[-1]["usage"]["prompt_tokens"], 0, extra)
+            self.assertTrue(all(c["choices"] for c in chunks), extra)
+
+    def test_same_numbers_as_the_non_streaming_answer(self):
+        body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            plain = json.loads(r.read())["usage"]
+        split = self.stream(stream_options={"include_usage": True})[-1]["usage"]
+        self.assertEqual((split["prompt_tokens"], split["completion_tokens"]), (plain["prompt_tokens"], plain["completion_tokens"]))
 
 
 class RecordingPrompt(MockEngine):
@@ -2830,6 +2917,105 @@ class ConfigReasoningEffort(unittest.TestCase):
         self.assertEqual(cfg, {"args": ["--ctx", "4096"]})
 
 
+class LoadSharedSettings(unittest.TestCase):
+    """upstream #4933 / #4934 (c79654b6a): one unknown key in `.shared-settings.json` used to clear EVERY shared setting,
+    silently.  The strict reader stays for POST /settings; at start the file is read key by key: the keys the server
+    takes keep applying and each one it does not is named and skipped.  A file that cannot be parsed, or is not an
+    object, is still ignored as a whole."""
+
+    def load(self, text):
+        from serve.server import load_shared_settings
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "x.shared-settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        said = []
+        got = load_shared_settings(path, warn=said.append)
+        return got, said
+
+    def test_two_known_keys_are_both_kept(self):
+        got, said = self.load('{"reasoning_effort": "medium", "top_p": 0.9}')
+        self.assertEqual(got, {"reasoning_effort": "medium", "top_p": 0.9})
+        self.assertEqual(said, [])
+
+    def test_an_unknown_key_no_longer_clears_the_known_ones(self):
+        got, said = self.load('{"reasoning_effort": "medium", "preserve_thoughts": false}')
+        self.assertEqual(got, {"reasoning_effort": "medium"})
+        self.assertEqual(len(said), 1)
+        self.assertIn("preserve_thoughts", said[0])
+        self.assertIn("skipped", said[0])
+
+    def test_a_known_key_with_a_bad_value_is_named_and_skipped(self):
+        got, said = self.load('{"reasoning_effort": "medium", "top_p": 5}')
+        self.assertEqual(got, {"reasoning_effort": "medium"})
+        self.assertIn("top_p", said[0])
+
+    def test_several_bad_keys_are_each_named(self):
+        got, said = self.load('{"reasoning_effort": "medium", "nope": 1, "top_k": 900}')
+        self.assertEqual(got, {"reasoning_effort": "medium"})
+        self.assertEqual(len(said), 2)
+
+    def test_an_unreadable_file_is_ignored_whole_and_says_so(self):
+        got, said = self.load('{not json')
+        self.assertEqual(got, {})
+        self.assertEqual(len(said), 1)
+        self.assertIn("ignored", said[0])
+
+    def test_a_non_object_is_ignored_whole_and_says_so(self):
+        got, said = self.load('["reasoning_effort"]')
+        self.assertEqual(got, {})
+        self.assertEqual(len(said), 1)
+        self.assertIn("ignored", said[0])
+
+    def test_the_log_line_names_the_file_not_its_folder(self):
+        # (moex) a server log is shared: the warning names the file only, never the folder (which can name the user)
+        for text in ('{"nope": 1}', '{not json', '[1]'):
+            with self.subTest(text=text):
+                d = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, d, True)
+                path = os.path.join(d, "x.shared-settings.json")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                from serve.server import load_shared_settings
+                said = []
+                load_shared_settings(path, warn=said.append)
+                self.assertEqual(len(said), 1)
+                self.assertIn("x.shared-settings.json", said[0])
+                self.assertNotIn(d, said[0])
+        d = tempfile.mkdtemp()                  # a file that cannot be read: an OSError's text carries the path
+        self.addCleanup(shutil.rmtree, d, True)
+        said = []
+        from serve.server import load_shared_settings
+        load_shared_settings(d, warn=said.append)          # a folder: IsADirectoryError
+        self.assertEqual(len(said), 1)
+        self.assertNotIn(d, said[0])
+
+    def test_a_failed_save_names_the_file_not_its_folder(self):
+        # (moex) Service.set_shared's line when the file cannot be written: an OSError's text carries the path
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        target = os.path.join(d, "x.shared-settings.json")
+        os.mkdir(target)                                  # a folder where the file goes: IsADirectoryError
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.shared_path = target
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(svc.set_shared({"temperature": 0.3}), {"temperature": 0.3})
+        said = out.getvalue()
+        self.assertIn("could not save the shared settings to x.shared-settings.json", said)
+        self.assertNotIn(d, said)
+
+    def test_a_missing_file_is_quiet(self):
+        from serve.server import load_shared_settings
+        said = []
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        self.assertEqual(load_shared_settings(os.path.join(d, "no-such-file.json"), warn=said.append), {})
+        self.assertEqual(said, [])              # no file is the normal case: nothing to report
+
+
 class SharedSettings(unittest.TestCase):
     """The web app's "Use for other apps too": POST /settings makes its Chat settings every client's defaults."""
 
@@ -3044,6 +3230,12 @@ class WebApp(unittest.TestCase):
                     self.assertEqual(model["id"], svc.model)
                     self.assertEqual(model["status"]["value"], "loaded")
                     self.assertEqual(model["meta"]["n_ctx"], 262144)
+                    # upstream #1882 (dd6da3a9d), #6675 (6bd3485da): the size under the other APIs' names, and
+                    # OpenAI's created / owned_by
+                    self.assertEqual((model["max_model_len"], model["context_length"], model["max_context_length"]),
+                                     (262144, 262144, 262144))
+                    self.assertEqual(model["owned_by"], "strata")
+                    self.assertIsInstance(model["created"], int)
                     self.assertEqual(model["architecture"]["input_modalities"],
                                      ["text", "image"] if vision else ["text"])
                 code, _, body = self.get("/props?model=" + svc.model + "&autoload=false")
@@ -4380,6 +4572,29 @@ class ModelAliases(unittest.TestCase):
         self.assertEqual(data[1]["alias_of"], "qwen3.8-flash-next-iq3_xxs")
         self.assertEqual(self.get("/props?model=local-model")["model_alias"], "qwen3.8-flash-next-iq3_xxs")
 
+    def test_model_retrieve_single_and_alias(self):
+        # upstream #5460 (23d94d00a): GET /v1/models/{model_id} and GET /models/{model_id}
+        for prefix in ("/v1/models/", "/models/"):
+            m = self.get(prefix + "qwen3.8-flash-next-iq3_xxs")
+            self.assertEqual(m["id"], "qwen3.8-flash-next-iq3_xxs")
+            self.assertEqual(m["object"], "model")
+            self.assertEqual(m["status"]["value"], "loaded")
+            alias = self.get(prefix + "qwen")
+            self.assertEqual(alias["id"], "qwen")
+            self.assertEqual(alias["alias_of"], "qwen3.8-flash-next-iq3_xxs")
+
+    def test_model_retrieve_unknown_returns_404(self):
+        # upstream #5460: an unknown model is OpenAI's 404 with code model_not_found
+        for path in ("/v1/models/does-not-exist", "/models/does-not-exist"):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(self.base + path, timeout=30)
+            with cm.exception as e:
+                self.assertEqual(e.code, 404)
+                err = json.loads(e.read().decode())["error"]
+            self.assertEqual(err["code"], "model_not_found")
+            self.assertEqual(err["param"], "model")
+            self.assertIn("does-not-exist", err["message"])
+
     def test_requests_are_answered_under_the_alias(self):
         msgs = [{"role": "user", "content": "hi"}]
         for asked, want in (("qwen", "qwen"), ("local-model", "local-model"),
@@ -5002,6 +5217,48 @@ class StopStrings(unittest.TestCase):
                         self.assertFalse(any("E" in p for p in pieces), pieces)    # no part of it was sent
                     # the engine stopped at the stop string, it did not run to the end of the answer
                     self.assertLess(self.engine.yielded, len("</think>\n\n" + self.ANSWER))
+
+    def test_a_stop_string_that_ends_on_the_token_cap_is_a_stop(self):
+        """upstream #4035 (6c8b0ddee): the stop string is the answer's last token and also the token that hits
+        max_tokens: the answer ended at the stop string, so finish_reason is "stop" (it said "length"); the Anthropic
+        route says stop_sequence.  (2 of the 8 sub-cases failed before: the "\n" stop, OpenAI, streamed and not.)"""
+        for stop, upto, kept in (("END", "alpha END", "alpha "), ("\n", "alpha END beta STOP gamma\n", "alpha END beta STOP gamma")):
+            tok = ByteTokenizer()
+            engine = CountingEngine(tok, "</think>\n\n" + self.ANSWER + ("\nmore" if stop == "\n" else ""), max_context=CTX)
+            svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            httpd = serve(svc, port=0)
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            n = len("</think>\n\n" + upto)          # one token per byte: the cap falls on the last byte of the stop string
+            try:
+                for api in ("openai", "anthropic"):
+                    for stream in (False, True):
+                        with self.subTest(stop=stop, api=api, stream=stream):
+                            old, self.base = self.base, base
+                            try:
+                                code, text, finish, seq, _ = self.post(api, stream, max_tokens=n, **self.stop_field(api, [stop]))
+                            finally:
+                                self.base = old
+                            self.assertEqual((code, text), (200, kept))
+                            if api == "openai":
+                                self.assertEqual(finish, "stop")
+                            else:
+                                self.assertEqual((finish, seq), ("stop_sequence", stop))
+                            # (moex) the Monitor's history row says what the client got
+                            self.assertEqual(svc.history[-1]["finish"], "stop")
+                with self.subTest(stop=stop, api="responses"):
+                    # the Responses API reads the same stop strings: the reply is completed, not incomplete
+                    body = {"model": "x", "input": "hi", "max_output_tokens": n, "stop": [stop]}
+                    req = urllib.request.Request(base + "/v1/responses", data=json.dumps(body).encode(),
+                                                 headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        b = json.loads(r.read())
+                    self.assertEqual(b["status"], "completed", b)
+                    text = "".join(c.get("text", "") for item in b["output"] if item["type"] == "message"
+                                   for c in item["content"])
+                    self.assertEqual(text, kept)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
     def test_the_first_of_several(self):
         for api in ("openai", "anthropic"):

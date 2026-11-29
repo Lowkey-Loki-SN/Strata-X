@@ -13,7 +13,8 @@ The syntaxes (the formats are the ones each family's own chat template writes fo
 trained on; llama.cpp's parsers agree):
 
     qwen   <tool_call>\\n<function=NAME>\\n<parameter=K>\\nV\\n</parameter>\\n</function>\\n</tool_call>
-           (the reference: moex/tests/test_family_parsers.py checks this machine against OutputParser event for event)
+           (the reference: moex/tests/test_family_parsers.py checks this machine against OutputParser event for event -
+           but for a parameter typed through a union, anyOf / oneOf or ["string"], which only this machine reads)
     mimo2  <tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>             values exact
     glm5   <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>                 whitespace between tags allowed
     deepseek4  \\n\\n<｜DSML｜tool_calls>\\n<｜DSML｜invoke name="NAME">\\n<｜DSML｜parameter name="K" string="true|false">V
@@ -26,7 +27,15 @@ trained on; llama.cpp's parsers agree):
              (several invokes per block; serve/test_ernie55.py checks it against the release's decoding_ernie.py)
 
 A string value is the text as written; any other value is JSON (`string="false"` says so in DeepSeek's text; for the others
-the tool's schema does, and without a schema a value that parses as JSON is JSON).  Nothing here touches the Qwen path.
+the tool's schema does - its "type" or the union of its anyOf / oneOf branches, and a union that allows a string keeps the
+text when its JSON reading is a string or a type the union does not allow - and without a schema a value that parses as
+JSON is JSON).  Nothing here touches the Qwen path.
+
+A call opener inside a code fence or inline code is quoted text.  The fence and inline-code state is decided per finished
+line (upstream #4702, #4923: an unpaired backtick with prose after it on its line opens no span into the next line).  On the
+opener's own line any unpaired backtick before it still reads as inline code - also where ERNIE-5.5, MiMo, Hy4-flash and
+GLM-5 write their call block right after the answer text: a one-line quoted example ("write `an example <tool_call>...`")
+must not run, so a stray backtick earlier on that same line hides the call (DSV41_BACKLOG #155).
 """
 from __future__ import annotations
 
@@ -398,6 +407,50 @@ def padded(x: Syntax, value: str, leading: bool = True) -> str:
     return value
 
 
+def declared_type(prop, depth: int = 0):
+    """A parameter's declared JSON type(s) (upstream 5e965ec57, #2371): its "type", or the union of its anyOf / oneOf
+    branches' types (["string", "null"] for {"anyOf": [{"type": "string"}, {"type": "null"}]}), a nested branch included;
+    None when a branch names no type (a $ref, an open schema).  The top-level "type" alone read such a parameter as one
+    with no schema."""
+    if not isinstance(prop, dict) or depth > 8:
+        return None
+    t = prop.get("type")
+    if t is not None:
+        return t
+    for key in ("anyOf", "oneOf"):
+        branches = prop.get(key)
+        if isinstance(branches, list) and branches:
+            out = []
+            for b in branches:
+                bt = declared_type(b, depth + 1)
+                if bt is None:
+                    return None
+                for x in bt if isinstance(bt, list) else [bt]:
+                    if x not in out:
+                        out.append(x)
+            return out[0] if len(out) == 1 else out
+    return None
+
+
+def _declares(declared, kind: str) -> bool:
+    return declared == kind or (isinstance(declared, list) and kind in declared)
+
+
+def _json_kinds(v) -> tuple:
+    """The JSON Schema types a decoded JSON value is."""
+    if v is None:
+        return ("null",)
+    if isinstance(v, bool):
+        return ("boolean",)
+    if isinstance(v, int):
+        return ("integer", "number")
+    if isinstance(v, float):
+        return ("number", "integer") if v.is_integer() else ("number",)
+    if isinstance(v, str):
+        return ("string",)
+    return ("array",) if isinstance(v, list) else ("object",)
+
+
 # ------------------------------------------------------------------------------------------------ one block, read
 class Reader:
     """One call block (the text after its opener) read as it grows.  `advance(body)` takes the whole body so far and
@@ -415,6 +468,7 @@ class Reader:
         self.declared: dict = {}
         self.first = True
         self.pname = ""
+        self.pkind = None                # the syntax's own mark of the value ("string" / "json"), None when it has none
         self.vstart = 0
         self.started = False
         self.end: int | None = None
@@ -469,7 +523,7 @@ class Reader:
                 used, name = r
                 self.cur = ToolCall(name=name, arguments={})
                 props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
-                self.declared = {k: (v or {}).get("type") for k, v in props.items()}
+                self.declared = {k: declared_type(v) for k, v in props.items()}
                 self.announced = True
                 if self.stream:
                     out.append(Event("tool_start", call=self.cur))
@@ -497,12 +551,12 @@ class Reader:
                     self._fallback(body)
                     return out
                 used, pname, kind = r
-                self.pname = pname
+                self.pname, self.pkind = pname, kind
                 self._args(out, ("" if self.first else ",") + json.dumps(pname) + ":")
                 self.first = False
                 self.pos += used
                 self.vstart, self.started = self.pos, False
-                is_string = kind == "string" or (kind is None and self.declared.get(pname) == "string")
+                is_string = kind == "string" or (kind is None and self.declared.get(pname) in ("string", ["string"]))
                 if is_string:
                     self._args(out, '"')
                     self.st = "str"
@@ -541,6 +595,13 @@ class Reader:
                 try:
                     v = json.loads(value)
                 except ValueError:
+                    v = value
+                decl = self.declared.get(self.pname)
+                if (self.pkind is None and _declares(decl, "string")
+                        and (isinstance(v, str) or not any(_declares(decl, k) for k in _json_kinds(v)))):
+                    # a union that allows a string: the text as written when its JSON reading is a string (its quotes are
+                    # part of it, as for a "string" parameter) or a type the union does not allow (["string", "null"] and
+                    # "123") - the reading the schema allows, as ERNIE-5.5's release decoder (decoding_ernie.py) resolves it
                     v = value
                 self._args(out, json.dumps(v, ensure_ascii=False))
                 self.cur.arguments[self.pname] = v
@@ -630,14 +691,22 @@ class FamilyParser:
                 self._line_blocks = None
                 s = line.lstrip()
                 if self.fence:
-                    if s.startswith(self.fence * 3):
+                    # upstream 209dcadb3 (#4702): a fence is closed only by a line of at least as many of the same
+                    # character as opened it (CommonMark), so a ``` example inside a ```` block stays inside it
+                    if len(s) - len(s.lstrip(self.fence[0])) >= len(self.fence):
                         self.fence = ""
                 elif s[:3] in ("```", "~~~") and (s[0] * 3) not in s[3:]:
-                    self.fence = s[0]
+                    self.fence = s[0] * (len(s) - len(s.lstrip(s[0])))
                 elif not s:
                     self.ticks = 0
+                elif self.ticks % 2:
+                    self.ticks = (self.ticks + line.count("`")) % 2      # a span opened at a line's end goes on until closed
                 else:
-                    self.ticks += line.count("`")
+                    # upstream 05e60735e (#4923): an unmatched backtick followed by prose on its line ("I'll use `grep to
+                    # look.") is a stray mark, not a code span going on into the next line - carried, it made every later
+                    # call opener in the paragraph read as quoted code; a span goes on only from a backtick that ends its
+                    # line or is followed by a tag ("Use `" and a line break, "Use `<tool_call>`")
+                    self.ticks = 1 if line.count("`") % 2 and line[line.rfind("`") + 1:].strip()[:1] in ("", "<") else 0
             else:
                 if part:
                     self._line_parts.append(part)

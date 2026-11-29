@@ -154,7 +154,14 @@
   - A `</parameter>` counts only before `<parameter=` or `</function>` (#210).
   - A call cut off by the end of output is not reported (#211).
   - A call inside the reasoning counts only when it was an act (#804).
-  - A call inside a code fence or inline code is text (#1058).
+  - A call inside a code fence or inline code is text (#1058). A fence closes only at a line of at least as many fence
+    characters as opened it, and an unmatched backtick with prose after it on its line opens no inline code that goes on
+    to the next line (upstream #4702, #4923; the family parsers the same).
+  - The family parsers (serve/family_parsers.py) read a parameter's type from its schema's "type" or the union of its
+    anyOf / oneOf branches (upstream #2371). Where the union allows a string, a value whose JSON reading is a string or a
+    type the union does not allow is the text as written ("123" for `["string", "null"]`, a quoted value with its quotes),
+    as ERNIE-5.5's decoding_ernie.py reads it. On the call opener's own line an unpaired backtick still quotes it, also
+    where a family writes its call right after the answer text (DSV41_BACKLOG #155).
   - A forced `tool_choice` works by the server writing the call's opener itself; there is no grammar.
 - [ ] **Detokenization.** Incremental, through a `codecs` UTF-8 incremental decoder; partial tags are held back. [srv:2015-2040; fe:589-591] Why: the old re-decode "cost 2 ms per token after 8K tokens".
 
