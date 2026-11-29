@@ -730,4 +730,6 @@ it, and about the set's recipe. Every number below came from a run that day; the
   a token, while the engine re-read 27-66K GGUF pages a second; the counters point at the RAM copy's exchange blobs
   running out and experts left only in the file (the cause not yet proven). The shared tier code's opt-in fix
   (STRATA_X_RECYCLE=1 in a run config's env, not in the template until measured), its reviews and its runs:
-  PORT_AUDIT_ALL.md §6.
+  PORT_AUDIT_ALL.md §6; since 2026-11-29 it also runs when a start's RAM copy holds only the hottest of the complement
+  ("what fits": §6b - over a 26-turn session in that case decode 14-18% faster than the old bookkeeping, prompt
+  reading 2-6% slower with ~34% more bytes from the drive at the default 96 exchange blobs).

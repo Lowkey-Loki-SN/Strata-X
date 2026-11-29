@@ -233,8 +233,8 @@ tokens) and fixed that path only (STRATA_DSV41_SWAP_CACHE). MiMo's sessions (sec
   With the adaptive tier, which experts the GPU computes, and which the CPU reads from the file rather than from RAM,
   move - and with them the outputs' last bits: this CPU computes an expert from its RAM blob with the gathered AVX-2
   kernel and one from the file mapping with ggml's dot (#152), as with any change of the tier (§44's wording);
-- off by default. With the switch, an engine with DeepSeek-V4.1's SSD tier, a RAM plan short of the whole complement
-  ("what fits", or exchange blobs only), no exchange blobs or no pinned arena runs the old bookkeeping unchanged.
+- off by default. With the switch, an engine with DeepSeek-V4.1's SSD tier, an arena of exchange blobs only, no exchange
+  blobs or no pinned arena runs the old bookkeeping unchanged (a plan short of the whole complement did too until §6b).
 
 **Step 1, measure**: per request, a line with the blobs free, the experts only the file holds (the SSD tier's not
 counted), the doubles, and the events by cause - blobs taken by swaps and by growths, given back, doubles released, swap
@@ -264,7 +264,8 @@ it; a default changes only with a measured gain, AGENTS.md):
   victims (a victim with a RAM copy leaves at once, with no copy out); the compute streams of the GPUs it releases on
   are synced first, and a failed sync releases nothing and keeps the error for the window's own check;
 - (4) a round's budget counts the swaps that start, not those that wait;
-- (5) none of it runs with the SSD tier, a RAM plan short of the whole complement, no exchange blobs or no pinned arena.
+- (5) none of it runs with the SSD tier, an arena of exchange blobs only, no exchange blobs or no pinned arena (nor, until
+  §6b, a plan short of the whole complement).
 
 **Step 3, verify** (one GPU window): a scripted session on a test server (port 18234, the daily run config) shaped like
 the one that drained the pool - a long first read, many short turns with tool outputs, past 65K and 131K positions (two
@@ -357,7 +358,102 @@ after a release), so experts a growth or a fallback sent to the file mostly stay
 free blobs from the file (the experts only in the file read back into RAM, hottest first) would bring them back; (4) a
 RAM tier that ranks its experts by heat when the complement does not fit ("what fits": the hottest kept, a hotter victim
 displacing a colder one) - it arises whenever the RAM cannot hold the complement at a start (the MXFP4 sets on this box,
-smaller boxes, an ERNIE start beside a busy desktop); there the old bookkeeping runs; (5) the tests: nothing automated
+smaller boxes, an ERNIE start beside a busy desktop); there the old bookkeeping runs (§6b: the recycling runs there now;
+the ranking by heat is left - at most 3-5% of decode to win at this box's shortfall); (5) the tests: nothing automated
 checks the bookkeeping (the GPU runs and the check do), the switch off's equivalence to the code before rests on reading
 the code (no same-prompt run against the previous binary), and the prompt reading's gain (269 against 237 tok/s) was
 measured at 8 exchange blobs, with no off arm at 96.
+
+## 6b. The RAM copy's "what fits" plan recycles too (2026-11-29)
+
+**Seen** (the daily ERNIE-5.5 server's start of 2026-11-29, the engine's serve lines only): MemAvailable 107.9 GiB at the RAM
+plan (112.3 at the 11-28 start; another model server had just stopped) and headroom 18 - an 89.86 GiB RAM copy against a
+92.35 GiB complement, so the plan fell to "what fits" (the hottest by the profile; 3.01 GiB, ~550 experts, only in the
+file), where STRATA_X_RECYCLE=1 did nothing: 46 then 37 exchange blobs free after its first two requests - the start of
+§6's drain. A restart with more RAM free took the whole complement.
+
+**Why it was off there.** Round 1's wait (§6) waited whenever no blob was free; in "what fits" an expert read from the file
+owes no blob back, so its reviews found the tier could stop for good. Round 2 waits only for a blob a swap in flight owes,
+on every plan - from then on the exclusion was a note of policy ("which keep a blob is a policy of its own"), not a hazard
+the code depends on.
+
+**The change** (tiers.cpp `recycling()`): the switch's rules run on any pinned RAM copy with exchange blobs, no SSD tier and
+a plan that holds experts - a whole plan as before, and now "what fits" (`ram_experts` in place of `ram_whole`). Not an
+arena of exchange blobs only (a plan with no expert in RAM: a budget at most the exchange blobs' bytes - S2 below, a 5 GiB
+budget against 2,000 blobs' 10.9 GiB - or one too small for any expert beside them): no expert starts with a RAM copy there, so the surplus rule would leave every blob idle, where the old
+bookkeeping lends them to victims; a whole plan keeps the rules as before, every expert in VRAM included. Above a budget
+of 0 the start line now says "does NOT fit: the exchange blobs only" for such an arena (it said "in RAM"; at 0 it still
+says "NOT in RAM: no RAM copy" while the same arena is reserved, DSV41_BACKLOG #156), and "NOT in RAM: the RAM copy could
+not be reserved" when the reservation fails. The rules are §6's, unchanged: a swap whose
+victim exists only in VRAM takes a free blob, else claims one a swap in flight owes (one waiting swap a blob), else falls
+back; a victim of an expert read from the file takes a blob only from the pool's surplus, else that expert's place in the
+file; the doubles give their blobs back between windows. In "what fits" the experts only in the file so stay about the
+plan's in number between the caches' growths - which ones rotate as the tier swaps; each growth still sends to the file
+what the free blobs cannot hold (§6's (3), left for later (2) below) - and no blob is lost to a double. Unchanged: the switch off (the condition only widened), a whole
+plan with the switch on (`ram_experts` is true there as `ram_whole` was), an arena of exchange blobs only, the SSD tier, every kernel
+(the device code is the previous build's, all 2,487 kernels' SASS the same) and every expert's bytes. As with any tier
+change, which experts the GPU computes and which the CPU reads from the file rather than RAM move with it, and with them
+the outputs' last bits.
+
+**Verify** (one GPU window, the dev run config's arguments, moex/tools/ernie55/long_session.py's 26 turns - 228,892 prompt
+tokens read, two cache growths, a new conversation - STRATA_X_TIER_CHECK=1, the GGUF's pages dropped from the page cache
+before each arm; the headroom set so that the RAM copy missed the complement by 2.2-2.8 GiB, as the live start): the
+check passed after all 130 requests of the five arms. The reviews' later edits (the exchange-only exclusion, the start line)
+ran in six smoke runs, the check OK after every request: S1-S2 on a build with the same gate in effect and the earlier
+start line, S3-S4 on the next, S5-S6 on the build before the last edit (the same gate, and for their cases the same start
+line; the last edit only narrowed the line's labels and the failed reservation's lines, edges no run reaches, and the
+final binary was not run on a GPU). "What fits" with 96 blobs and the switch (S1, S3, S5; 5, 2 and 2
+turns): the experts only in the file stayed at the plan's (533, 447, 551) with no doubles - until S1's sixth request,
+already sent when its client stopped, crossed the first cache growth (606, 0 blobs free, as in the A/B). An arena of
+exchange blobs only (S2, S4, S6: --exchange-blobs 2000, a 5 GiB budget, the switch on): the line "does NOT fit: the
+exchange blobs only", and one request's swaps took 92 blobs and gave none back - the old bookkeeping (recycling would have
+taken none). The A/B arms held experts in RAM, so they ran the same gate as the final tree.
+
+| arm | exchange blobs | switch | only in the file, after the 1st request -> the end | doubles, at most | CPU pool GB/s | the tier's upkeep, ms a token | decode tok/s, all / requests 6-26 | prompt tok/s, all / requests 6-26 | session | drive reads | page refaults |
+|---|---:|---|---|---:|---|---|---|---|---:|---:|---:|
+| A0 | 8 | off | 1,226 -> 3,484 | 2,919 | 52.4 -> 24.2 (21.4 at the lowest) | 0.7 -> 4.2 | 25.2 / 25.0 | 158.1 / 133.9 | 1,512 s | 164 MiB/s | 37,743/s |
+| A1 | 8 | on | 488 -> 627 (724 at the second growth) | 0 | 49.5-59.1 | 0.5-1.7 | 29.8 / 30.6 | 260.7 / 243.4 | 933 s | 86 MiB/s | 10,732/s |
+| B0 | 96 | off | 491 -> 2,156 (0 blobs free from the first growth on) | 1,662 | 56.4-59.0 -> 33.8 | 0.4 -> 3.6-4.0 | 26.5 / 26.3 | 258.0 / 240.3 | 949 s | 62 MiB/s | 6,977/s |
+| B1 | 96 | on | 506 -> 643 (731 at the second growth) | 1 | 49.8-60.0 | 0.4-1.8 | 30.1 / 31.0 | 243.5 / 234.7 | 998 s | 79 MiB/s | 9,496/s |
+| W1, the whole plan (headroom 18) | 96 | on | 0 | (the lend region's) | 55.4-59.1 | 0.4-0.9 | 31.1 | 269.9 | 897 s | 74 MiB/s | 9,868/s |
+
+With the switch the experts only in the file stay near the plan's (at most 724 and 731, against 3,484 and 2,156 without
+it) and the CPU pool near its start, and decode runs 14-18% faster than with the old bookkeeping over the session, 18-22%
+from the 6th request (B0's drain begins at the first growth there, A0's in the first request); with 8 blobs the drain
+also took the prompt reading down to 134 tok/s. The prompt path pays a
+little: the plan of "what fits" holds no lend region, and the sweep takes back the RAM copies the old bookkeeping's doubles
+happened to give the lent experts, so the on arms logged a read of the lent experts' file pages during 14 of the 26
+prompts (the line prints reads of 1 s or more; 0.7-2.6 GiB each after the first prompt's, 12.3 GiB in the "what fits"
+arms; the off arms 4-5) - in the 96-blob pair 234.7 against 240.3 tok/s after the first growth (243.5 against 258.0 over
+the session, -5.6%, B1's slow spells below included), with 79 against 62 MiB/s
+from the drive over the session (~34% more bytes) and 9,496 against 6,977 page refaults a second. B1's 4th and 5th
+prompts took 45.7 and 47.6 s against 24-34 s in the other arms, one of its lent-page reads 37.0 s for 1.72 GiB (another
+17.4 s for 0.74 GiB, at its 25th): the drive's slow spells, where its longer session comes from. The whole plan's path is
+the code before by reading it (`ram_experts` is true on every whole plan, as `ram_whole` was); W1 agrees with the
+whole-plan runs with the switch before (round 3's 269 tok/s prompt reading at 8 blobs; rounds 4-5's 96-blob runs: no
+expert ever only in the file).
+
+**The ranking by heat, not built** (§6's (4), the rest of it: a file-only expert hotter than the coldest holding a RAM blob
+taking that blob, read in the background; free blobs beyond the reserve filled from the file, hottest first). The decode
+lines cannot show how often the CPU read an expert from the file: without the SSD tier their "from RAM" counts every CPU
+expert, read from its RAM blob or from the GGUF mapping. What was measured bounds it: with the switch, the "what fits"
+arms decoded 3-5% below the whole plan (requests 6-26: A1 30.6 and B1 31.0 against W1's 32.1 tok/s; the session 29.8 and
+30.1 against 31.1) - the most a ranking could win back at a shortfall of 2-3 GiB, that gap also holding the plans' other
+differences (no lend region, the experts the growths send to the file). Not built for that; a RAM far short of the
+complement (a smaller box) is where it could gain more, unmeasured - and there, with few experts in RAM, the surplus rule
+also leaves more of the exchange blobs to the exchanges alone (victims of experts read from the file go to the file),
+unmeasured too.
+
+**Left for later** (DSV41_BACKLOG #157): (1) the prompt path's lent experts - the plan of "what fits" holds no lend region,
+and sparing the doubles in the lendable top slots would not do (up to ~2,000 slots: unbudgeted, they would hold blobs as
+B0's 1,662 doubles did - the drain again); a lend region given a share of the budget, at the cost of the coldest experts
+of the complement, is a trade of its own to measure against the prompt reading above (-2.3% after the first growth, -5.6%
+over the session); (2) the caches' growths add
+to the experts only in the file what the free blobs cannot hold (A1, B1: +156 and +133 at the first growth, +94 and +87
+at the second; after a new conversation's release 127 and 94 came back over its next turns), so a conversation that grows
+toward 1M (15 growths) keeps
+adding them; §6's (3), free blobs filled from the file hottest first, is the fix there too.
+
+**Not run:** DeepSeek-V4.1 (its SSD tier keeps §44's rules: excluded by the code), GLM-5.3, MiMo-V2.6, DeepSeek-V4-Flash and
+Hy4 (the switch is unset in their run configs); the HIP gfx906 build (no ROCm here; the change is host code in tiers.cpp,
+with no new GPU call).

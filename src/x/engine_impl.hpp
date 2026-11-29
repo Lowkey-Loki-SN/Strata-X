@@ -1066,7 +1066,7 @@ struct Engine::Impl {
     /// pool (recycle_doubles); the plan's blob count, for the check
     std::vector<char> lend_slot;
     int64_t ram_blobs_plan = 0;
-    bool ram_whole = false;              ///< the RAM plan holds every expert outside VRAM (not "what fits", not exchange-only)
+    bool ram_experts = false;           ///< (§6b) a whole RAM plan, or one of "what fits" that holds experts - not exchanges only
     int sync_fills_gap = 0;              ///< (§6) synchronous fills from the file finalize_swaps did in this gap between windows
     void ram_counts(int64_t& doubled, int64_t& file_only) const;   ///< (§6) experts in VRAM and RAM; in neither (not on the SSD)
     bool in_lend_cover(int32_t slot) const;

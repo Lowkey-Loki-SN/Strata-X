@@ -61,11 +61,18 @@ bool recycle_on() {
 }
 }  // namespace
 
-/// ... and where it applies: a pinned RAM copy whose plan holds the whole complement (not Strata's "what fits", nor an
-/// arena of exchange blobs only: there the RAM holds some experts or none, and which keep a blob is a policy of its own),
-/// exchange blobs to recycle into, and no SSD tier (DeepSeek-V4.1's records keep DSV41_PLAN §44's rules)
+/// ... and where it applies: a pinned RAM copy with exchange blobs to recycle into, no SSD tier (DeepSeek-V4.1's records keep
+/// DSV41_PLAN §44's rules), and a plan that holds experts - the whole complement or, when that does not fit, the hottest of it
+/// by the profile (Strata's "what fits").  moex (PORT_AUDIT_ALL §6b): the rules hold in "what fits" too (a swap waits only for a
+/// blob a swap in flight owes it; a victim of an expert read from the file takes a blob only from the pool's surplus, else
+/// that expert's place in the file), so the experts only in the file stay about the plan's in number (the caches' growths
+/// add what the free blobs cannot hold) and the doubles give their blobs back - where the old bookkeeping drained the pool
+/// as on a whole plan.  Not an arena of exchange blobs only (a budget at most the exchange blobs' bytes, or one too small for
+/// any expert beside them: no expert there starts with a RAM copy, so the surplus rule would leave every blob idle, where the
+/// old bookkeeping lends them to victims);
+/// a whole plan keeps the rules as before, every expert in VRAM included
 static bool recycling(const Engine::Impl& m) {
-    return recycle_on() && m.arena && m.arena_pinned && !m.rio && m.ram_whole && m.opt.exchange_blobs > 0;
+    return recycle_on() && m.arena && m.arena_pinned && !m.rio && m.ram_experts && m.opt.exchange_blobs > 0;
 }
 
 /// The routed experts' formats and their place in the GGUF mapping - the file tier every expert has.  The RAM copy and the
@@ -497,7 +504,7 @@ bool Engine::Impl::init_cache(std::string& err) {
     const uint64_t budget = opt.experts_in_ram == 0 ? 0 : avail > headroom ? avail - headroom : 0;
     std::vector<char> in_ram((size_t) NK, 0);
     uint64_t want_ram = 0;
-    bool what_fits = false, lend_kept_all = true, whole = false;
+    bool what_fits = false, lend_kept_all = true, whole = false, arena_failed = false;
     int64_t lend_kept = 0;
     lend_slot.assign((size_t) n_slots, 0);   // (moex, PORT_AUDIT_ALL §6: the lend region's slots, below)
     if (budget > 0 && comp + xbytes <= budget) {
@@ -543,6 +550,11 @@ bool Engine::Impl::init_cache(std::string& err) {
             want_ram += b;
         }
     }
+    // (moex, PORT_AUDIT_ALL §6b) whether the plan holds experts (recycling's gate, ram_experts); one that holds none - a budget
+    // at most the exchange blobs' bytes, or one too small for any expert beside them - is an arena of exchange blobs only
+    // (the start line says so, where there are exchange blobs and a complement to miss)
+    const bool holds_experts = whole || want_ram > 0;
+    const bool xonly = budget > 0 && !holds_experts && xbytes > 0 && comp > 0;
 
     // ---- 4. the arena: layer by layer (per-layer registration bounds), the planned blobs in expert order, then the exchanges
     std::vector<uint64_t> bounds;
@@ -572,6 +584,11 @@ bool Engine::Impl::init_cache(std::string& err) {
         arena = std::make_unique<strata::core::PinnedArena>(ram_bytes, bounds);
         if (!arena->valid()) {
             if (opt.verbose) fprintf(stderr, "strata-x: the RAM copy could not be reserved (%s): every expert from the file\n", arena->note.c_str());
+            arena_failed = true;   // (moex, §6b: the start lines say so - no RAM copy, so no lend region and nothing in RAM)
+            lend_slot.assign((size_t) n_slots, 0);
+            lend_kept = 0;
+            lend_kept_all = true;
+            want_ram = 0;
             arena.reset();
             ram_off.assign((size_t) NK, -1);
             ram_bytes = 0;
@@ -580,7 +597,7 @@ bool Engine::Impl::init_cache(std::string& err) {
             for (int64_t i = 0; i < opt.exchange_blobs && xbytes > 0; ++i) xpool.push_back({(int64_t) (x0 + (uint64_t) i * xblob), xblob});
             ram_blobs_plan = (int64_t) std::count_if(ram_off.begin(), ram_off.end(), [](int64_t o) { return o >= 0; }) +
                              (int64_t) xpool.size();   // (moex, PORT_AUDIT_ALL §6: the check's count)
-            ram_whole = whole;
+            ram_experts = holds_experts;   // (moex, §6b: not an arena of exchanges only)
             if (opt.verbose)
                 fprintf(stderr, "strata-x: RAM copy %.2f GiB reserved in %.1f s (%s): MemAvailable %.1f GiB, headroom %.0f GiB\n",
                         ram_bytes / 1073741824.0, ms_since(tr) / 1000.0, arena->note.c_str(), avail / 1073741824.0, head_gib);
@@ -799,8 +816,11 @@ bool Engine::Impl::init_cache(std::string& err) {
         fprintf(stderr, "strata-x: resident RAM mode: the complement %.2f GiB %s, the lend region %lld experts%s, %zu exchange blobs; "
                         "%.2f GiB read from %s when needed\n",
                 comp / 1073741824.0,
-                what_fits ? "does NOT fit: the hottest of it by the profile"
-                          : budget == 0 ? "NOT in RAM: no RAM copy (MemAvailable is within the headroom)" : "in RAM",
+                arena_failed        ? "NOT in RAM: the RAM copy could not be reserved"   // (moex, §6b)
+                : budget == 0       ? "NOT in RAM: no RAM copy (MemAvailable is within the headroom)"
+                : xonly             ? "does NOT fit: the exchange blobs only"   // (moex, §6b)
+                : what_fits         ? "does NOT fit: the hottest of it by the profile"
+                                    : "in RAM",
                 (long long) lend_kept, lend_kept_all ? "" : " (not all of it)", xpool.size(), file_only / 1073741824.0,
                 rio ? (opt.experts_gguf.empty() ? "the pack's records" : "the records (the GGUF set's slices)") : "the GGUF");
     }
