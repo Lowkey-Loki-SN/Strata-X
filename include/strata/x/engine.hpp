@@ -309,6 +309,7 @@ struct EngineStats {
     int64_t rec_cached = 0;                    ///< ... the prompt stream's records taken from the cache instead
     int64_t prompt_kept = 0;                   ///< ... the prompt stream's reads that went into the cache (STRATA_DSV41_PROMPT_KEEP)
     int64_t prompt_adm_free = 0, prompt_adm_hot = 0;   ///< ... of them past its share (moex, DSV41_PLAN §41): free slots / hot ones
+    int64_t prompt_adm_done = 0;               ///< ... / empty slots or finished layers' (moex, STRATA_DSV41_PROMPT_KEEP_DONE)
     int64_t prompt_sync = 0;                   ///< ... its records read on the spot instead of ahead (none expected)
     int64_t prompt_orphan = 0;                 ///< ... its records read ahead and then not taken (none expected)
     /// ... the prompt path's time with none of a stage's reads in flight: lending, waiting for a layer's routing, for the ring,
@@ -321,6 +322,9 @@ struct EngineStats {
     int64_t eg_reader_rows = 0, eg_reader_hits = 0, eg_reader_reads = 0;
     /// moex (DSV41_BACKLOG #103, STRATA_DSV41_EG_DEDUP=1): the prompt chunks' engram rows asked for, and the distinct ones read
     int64_t eg_dedup_asked = 0, eg_dedup_read = 0;
+    /// moex: of the distinct ones, those the row cache held (-1: no row cache - STRATA_DSV41_EG_ROW_CACHE_MIB=0 -
+    /// or no SSD tier)
+    int64_t eg_dedup_cached = -1;
     int64_t swaps = 0, fills = 0;   ///< adaptive replacements, and slots filled (load + first use)
     /// moex (PORT_AUDIT_ALL §6): the RAM copy's bookkeeping, summed - exchange blobs taken by swaps (a VRAM-only victim copied
     /// out) and by the caches' growth, given back by a swap's incoming expert, released from doubles (an expert in VRAM that

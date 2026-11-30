@@ -640,7 +640,11 @@ int serve(Engine& eng, const ServeOptions& so) {
                 std::snprintf(egr, sizeof egr, " (the n-gram reader: %lld rows, %.0f%% from its cache, %lld reads)", q,
                               100.0 * (double) (st1.eg_reader_hits - st0.eg_reader_hits) / (double) q,
                               (long long) (st1.eg_reader_reads - st0.eg_reader_reads));
-            else if (const long long qa = st1.eg_dedup_asked - st0.eg_dedup_asked; qa > 0)   // moex (#103)
+            else if (const long long qa = st1.eg_dedup_asked - st0.eg_dedup_asked; qa > 0 && st1.eg_dedup_cached >= 0)   // (moex: the row cache)
+                std::snprintf(egr, sizeof egr, " (%lld of its %lld rows distinct, %lld of them from the row cache, the rest read once)",
+                              (long long) (st1.eg_dedup_read - st0.eg_dedup_read), qa,
+                              (long long) (st1.eg_dedup_cached - std::max<int64_t>(st0.eg_dedup_cached, 0)));
+            else if (qa > 0)   // moex (#103)
                 std::snprintf(egr, sizeof egr, " (%lld of its %lld rows distinct, read once; the scales from the page cache)",
                               (long long) (st1.eg_dedup_read - st0.eg_dedup_read), qa);
             bool drive_slow = false;   // moex (DSV41_BACKLOG #59): a read the drive's slow mode took, by its numbers below
@@ -672,12 +676,16 @@ int serve(Engine& eng, const ServeOptions& so) {
                          (st1.ms_idle_gate_dev[0] - st0.ms_idle_gate_dev[0]) / 1000.0, (st1.ms_idle_gate_dev[1] - st0.ms_idle_gate_dev[1]) / 1000.0,
                          (st1.ms_idle_ring - st0.ms_idle_ring) / 1000.0, (st1.ms_idle_bounce - st0.ms_idle_bounce) / 1000.0,
                          (st1.ms_idle_refill - st0.ms_idle_refill) / 1000.0, box);
-            if (st1.prompt_adm_free + st1.prompt_adm_hot > st0.prompt_adm_free + st0.prompt_adm_hot)   // moex (DSV41_PLAN §41)
+            if (st1.prompt_adm_free + st1.prompt_adm_hot + st1.prompt_adm_done >
+                st0.prompt_adm_free + st0.prompt_adm_hot + st0.prompt_adm_done) {   // moex (DSV41_PLAN §41; KEEP_DONE)
+                const long long done = (long long) (st1.prompt_adm_done - st0.prompt_adm_done);
                 std::fprintf(stderr, "strata-x serve: prompt path: the SSD cache kept %lld of its reads past its share: %lld in free "
-                                     "slots (STRATA_DSV41_CACHE_FREE), %lld routed by 1 / %s of the rows or more (STRATA_DSV41_PROMPT_HOT)\n",
-                             (long long) (st1.prompt_adm_free + st1.prompt_adm_hot - st0.prompt_adm_free - st0.prompt_adm_hot),
+                                     "slots (STRATA_DSV41_CACHE_FREE), %lld routed by 1 / %s of the rows or more (STRATA_DSV41_PROMPT_HOT)%s\n",
+                             (long long) (st1.prompt_adm_free + st1.prompt_adm_hot - st0.prompt_adm_free - st0.prompt_adm_hot) + done,
                              (long long) (st1.prompt_adm_free - st0.prompt_adm_free), (long long) (st1.prompt_adm_hot - st0.prompt_adm_hot),
-                             std::getenv("STRATA_DSV41_PROMPT_HOT") ? std::getenv("STRATA_DSV41_PROMPT_HOT") : "-");
+                             std::getenv("STRATA_DSV41_PROMPT_HOT") ? std::getenv("STRATA_DSV41_PROMPT_HOT") : "-",
+                             done > 0 ? (", " + std::to_string(done) + " in empty slots or ones of the layers it had finished (STRATA_DSV41_PROMPT_KEEP_DONE)").c_str() : "");
+            }
             // moex (DSV41_BACKLOG #59): blocks the engine reads this often are rewritten by the drive in its lulls, and while it
             // does that (~64 s) it serves ~490 requests a second - three such reads within an hour, and the log counts them
             static std::deque<std::chrono::steady_clock::time_point> slow_reads;

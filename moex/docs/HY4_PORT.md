@@ -470,7 +470,7 @@ Per token, `R` = 4 streams of 3072 (all four the token's embedding row, Q8_0 deq
     follow-up's 3,627 tokens in 14.7 s - a token 12.1-13.4 ms waiting for the routing, 19.4-22.2 ms in the CPU pool
     (62-64 GB/s), 7.5 ms the rest. The same cold 16K read gave 28 s and, minutes later in a spell, 104-112 s (the
     gathering's own timing: a step 1.4-2.2 s when healthy).
-  - **The Engram row cache** (Hy4Eg::RowCache; STRATA_HY4_EG_CACHE_MIB, default 2048, 0 off): the rows read lately, row by row
+  - **The Engram row cache** (Impl::EgRowCache, shared with DeepSeek-V4.1; STRATA_HY4_EG_CACHE_MIB, default 2048, 0 off): the rows read lately, row by row
     (4-way set-associative, 4,096 striped locks), in front of the table. The page cache keeps a 4 KB page for each 96-byte row
     the hashed order scatters - ~1 useful row a page - so a long session's ~15M rows did not fit its ~24 GB and repeats came
     off the drive again; 2 GiB hold ~20M rows. Misses are copied out of the mapping as before: the same bytes (the 16K read's

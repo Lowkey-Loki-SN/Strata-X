@@ -27,9 +27,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
 #include <thread>
@@ -40,6 +42,10 @@
 #include <mutex>
 
 namespace strata::x {
+
+namespace {
+constexpr size_t kEgRowMax = 512;   // moex: the largest GGUF engram row the row cache takes (MXFP8 264 B, IQ4_NL 144)
+}  // namespace
 
 /// moex (DSV41_BACKLOG #138, DSV41_PLAN §75): Stage::pj and heads_mm run a BF16 or FP8 matrix on the F32 input (gemv_dt) and
 /// never read the quantized copy, so the quantize that feeds only such matrices is a launch for nothing - about 1.5 us each,
@@ -1083,6 +1089,7 @@ bool Engine::Impl::rec_io_init(std::string& err) {
         const double f = sh ? std::clamp(std::atof(sh), 0.0, 1.0) : 0.0;
         r->keep_on = true;
         r->kept.assign(r->pool_slots.size(), 0);
+        r->kept_done.assign(r->pool_slots.size(), 0);
         for (const auto& ps : r->pool_slots) r->keep_cap.push_back((int) (f * (double) ps.size()));
         const char* lg = std::getenv("STRATA_DSV41_PROMPT_KEEP_LONG");   // opt-in: a long prompt's reads kept for its later chunks
         const double fl = lg ? std::clamp(std::atof(lg), 0.0, 1.0) : 0.0;
@@ -1132,7 +1139,24 @@ bool Engine::Impl::rec_io_init(std::string& err) {
         // moex (DSV41_BACKLOG #57): every DeepSeek switch set for this start, so a log shows what the config applied
         std::string sw;
         for (char** e = environ; e && *e; ++e)
-            if (strncmp(*e, "STRATA_DSV4", 11) == 0) sw += std::string(sw.empty() ? "" : " ") + (*e + 7);
+            if (strncmp(*e, "STRATA_DSV4", 11) == 0) {
+                std::string kv = *e + 7;   // (moex: a path by its last part - logs get shared)
+                if (const size_t eq = kv.find('='); eq != std::string::npos) {
+                    std::string out = kv.substr(0, eq + 1), part;   // each comma-separated part with a / or \ by its last component
+                    for (size_t a = eq + 1; a <= kv.size(); ++a) {
+                        if (a < kv.size() && kv[a] != ',') {
+                            part += kv[a];
+                            continue;
+                        }
+                        while (part.size() > 1 && (part.back() == '/' || part.back() == '\\')) part.pop_back();
+                        if (const size_t sl = part.find_last_of("/\\"); sl != std::string::npos) part = part.substr(sl + 1);
+                        out += part + (a < kv.size() ? "," : "");
+                        part.clear();
+                    }
+                    kv = out;
+                }
+                sw += std::string(sw.empty() ? "" : " ") + kv;
+            }
         fprintf(stderr, "strata-x: DeepSeek switches: %s\n", sw.empty() ? "none" : sw.c_str());
     }
     rio = std::move(r);
@@ -1210,10 +1234,20 @@ void dsv41_reads_by_layer(double tokens, int n_layer) {
     fprintf(stderr, "\n");
 }
 
-int Engine::Impl::ssd_victim(int64_t key) {
+int Engine::Impl::ssd_victim(int64_t key, int64_t below) {
     RecordIo& r = *rio;
     const int64_t il_k = key / hp.n_expert;
     const uint64_t need = L[(size_t) il_k].rec_stride;
+    if (below >= 0)   // (moex, KEEP_DONE: an empty slot of its pool or a larger one first, whatever its tick)
+        for (size_t pi = (size_t) r.layer_pool[(size_t) il_k]; pi < r.pool_stride.size(); ++pi) {
+            if (r.pool_stride[pi] < need) continue;
+            for (const int i : r.pool_slots[pi]) {
+                const RecordIo::Slot& c = r.cs[(size_t) i];
+                if (c.key >= 0 || c.pin == r.epoch || r.ppin[(size_t) i] || r.hold[(size_t) i] || r.lent[(size_t) i]) continue;
+                if (c.h && !c.h->done.load(std::memory_order_acquire)) continue;
+                return i;
+            }
+        }
     int best = -1, pref = -1;   // the least recently used slot; ... among those holding a layer >= prefer_ge (a long prompt's)
     for (size_t pi = (size_t) r.layer_pool[(size_t) il_k]; best < 0 && pi < r.pool_stride.size(); ++pi) {
         if (r.pool_stride[pi] < need) continue;
@@ -1221,6 +1255,7 @@ int Engine::Impl::ssd_victim(int64_t key) {
             const RecordIo::Slot& c = r.cs[(size_t) i];
             if (c.pin == r.epoch || r.ppin[(size_t) i] || r.hold[(size_t) i] || r.lent[(size_t) i]) continue;
             if (c.h && !c.h->done.load(std::memory_order_acquire)) continue;
+            if (below >= 0 && (c.key < 0 || c.key / hp.n_expert >= below)) continue;   // (KEEP_DONE's: a finished layer's)
             if (r.prefer_ge >= 0 && (c.key < 0 || c.key / hp.n_expert >= r.prefer_ge) &&
                 (pref < 0 || c.tick < r.cs[(size_t) pref].tick))
                 pref = i;
@@ -1282,6 +1317,25 @@ static bool prompt_lru() {
     return on;
 }
 
+// moex, opt-in STRATA_DSV41_PROMPT_KEEP_DONE=1: a short prompt's read past its share takes an empty slot of its
+// pool (or a larger one) first, else the least recently used one holding an expert of a layer below the read's - one the chunk
+// has finished and did not use (the experts it used are pinned, ppin) - so its reads stay in the cache for the follow-ups without evicting what the same
+// prompt needs a few layers on (KEEP_SHARE=1's loss, DSV41_PLAN §41).  Only where the layers below are surely finished: a call of one
+// chunk (several overlap the GPUs on different chunks) and a read issued after its layer's routing for an expert the chunk
+// routes (the stream's read-ahead - GATE_AHEAD, FIRST_AHEAD's first layer, PROMPT_GUESS - can run ahead of the layers below,
+// and its routing can land while such a read is issued); a finished layer's record evicted only while its pool has had under a
+// quarter of its slots evicted that way in the request (empty slots free), so one request does not replace the decode's cached
+// experts wholesale; otherwise, or with no such slot, the rules below.  On a fixed VRAM tier with the route bias off the output
+// should be the same (by mechanism - not confirmed bit for bit; the engine's own runs differ at times, DSV41_PLAN §75's "Run
+// to run"); the adaptive tier's swaps move with the cache, and with the route bias the routing follows it, so measure it
+static bool prompt_keep_done() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DSV41_PROMPT_KEEP_DONE");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
 // moex (DSV41_PLAN §41), two opt-in rules for a short prompt's reads past its share of the SSD cache (STRATA_DSV41_PROMPT_KEEP
 // _SHARE, 0 by default: they went through bounce slots and the cache kept none of them):
 //  * STRATA_DSV41_CACHE_FREE=1: a slot that holds no record takes it (nothing is evicted) - after a start the cache stayed
@@ -1318,7 +1372,24 @@ static int prompt_hot() {
     return d;
 }
 
-int Engine::Impl::prompt_keep_slot(int64_t key, int cnt, int rows, int hot) {   // hot: PROMPT_HOT's divisor (-1: its own)
+// moex - KEEP_DONE's victim: an empty slot of the record's pool (or a larger one), else the least recently used
+// one holding an expert of a layer below `il` the running prompt did not use (ssd_victim's `below`), while that slot's pool has
+// had under a quarter of its slots evicted this way in the request (kept_done; prompt_keep_request zeroes it); -1: none
+int Engine::Impl::keep_done_victim(int64_t key, int64_t il) {
+    RecordIo& r = *rio;
+    const int v = ssd_victim(key, il);
+    if (v < 0 || r.cs[(size_t) v].key < 0) return v;
+    const size_t vp = (size_t) r.cs[(size_t) v].pool;
+    return r.kept_done[vp] < std::max(1, (int) r.pool_slots[vp].size() / 4) ? v : -1;
+}
+
+void Engine::Impl::prompt_keep_request() {
+    if (!rio || rio->kept_done.empty()) return;
+    std::lock_guard<std::mutex> lk(rio->mu);
+    std::fill(rio->kept_done.begin(), rio->kept_done.end(), 0);
+}
+
+int Engine::Impl::prompt_keep_slot(int64_t key, int cnt, int rows, int hot, bool below_done) {   // hot: PROMPT_HOT's divisor (-1: its own)
     RecordIo& r = *rio;
     std::lock_guard<std::mutex> lk(r.mu);
     if (auto it = r.where.find(key); it != r.where.end()) {   // cached (or read by the other stage just now): copied from there
@@ -1345,6 +1416,11 @@ int Engine::Impl::prompt_keep_slot(int64_t key, int cnt, int rows, int hot) {   
     } else if (r.deep_cap > 0 && r.deep_n < r.deep_cap) {   // (moex, §63) past the share in a one-window call: the least recently
         best = ssd_victim(key);                             // used slot (a free one first), held until its layer has run
         deep = best >= 0;
+        share = false;
+    } else if (int v0; prompt_keep_done() && below_done && cnt > 0 && !r.long_now && (v0 = keep_done_victim(key, il)) >= 0) {
+        best = v0;   // (moex, KEEP_DONE) past the share: a routed expert, every layer below finished
+        if (r.cs[(size_t) v0].key >= 0) ++r.kept_done[(size_t) r.cs[(size_t) v0].pool];   // (an empty slot evicts nothing)
+        r.adm_done.fetch_add(1, std::memory_order_relaxed);
         share = false;
     } else if (const int hd = hot >= 0 ? hot : prompt_hot(); !r.long_now && (cache_free() || hd > 0)) {   // (moex, §41) past the share
         const int v = ssd_victim(key);   // (the least recently used: a slot never filled has tick 0)
@@ -1964,6 +2040,169 @@ void Engine::Impl::trace_route(int64_t il, int T, int k, const int32_t* ids) {
     fwrite(ids, sizeof(int32_t), (size_t) T * k, f);
 }
 
+void Engine::Impl::lead_trace(int64_t il, int T, int k, const int32_t* ids, const float* router_d, const DT& bias, cudaStream_t s,
+                              int stage) {
+    static const bool want = [this] {   // (unset - the default - and on every other family: nothing built, nothing registered)
+        const char* p = std::getenv("STRATA_DSV41_LEAD_TRACE");
+        const char* q = std::getenv("STRATA_DSV41_LEAD_SEQ");
+        const bool on = p && *p;
+        if (on && !hp.v41) fprintf(stderr, "strata-x: STRATA_DSV41_LEAD_TRACE is DeepSeek-V4.1's: nothing written for this model\n");
+        if (!on && q && *q) fprintf(stderr, "strata-x: STRATA_DSV41_LEAD_SEQ needs STRATA_DSV41_LEAD_TRACE beside it: nothing written\n");
+        return on;
+    }();
+    if (!want || !hp.v41) return;
+    struct Acc {
+        std::string path;
+        int64_t L = 0, E = 0, calls = 0;
+        uint64_t neg = 0, all = 0;   // leads below -1e-3, of all: none when the trace matches the router's choice (a last bit aside)
+        std::mutex mu;
+        std::vector<uint64_t> n, n03, n1, c, c03, c1;   // routings; and chunks with one (any, lead > 0.3, lead > 1)
+        std::vector<double> w;
+        std::vector<std::vector<float>> b;   // [layer]: the bias (exp_probs_b), copied once
+        FILE* seq = nullptr;                 // STRATA_DSV41_LEAD_SEQ
+        void write() const {   // (the whole table again, through a temporary file: a run cut short keeps the last one)
+            if (path.empty() || n.empty()) return;
+            FILE* f = std::fopen((path + ".tmp").c_str(), "w");
+            if (!f) {
+                static bool said = false;
+                if (!said) fprintf(stderr, "strata-x: STRATA_DSV41_LEAD_TRACE: cannot write the file it names\n");
+                said = true;
+                return;
+            }
+            std::fprintf(f, "# layer expert chosen lead>0.3 lead>1 weight chunks chunks_lead>0.3 chunks_lead>1 (%llu of %llu leads "
+                            "below -0.001)\n", (unsigned long long) neg, (unsigned long long) all);
+            for (int64_t i = 0; i < L * E; ++i)
+                if (n[(size_t) i])
+                    std::fprintf(f, "%lld %lld %llu %llu %llu %.4f %llu %llu %llu\n", (long long) (i / E), (long long) (i % E),
+                                 (unsigned long long) n[(size_t) i], (unsigned long long) n03[(size_t) i], (unsigned long long) n1[(size_t) i],
+                                 w[(size_t) i], (unsigned long long) c[(size_t) i], (unsigned long long) c03[(size_t) i],
+                                 (unsigned long long) c1[(size_t) i]);
+            if (std::fclose(f) == 0) std::rename((path + ".tmp").c_str(), path.c_str());
+        }
+    };
+    // never destroyed - a stage thread may still call in while the process exits - and written at exit under its lock
+    static Acc& acc = *[] {
+        static Acc* a = new Acc;
+        std::atexit([] {
+            std::lock_guard<std::mutex> g(a->mu);
+            a->write();
+        });
+        return a;
+    }();
+    static std::once_flag once;
+    std::call_once(once, [this] {
+        if (const char* p = std::getenv("STRATA_DSV41_LEAD_TRACE"); p && *p) acc.path = p;
+        if (!acc.path.empty() && route_bias_prompt) {   // (the lead is against the routing's own choice, which the bias moves)
+            fprintf(stderr, "strata-x: STRATA_DSV41_LEAD_TRACE is off: the prompt bias is on (STRATA_DSV41_ROUTE_BIAS_PROMPT) - "
+                            "take the trace without it\n");
+            acc.path.clear();
+        }
+        if (const char* p = std::getenv("STRATA_DSV41_LEAD_SEQ"); p && *p && !acc.path.empty())
+            if (!(acc.seq = std::fopen(p, "wb"))) fprintf(stderr, "strata-x: STRATA_DSV41_LEAD_SEQ: cannot write the file it names\n");
+    });
+    if (acc.path.empty() || !hp.v41 || T <= 0 || k <= 0 || il < hp.n_hash || il >= hp.n_layer) return;   // (hash layers: no top-k)
+    const int64_t E = hp.n_expert;
+    std::vector<float> lg((size_t) T * E);
+    if (cudaMemcpyAsync(lg.data(), router_d, lg.size() * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaStreamSynchronize(s) != cudaSuccess) {   // (the error left for the engine's own checks: it may be earlier work's)
+        fprintf(stderr, "strata-x: STRATA_DSV41_LEAD_TRACE: layer %lld's logits could not be read (%s); this call left out\n",
+                (long long) il, cudaGetErrorString(cudaPeekAtLastError()));
+        return;
+    }
+    std::vector<float> bv;
+    {
+        std::lock_guard<std::mutex> g(acc.mu);
+        if (acc.n.empty()) {
+            acc.L = hp.n_layer;
+            acc.E = E;
+            acc.n.assign((size_t) (acc.L * E), 0);
+            acc.n03 = acc.n1 = acc.c = acc.c03 = acc.c1 = acc.n;
+            acc.w.assign((size_t) (acc.L * E), 0.0);
+            acc.b.assign((size_t) acc.L, {});
+        }
+        bv = acc.b[(size_t) il];
+    }
+    if (bv.empty()) {   // (the layer's bias, copied once - outside the lock; the same bytes whichever thread stores it)
+        bv.assign((size_t) E, 0.0f);
+        if (bias && (cudaMemcpyAsync(bv.data(), bias.f(), (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+                     cudaStreamSynchronize(s) != cudaSuccess)) {
+            fprintf(stderr, "strata-x: STRATA_DSV41_LEAD_TRACE: layer %lld's bias could not be read (%s); this call left out\n",
+                    (long long) il, cudaGetErrorString(cudaPeekAtLastError()));   // (left for the engine's checks, as above)
+            return;   // (not stored: the next call tries again)
+        }
+        std::lock_guard<std::mutex> g(acc.mu);
+        acc.b[(size_t) il] = bv;
+    }
+    // this call's counts, outside the lock (the stages' threads call it together)
+    std::vector<uint32_t> n((size_t) E, 0), n03((size_t) E, 0), n1((size_t) E, 0);
+    std::vector<double> w((size_t) E, 0.0);
+    std::vector<float> sw((size_t) E), pv((size_t) E);
+    std::vector<uint8_t> chosen((size_t) E, 0), seen((size_t) E, 0);   // (seen: bit 0 any, 1 lead > 0.3, 2 lead > 1)
+    uint64_t neg = 0, all = 0;
+    for (int t = 0; t < T; ++t) {
+        const float* x = lg.data() + (size_t) t * E;
+        const int32_t* id = ids + (size_t) t * k;
+        for (int64_t e = 0; e < E; ++e) {
+            const float v = std::sqrt(x[e] > 20.0f ? x[e] : log1pf(expf(x[e])));
+            pv[(size_t) e] = std::isnan(v) ? -FLT_MAX : v;   // (route_kernel's sqrt_softplus: NaN ranks last)
+            sw[(size_t) e] = pv[(size_t) e] + bv[(size_t) e];
+        }
+        float wsum = 0.0f;
+        for (int j = 0; j < k; ++j)
+            if (id[j] >= 0 && id[j] < E) {
+                chosen[(size_t) id[j]] = 1;
+                wsum += pv[(size_t) id[j]];
+            }
+        // the best score among the experts not chosen: the margin a chosen one holds over the first left out
+        float out_best = -INFINITY;
+        for (int64_t e = 0; e < E; ++e)
+            if (!chosen[(size_t) e]) out_best = std::max(out_best, sw[(size_t) e]);
+        for (int j = 0; j < k; ++j) {
+            const int32_t e = id[j];
+            if (e < 0 || e >= E || !chosen[(size_t) e]) continue;   // (an id listed twice counts once)
+            chosen[(size_t) e] = 0;
+            const float lead = sw[(size_t) e] - out_best;
+            ++all;
+            neg += lead < -1e-3f;
+            ++n[(size_t) e];
+            n03[(size_t) e] += lead > 0.3f;
+            n1[(size_t) e] += lead > 1.0f;
+            w[(size_t) e] += wsum > 0.0f ? pv[(size_t) e] / wsum : 0.0f;
+            seen[(size_t) e] |= (uint8_t) (1 | (lead > 0.3f ? 2 : 0) | (lead > 1.0f ? 4 : 0));
+        }
+    }
+    std::lock_guard<std::mutex> g(acc.mu);
+    acc.neg += neg;
+    acc.all += all;
+    for (int64_t e = 0; e < E; ++e) {
+        const size_t key = (size_t) (il * E + e);
+        acc.n[key] += n[(size_t) e];
+        acc.n03[key] += n03[(size_t) e];
+        acc.n1[key] += n1[(size_t) e];
+        acc.w[key] += w[(size_t) e];
+        acc.c[key] += (seen[(size_t) e] & 1) != 0;
+        acc.c03[key] += (seen[(size_t) e] & 2) != 0;
+        acc.c1[key] += (seen[(size_t) e] & 4) != 0;
+    }
+    // STRATA_DSV41_LEAD_SEQ=path, beside LEAD_TRACE: each call's record - int32 layer | stage << 16, T, n, then n int32 of
+    // expert | flags << 16 (bit 0 chosen, 1 a lead > 0.3, 2 a lead > 1) - for replaying cache rules offline; a record is
+    // written whole under acc.mu, and a call of several chunks runs its stages on different chunks at once, so a reader
+    // splits each stage's records into chunks (its layers come in order) and pairs the stages' chunks in turn
+    if (acc.seq) {
+        std::vector<int32_t> rec;
+        rec.reserve((size_t) E + 3);
+        rec.push_back((int32_t) il | (int32_t) (stage << 16));
+        rec.push_back(T);
+        rec.push_back(0);
+        for (int64_t e = 0; e < E; ++e)
+            if (seen[(size_t) e]) rec.push_back((int32_t) e | ((int32_t) seen[(size_t) e] << 16));
+        rec[2] = (int32_t) rec.size() - 3;
+        std::fwrite(rec.data(), sizeof(int32_t), rec.size(), acc.seq);
+        std::fflush(acc.seq);
+    }
+    if (++acc.calls % 512 == 0) acc.write();   // (about every 13 chunks of V4.1's 40 layers)
+}
+
 bool Engine::Impl::run_cpu_jobs(int64_t il, std::vector<kc::ExpertJobMulti>& jobs, const std::vector<int64_t>& keys, std::string& err,
                                 const std::vector<int32_t>* ahead, int64_t ahead_layer) {
     const kc::NativeFmt& f = L[(size_t) il].fmt;
@@ -2516,6 +2755,44 @@ bool Engine::Impl::load_engram(std::string& err) {
         }
         if (eg_reader || !eg_mmap)
             fprintf(stderr, "strata-x: engram: STRATA_DSV41_EG_READER / EG_DIRECT read the pack's tables: off with STRATA_DSV41_ENGRAM_GGUF\n");
+        // moex: the row cache in front of the table's reads (Engram::cache) - STRATA_DSV41_EG_ROW_CACHE_MIB MiB
+        // (256; 0: none; at most 64 GiB).  Its memory is touched here, before the SSD tier and the RAM copy are sized from
+        // MemAvailable (load_experts, init_cache), so their budgets leave it room (a row cache filling later took it from
+        // their headroom)
+        double rc_mib = 256.0;
+        if (const char* rcv = std::getenv("STRATA_DSV41_EG_ROW_CACHE_MIB"); rcv && *rcv) {   // (empty: unset)
+            char* endp = nullptr;
+            const double v = std::strtod(rcv, &endp);
+            if (endp == rcv || *endp != '\0' || !std::isfinite(v) || v < 0.0)
+                fprintf(stderr, "strata-x: engram: STRATA_DSV41_EG_ROW_CACHE_MIB=%s is no size in MiB - the row cache keeps 256\n", rcv);
+            else
+                rc_mib = std::min(v, 65536.0);
+        }
+        if (rc_mib > 0 && rb > kEgRowMax) {
+            fprintf(stderr, "strata-x: engram: rows of %llu bytes - no row cache (it takes rows of at most %zu)\n",
+                    (unsigned long long) rb, kEgRowMax);
+        } else if (rc_mib > 0) {
+            // at most an eighth of MemAvailable: the memory is committed here (Linux's overcommit lets a too-large new[] through,
+            // and touching it would then press the desktop into swap)
+            const uint64_t avail = mem_available_bytes();
+            const double cap = avail > 0 ? (double) avail / 8.0 / 1048576.0 : 256.0;   // (MemAvailable unread: 256 MiB at most)
+            if (rc_mib > cap) {
+                fprintf(stderr, "strata-x: engram: a row cache of %.0f MiB cut to %.0f MiB (%s)\n", rc_mib, cap,
+                        avail > 0 ? "an eighth of MemAvailable" : "MemAvailable unread");
+                rc_mib = cap;
+            }
+            try {
+                e->cache.init((int) rb, (uint64_t) (rc_mib * 1048576.0));
+                if (e->cache.on()) std::memset(e->cache.data.get(), 0, (size_t) (e->cache.n_sets * 4 * rb));
+                else fprintf(stderr, "strata-x: engram: a row cache of %g MiB holds no set of 4 rows - none\n", rc_mib);
+            } catch (const std::bad_alloc&) {   // (init sets the cache on last: off, nothing held - the reads go to the drive)
+                fprintf(stderr, "strata-x: engram: no memory for a row cache of %.0f MiB - none\n", rc_mib);
+            }
+            if (e->cache.on())
+                fprintf(stderr, "strata-x: engram: a row cache of %.0f MiB (%llu rows) in front of the table's reads "
+                                "(STRATA_DSV41_EG_ROW_CACHE_MIB; 0: none)\n",
+                        (double) (e->cache.n_sets * 4 * (8 + rb)) / 1048576.0, (unsigned long long) (e->cache.n_sets * 4));
+        }
     }
     for (int j = 0; j < e->L; ++j) {
         const uint64_t rows = (uint64_t) hp.eg_rows[(size_t) j];
@@ -2834,6 +3111,9 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
         const int64_t nu = ustart[(size_t) e.L];
         std::vector<uint8_t> ub((size_t) nu * rb);   // the distinct rows, layer after layer
         std::atomic<bool> bad{false};
+        std::atomic<uint64_t> cached{0};   // moex: of them, the row cache's (Engram::cache)
+        // (... and whether this chunk fills it: one inside the call's tail, or its last - Impl::eg_fill_from, eg_fill_end)
+        const bool fill_dir = pos0 >= eg_fill_from.load(std::memory_order_relaxed) || pos0 + T >= eg_fill_end.load(std::memory_order_relaxed);
         {
             std::vector<std::thread> th;
             const int nt = (int) std::min<int64_t>(kEgThreads, std::max<int64_t>(1, nu));
@@ -2845,9 +3125,15 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
                         return;
                     }
                     int j = 0;
+                    uint64_t hit = 0;
                     for (int64_t k = w; k < nu && !bad.load(std::memory_order_relaxed); k += nt) {
                         while (k >= ustart[(size_t) j + 1]) ++j;
                         const int64_t row = uq[(size_t) j][(size_t) (k - ustart[(size_t) j])];
+                        uint8_t* dst = ub.data() + (size_t) k * rb;
+                        if (e.cache.on() && e.cache.get(Engram::ckey(j, row), dst)) {
+                            ++hit;
+                            continue;
+                        }
                         const uint64_t at = e.goff[(size_t) j] + (uint64_t) row * rb, pg = at & ~(uint64_t) 4095;
                         const size_t need = (size_t) (at - pg) + rb, len = need <= 4096 ? 4096 : 8192;
                         const ssize_t got = pread(e.gfd, page, len, (off_t) pg);
@@ -2855,8 +3141,10 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
                             bad = true;
                             break;
                         }
-                        std::memcpy(ub.data() + (size_t) k * rb, page + (at - pg), rb);
+                        std::memcpy(dst, page + (at - pg), rb);
+                        if (e.cache.on() && fill_dir) e.cache.put(Engram::ckey(j, row), dst);
                     }
+                    cached.fetch_add(hit, std::memory_order_relaxed);
                     std::free(page);
                 });
             for (auto& x : th) x.join();
@@ -2892,6 +3180,7 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
             for (auto& x : th) x.join();
             eg_rows_asked += (uint64_t) T * (j1 - j0) * C;
             eg_rows_read += (uint64_t) nu;
+            eg_rows_cached += cached.load(std::memory_order_relaxed);
             return true;
         }
         static std::atomic<bool> said_g{false};
@@ -3079,17 +3368,35 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
     // split here, so the same bytes land in the same places
     auto ask = [&](int j, int64_t row) {
         if (e.mx8) {
+            // (moex: a decode window asks for no page of a row the cache holds - a prompt chunk's own puts, hundreds of
+            // thousands before its copies, could evict such a row, which would then fault in one page at a time)
+            if (T <= kTmax && e.cache.on() && e.cache.has(Engram::ckey(j, row))) return;
             want(e.w[(size_t) j] + (size_t) row * e.rb, e.rb);
         } else {
             want(e.w[(size_t) j] + (size_t) row * D, (size_t) D);
             want(e.s[(size_t) j] + (size_t) row * SB, (size_t) SB);
         }
     };
+    // moex: a GGUF row through the row cache - the cache's copy, else the mapping's (its page faulted in), kept there by a
+    // decode window (T <= kTmax) or a prompt chunk that may fill it (Impl::eg_fill_from: the mapped reads are a prompt chunk's too
+    // when its O_DIRECT path is off or failed)
+    const bool fill = T <= kTmax || pos0 >= eg_fill_from.load(std::memory_order_relaxed) ||
+                      pos0 + T >= eg_fill_end.load(std::memory_order_relaxed);
+    auto gguf_row = [&](int j, int64_t row, uint8_t* tmp) -> const uint8_t* {
+        const uint8_t* src = e.w[(size_t) j] + (size_t) row * e.rb;
+        if (!e.cache.on()) return src;
+        if (e.cache.get(Engram::ckey(j, row), tmp)) return tmp;
+        if (!fill) return src;
+        std::memcpy(tmp, src, e.rb);   // (its page faulted in here, outside the cache's lock - a fault under a set's lock would
+        e.cache.put(Engram::ckey(j, row), tmp);   // hold every thread that wants that set)
+        return tmp;
+    };
     auto put = [&](int j, int64_t row, uint8_t* wd, uint8_t* sd) {
+        uint8_t tmp[kEgRowMax];
         if (e.iq4nl) {   // moex: the IQ4_NL row as it is, into the codes' place (Stage::engram dequantizes it)
-            std::memcpy(wd, e.w[(size_t) j] + (size_t) row * e.rb, e.rb);
+            std::memcpy(wd, gguf_row(j, row, tmp), e.rb);
         } else if (e.mx8) {
-            const uint8_t* src = e.w[(size_t) j] + (size_t) row * e.rb;
+            const uint8_t* src = gguf_row(j, row, tmp);
             for (int b = 0; b < SB; ++b) {
                 sd[b] = src[(size_t) b * 33];
                 std::memcpy(wd + (size_t) b * 32, src + (size_t) b * 33 + 1, 32);

@@ -136,6 +136,7 @@ struct Stream {
     /// of a 9,918-token chunk's 58.6 s, 2026-10-19), and a long chunk routes nearly every expert - a record it does not
     /// route is dropped once its read has landed (counted as unused)
     bool spec = false;
+    bool one_piece = false;      ///< moex: the call is this one chunk (Stage::one_piece)
     /// moex (DSV41_PLAN §59 P15), STRATA_DSV41_FIRST_AHEAD=N (opt-in; N tokens and up, 2048 if 1): the stream's first layer read
     /// ahead of its routing as `spec` reads each next one - the drive is otherwise idle from the stream's start (on GPU 1: the
     /// hand-off from GPU 0) to its first layer's routing; such a chunk routes nearly every expert, the others are dropped
@@ -151,6 +152,14 @@ struct Stream {
     /// moex (DSV41_BACKLOG #76): a layer-major window's chunk before the last - its MoE reads the layer's streamed experts and
     /// keeps their ring slots for the chunks after it (the last one gives them back)
     bool hold = false;
+    /// moex (STRATA_DSV41_WINDOW_GATE): a gated layer-major window's stream - each layer's routing is the
+    /// union of the window's chunks', which its routing pass publishes (prompt_window); the SSD cache's keep rules get none of
+    /// its counts, as from an ungated window (which records they see follows the union).  pre_ids / pre_wts, set around a chunk's FFN half:
+    /// that chunk's ids and weights from the pass, which moe_prompt takes in place of routing again (the stream holds what
+    /// they route)
+    bool lm_gate = false;
+    const int32_t* pre_ids = nullptr;
+    const float* pre_wts = nullptr;
     /// moex (DSV41_PLAN §33): the ring's records from the call's earlier chunks (Stage::ring_have) - the issuer skips those
     /// entries and marks the ones it adds; the MoE waits for each of a group's copies (they landed at different times)
     std::vector<uint8_t>* have = nullptr;
@@ -586,6 +595,21 @@ int64_t gate_ahead() {
     return v;
 }
 
+/// moex, STRATA_DSV41_WINDOW_GATE=1 (opt-in): a layer-major window's stream gated (Stage::prompt_window)
+bool window_gate() {
+    static const bool v = std::getenv("STRATA_DSV41_WINDOW_GATE") && std::getenv("STRATA_DSV41_WINDOW_GATE")[0] == '1';
+    return v;
+}
+
+/// A gated stream's routing of layer il, which its issuer waits for: each expert's routed rows (at most 255; the issuer reads
+/// the ones above 0) and the rows routed, then the layer - released after them (moe_prompt's, and a gated window's pass)
+void gate_publish(Stream& str, int64_t il, const std::vector<int32_t>& cnt, int rows) {
+    const size_t E = cnt.size();
+    for (size_t e = 0; e < E; ++e) str.routed[(size_t) il * E + e] = (uint8_t) std::min<int32_t>(255, cnt[e]);
+    str.rows.store(rows, std::memory_order_relaxed);
+    str.routed_upto.store(il, std::memory_order_release);
+}
+
 void issue_entry(Stage& g, const Stream::Entry& en, int sl, size_t idx, Prefetch& pf) {
     const Layer& l = g.L[(size_t) en.l];
     uint8_t* dst = g.ring + (size_t) sl * g.ring_stride;
@@ -688,8 +712,9 @@ void read_ahead(Stage& g, Stream& str, Prefetch& pf, size_t from, bool block) {
             continue;
         }
         const Stream::Entry& en = str.seq[pf.next];
+        int64_t gate_upto = -1;   // (moex, KEEP_DONE: the routing the gate saw - a read past it was issued after its layer's routing)
         if (str.gate) {
-            const int64_t known = str.routed_upto.load(std::memory_order_acquire);
+            const int64_t known = gate_upto = str.routed_upto.load(std::memory_order_acquire);
             if (known < en.l) {   // the layer's routing is not known yet: wait for it - or, a long chunk (Stream::spec), read
                 // the next layer's records before it - or the stream's first layer's (§59 P15)
                 if (!(str.spec && en.l == known + 1) && en.l != str.first_l) break;
@@ -700,9 +725,11 @@ void read_ahead(Stage& g, Stream& str, Prefetch& pf, size_t from, bool block) {
         }
         const int64_t key = (int64_t) en.l * E + en.e;
         if (g.m.on_ssd(key) && g.m.rio->keep_on) {   // STRATA_DSV41_PROMPT_KEEP: into a cache slot while the prompt's share lasts
-            const bool known = str.gate && str.routed_upto.load(std::memory_order_acquire) >= en.l;   // (§41: its routing count)
+            // (§41: its routing count - moex: none from a gated window, as from an ungated one)
+            const bool known = str.gate && !str.lm_gate && str.routed_upto.load(std::memory_order_acquire) >= en.l;
             const int ci = g.m.prompt_keep_slot(key, known ? str.routed[(size_t) en.l * E + en.e] : 0,
-                                                 known ? str.rows.load(std::memory_order_relaxed) : 0);
+                                                 known ? str.rows.load(std::memory_order_relaxed) : 0, -1,
+                                                 str.one_piece && gate_upto >= en.l);
             if (ci >= 0) {
                 pf.q.push_back({pf.next, -1 - ci, g.m.rio->cs[(size_t) ci].h});
                 ++pf.next;
@@ -825,7 +852,7 @@ void start_issuer(Stage& g, Stream& str) {
                     if (str.stop.load(std::memory_order_acquire)) return;
                     if (str.spec || en.l == str.first_l) read_ahead(g, str, pf, idx, false);   // the layer's records while its
                                                                                                 // routing comes
-                    guess_reads(g, str, pf, (int) en.l);   // (moex, §62: or its guessed ones)
+                    if (!str.lm_gate) guess_reads(g, str, pf, (int) en.l);   // (moex, §62: or its guessed ones; none in a gated window)
                     idle_turn(g, pf, &Engine::Impl::RecordIo::us_gate, [] { std::this_thread::yield(); });
                 }
                 if (str.guess_l == (int) en.l && !str.guess_e.empty()) {   // (§62) the guess's reads the routing took
@@ -835,6 +862,8 @@ void start_issuer(Stage& g, Stream& str) {
                 if (!str.routed[(size_t) en.l * g.hp.n_expert + en.e]) {   // the consumer gives its slot back unread
                     drop_before(g, pf, idx + 1);   // ... and a read of it before the routing leaves the queue
                     str.issued.store(idx + 1, std::memory_order_release);
+                    if (str.lm_gate) g.hb_issued.store(idx + 1, std::memory_order_relaxed);   // (moex: a gated window's
+                                                                                                  // heartbeat counts it too)
                     continue;
                 }
             }
@@ -883,8 +912,14 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     const int nx = lat ? (int) hp.ex() : n;
     const int R = T * k;
     const auto t0 = clk::now();
-    gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: 2 E logits)
-    route(il, T, d_toks, m.prompt_pen_for(il));   // DeepSeek-V4's hash layers: the chunk's tokens (prompt_chunk uploaded them)
+    if (str.pre_ids) {   // moex: a gated window's routing pass routed the chunk - its ids and weights
+        // (`router` then holds the window's last chunk's logits, not this chunk's: nothing below reads it here)
+        cudaMemcpyAsync(ids, str.pre_ids, (size_t) R * sizeof(int32_t), cudaMemcpyDeviceToDevice, s);
+        cudaMemcpyAsync(wts, str.pre_wts, (size_t) R * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    } else {
+        gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: 2 E logits)
+        route(il, T, d_toks, m.prompt_pen_for(il));   // DeepSeek-V4's hash layers: the chunk's tokens (prompt_chunk uploaded them)
+    }
     if (!sync_check("MoE routing", il, err)) return false;
     cudaMemcpyAsync(h_ids, ids, (size_t) R * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
     cudaEventRecord(ev, s);
@@ -899,6 +934,8 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "the routing's readback failed");
     st.ms_prefill_wait += ms_since(tw);
     m.trace_route(1000 + il, T, k, h_ids);   // (STRATA_ROUTE_TRACE: a prompt chunk's layer, marked + 1000)
+    if (!image_batch && !img_mix && !str.pre_ids)   // (moex: LEAD_TRACE; text only - a gated window's routing pass traces its own)
+        m.lead_trace(il, T, k, h_ids, router, l.probs_b, s, di);
     // the counting sort by expert (token order kept within an expert)
     std::vector<int32_t> cnt((size_t) E, 0), off((size_t) E + 1, 0);
     for (int i = 0; i < R; ++i) {
@@ -916,7 +953,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
         return e && e[0] == '1';
     }();
     // (a call of one chunk at a time: a layer-major window runs each layer over its chunks before the next layer)
-    if ((guess_log || prompt_guess() > 0) && str.gate && m.rio && !str.hold && T <= 4096) {
+    if ((guess_log || prompt_guess() > 0) && str.gate && m.rio && !str.hold && !str.lm_gate && T <= 4096) {
         if (guess_log && gs_for[il & 1] == il && gs_str[il & 1] == &str && gs_rows[il & 1] == T) {   // (its copy landed: the routing's sync came after it)
             const int32_t* gh = gs_hb[il & 1];
             std::vector<int32_t> votes((size_t) E, 0);
@@ -987,11 +1024,9 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             std::fill(std::begin(gs_n), std::end(gs_n), 0);
         }
     }
-    if (str.gate) {   // the issuer waits for this: a short chunk on the SSD tier reads only the routed experts
-        for (int e = 0; e < E; ++e) str.routed[(size_t) il * E + e] = (uint8_t) std::min<int32_t>(255, cnt[(size_t) e]);
-        str.rows.store(T, std::memory_order_relaxed);
-        str.routed_upto.store(il, std::memory_order_release);
-    }
+    // the issuer waits for this: a short chunk on the SSD tier reads only the routed experts (moex: a gated window's
+    // routing pass published the union of its chunks')
+    if (str.gate && !str.pre_ids) gate_publish(str, il, cnt, T);
     int32_t* src_h = h_grp;
     int32_t* slot_h = h_grp + R;
     {
@@ -1209,6 +1244,7 @@ bool Stage::moe_prompt_cpu(int il, int T, std::string& err) {
     if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "the routing's readback failed");
     st.ms_prefill_wait += ms_since(tw);
     m.trace_route(1000 + il, T, k, h_ids);   // (STRATA_ROUTE_TRACE: a prompt chunk's layer, marked + 1000)
+    if (!image_batch && !img_mix) m.lead_trace(il, T, k, h_ids, router, l.probs_b, s, di);   // (moex: LEAD_TRACE; text only)
     // the counting sort, the resident experts' rows first
     std::vector<int32_t> cnt((size_t) E, 0), off((size_t) E, 0);
     for (int i = 0; i < R; ++i) {
@@ -1413,6 +1449,7 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
     if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "the routing's readback failed");
     st.ms_prefill_wait += ms_since(tw);
     m.trace_route(1000 + il, T, k, h_ids);   // (STRATA_ROUTE_TRACE: a prompt chunk's layer, marked + 1000)
+    if (!image_batch && !img_mix) m.lead_trace(il, T, k, h_ids, router, l.probs_b, s, di);   // (moex: LEAD_TRACE; text only)
     // the previous shared layer's copies: done (this stream waited for them before its products), so their span is final
     if (sh_pend_bytes > 0.0) {
         float ms = 0.0f;
@@ -1685,6 +1722,8 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
 }
 
 bool Stage::moe_chunk(int il, int T, Stream& str, std::string& err) {
+    if (str.pre_ids && (cpu_moe || share))   // (moex: a gated window's routing is moe_prompt's to take, and the stream's)
+        return m.fail(err, "a gated window's routing reached a MoE that routes on its own");
     if (cpu_moe) return moe_prompt_cpu(il, T, err);
     if (share) return moe_prompt_share(il, T, err);
     return moe_prompt(il, T, str, err);
@@ -1793,7 +1832,8 @@ bool Stage::prompt_layer(int il, int T, int64_t pos0, Stream& str, std::string& 
     }
     if (half == 1) return true;
     if (m.last_ring_only(il)) return true;   // moex (§59 P1): the last layer's ring rows are in; its output is never read
-    // the FFN half: the reads in sub-batches, the routed experts over the whole chunk
+    // the FFN half: the reads in sub-batches, the routed experts over the whole chunk (moex: a gated window's routing pass,
+    // prompt_window's route_window, runs this front and moe_prompt's routing for every chunk first - keep them alike)
     for (int b0 = 0; b0 < T; b0 += SB) {
         const int tn = std::min(SB, T - b0);
         mix_in(il, tn, R + (size_t) b0 * hcn, cur + (size_t) b0 * n, coef + (size_t) b0 * 24, false);
@@ -1917,6 +1957,7 @@ bool Stage::prompt_chunk(const int32_t* toks, const float* hand_in, int T, int64
                 add_layer(il);
         if (nextn && hp.arch == Arch::glm5 && ahead) add_layer(hp.n_layer);
         if (first_ahead_on && !str.seq.empty()) str.first_l = str.seq.front().l;   // (§59 P15)
+        str.one_piece = one_piece;   // (moex, KEEP_DONE)
         // moex (DSV41_PLAN §33), STRATA_DSV41_RING_KEEP=1: a call's chunks that stream one layer, the tails deferred - the
         // records stay in the ring for the call's later chunks, each of which reads only the routed ones it lacks (the slot of
         // an entry is its index: the ring holds the whole layer)
@@ -2301,6 +2342,37 @@ void Stage::eg_lm_fetch(int b, const std::vector<LmChunk>& w) {
     });
 }
 
+bool Stage::lw_grow(int K, int64_t rows, std::string& err) {
+    if (lw_ids && lw_k >= K && lw_cap >= rows) return true;
+    K = std::max(K, lw_k);   // (never smaller than before in either: windows of several shapes take turns)
+    rows = std::max(rows, lw_cap);
+    cudaSetDevice(dev);
+    cudaStreamSynchronize(s);   // (the window before's chunks may still read the old ones)
+    auto drop = [&] {
+        for (void* p : {(void*) lw_ids, (void*) lw_wts, (void*) lw_cpre}) dfree(p);
+        lw_ids = nullptr;
+        lw_wts = nullptr;
+        lw_cpre = nullptr;
+        lw_k = 0;
+        lw_cap = 0;
+    };
+    drop();
+    const size_t n = (size_t) K * (size_t) rows * (size_t) hp.n_used;
+    if (!(lw_ids = dalloc<int32_t>(n, err)) || !(lw_wts = dalloc<float>(n, err)) || !(lw_cpre = dalloc<float>((size_t) rows * 24, err))) {
+        drop();
+        return false;
+    }
+    // dalloc zeroes them on the legacy stream, which the stage's non-blocking streams do not wait for: done before any use
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        drop();
+        err = "the window gate's buffers: their zeroing failed";
+        return false;
+    }
+    lw_k = K;
+    lw_cap = rows;
+    return true;
+}
+
 void Stage::eg_lm_drop() {
     for (int b = 0; b < 2; ++b)
         if (eg_lm_job[b].valid()) eg_lm_job[b].get();
@@ -2418,8 +2490,13 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
             if (!lm_next.empty() && (egc.empty() || lmh_wk > 0)) eg_lm_fetch(1 - eg_b, lm_next);
         }
         eg_next_T = 0;   // (no fetch of prompt_layer's own: the window's are under way)
+        // moex (DSV41_PLAN §59 P7), STRATA_DSV41_LM_SPLIT=1: each layer's attention halves of the window's chunks, then their
+        // FFN halves - the next layer's records copy into the ring behind the K attention halves, not behind one; a stop only
+        // at a layer's start (every chunk through the layer before).  The same kernels on the same rows: exact
+        static const bool lm_split_env = std::getenv("STRATA_DSV41_LM_SPLIT") && std::getenv("STRATA_DSV41_LM_SPLIT")[0] == '1';
+        const bool lm_split = lm_split_env && !host;   // (§63: a host window runs each layer whole - its rows go up once a layer)
         // 3. the stream: every non-resident expert of the stage's MoE layers, layer by layer in id order, ungated (the window
-        //    routes nearly every expert, and the issuer reads the next layer while this one's chunks run)
+        //    routes nearly every expert, and the issuer reads the next layer while this one's chunks run) - or gated (below)
         Stream str;
         str.start.assign((size_t) m.n_load + 1, 0);
         for (int64_t il = lb; il < le; ++il) {
@@ -2431,6 +2508,41 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
             if (str.start[(size_t) il + 1] - str.start[(size_t) il] > (size_t) ring_n)
                 return m.fail(err, "a layer-major window: layer " + std::to_string(il) + " streams more experts than the ring holds");
         }
+        // moex, opt-in STRATA_DSV41_WINDOW_GATE=1: the stream gated - each MoE layer's routing, every chunk's, at the start
+        // of its FFN pass (route_window), and the issuer reads only the experts some chunk routes.  Ungated the window reads
+        // every non-resident expert of its layers, whose drive tail goes mostly unrouted under the prompt bias (the cached
+        // ones' scores are not biased).  The split's FFN pass only (a chunk's routing needs its attention half),
+        // DeepSeek-V4.1 on the SSD tier, text.  The drive no longer reads a layer ahead of its routing: a layer's reads wait
+        // for its attention pass (without the prompt bias the window routes most of its experts: little is saved)
+        bool wgate = false;
+        if (window_gate()) {
+            static const char* const whys[] = {"DeepSeek-V4.1 on the SSD tier", "STRATA_DSV41_LM_SPLIT=1",
+                                               "a window whose rows stay on the GPU (not STRATA_DSV41_LM_HOST's)",
+                                               "a text window streaming its experts", "a run without the probe recorder",
+                                               "its buffers, which could not be had on this GPU"};
+            const int why = !hp.v41 || !m.rio ? 0 : !lm_split_env ? 1 : host ? 2 : cpu_moe || share || image_batch || img_mix ? 3
+                          : m.rec ? 4 : lw_off ? 5 : -1;   // (the recorder: the pass's FFN mixer would record its probes twice)
+            wgate = why < 0;
+            if (wgate && !lw_grow(K, TM, err)) {
+                cudaGetLastError();   // (the failed allocation's error is no window's)
+                fprintf(stderr, "strata-x: the window gate's buffers (GPU %d): %s - this stage's windows stream ungated from here on\n",
+                        dev, err.c_str());
+                err.clear();
+                lw_off = true;   // (not tried again for every window: each try syncs the GPU)
+                wgate = false;
+            }
+            static std::atomic<bool> said_on{false}, said_off[6] = {};
+            if (wgate && !said_on.exchange(true))
+                fprintf(stderr, "strata-x: the window gate (STRATA_DSV41_WINDOW_GATE): a layer-major window's stream is gated - each "
+                                "layer's routing, every chunk's, before its FFN halves, and only the experts some chunk routes read\n");
+            if (why >= 0 && why < 5 && !said_off[why].exchange(true))
+                fprintf(stderr, "strata-x: the window gate (STRATA_DSV41_WINDOW_GATE) needs %s - a window's stream is not gated\n", whys[why]);
+        }
+        if (wgate) {
+            str.gate = true;
+            str.lm_gate = true;
+            str.routed.assign((size_t) m.n_load * E, 0);
+        }
         struct Join {
             Stream& s;
             ~Join() { stop_issuer(s); }
@@ -2438,6 +2550,52 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
         hb_total = str.seq.size();
         hb_issued = 0;
         start_issuer(*this, str);
+        // (the gate) the routing of layer il, every chunk's - its FFN mixer as the chunk's FFN half runs it, the router, the top-k
+        // with the prompt's table - into the chunk's slice of lw_ids / lw_wts; then the union published, which the issuer
+        // waits for.  V4.1's FFN mixer reads the chunk's carried pre-mix and leaves this half's in its place: it is put back
+        // after, so the FFN half reads what it reads without the pass.  (It repeats prompt_layer's FFN-half front and moe_prompt's
+        // routing: keep the three alike.)
+        const int kk = (int) hp.n_used;
+        const size_t hcn = (size_t) hp.hc * n;
+        auto route_window = [&](int64_t il) -> bool {
+            const auto tr = clk::now();   // (the pass's time is the MoE's, as moe_prompt's routing is; its readbacks the wait)
+            const Layer& l = L[(size_t) il];
+            std::vector<int32_t> cnt((size_t) E, 0);
+            int rows = 0;
+            if (!m.last_ring_only(il))   // (its FFN half does not run: nothing routed, every entry goes back unread)
+                for (int c = 0; c < K; ++c) {
+                    const int T = w[(size_t) c].T, Rk = T * kk;
+                    lm_rows(c);
+                    img_pos0 = w[(size_t) c].pos0;
+                    cudaMemcpyAsync(lw_cpre, cpre, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                    for (int b0 = 0; b0 < T; b0 += SB) {
+                        const int tn = std::min(SB, T - b0);
+                        mix_in((int) il, tn, R + (size_t) b0 * hcn, cur + (size_t) b0 * n, coef + (size_t) b0 * 24, false);
+                    }
+                    cudaMemcpyAsync(cpre, lw_cpre, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                    if (!sync_check("FFN norm", (int) il, err) || !nan_check("FFN norm", (int) il, cur, (size_t) T * n, err)) return false;
+                    gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);
+                    route((int) il, T, d_toks, m.prompt_pen_for(il));
+                    if (!sync_check("MoE routing", (int) il, err)) return false;
+                    cudaMemcpyAsync(lw_ids + (size_t) c * lw_cap * kk, ids, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToDevice, s);
+                    cudaMemcpyAsync(lw_wts + (size_t) c * lw_cap * kk, wts, (size_t) Rk * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                    cudaMemcpyAsync(h_ids, ids, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+                    cudaEventRecord(ev, s);
+                    const auto tw = clk::now();
+                    if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "a gated window's routing readback failed");
+                    st.ms_prefill_wait += ms_since(tw);
+                    m.lead_trace(il, T, kk, h_ids, router, l.probs_b, s, di);   // (LEAD_TRACE, as moe_prompt's)
+                    for (int i = 0; i < Rk; ++i) {
+                        const int e = h_ids[i];
+                        if (e < 0 || e >= E) return m.fail(err, "router produced expert " + std::to_string(e));
+                        cnt[(size_t) e]++;
+                    }
+                    rows += T;
+                }
+            gate_publish(str, il, cnt, rows);
+            st.ms_prefill_moe += ms_since(tr);
+            return true;
+        };
         // 4. the running state's copies: the window's start (when no copy holds it yet: a call's first window) and each
         //    chunk end, put together as each layer finishes that chunk
         if (!run_snap_at(w[0].pos0)) run_snap_take(w[0].pos0);
@@ -2463,11 +2621,6 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
                 rel_q.pop_front();
             }
         };
-        // moex (DSV41_PLAN §59 P7), STRATA_DSV41_LM_SPLIT=1: each layer's attention halves of the window's chunks, then their
-        // FFN halves - the next layer's records copy into the ring behind the K attention halves, not behind one; a stop only
-        // at a layer's start (every chunk through the layer before).  The same kernels on the same rows: exact
-        static const bool lm_split_env = std::getenv("STRATA_DSV41_LM_SPLIT") && std::getenv("STRATA_DSV41_LM_SPLIT")[0] == '1';
-        const bool lm_split = lm_split_env && !host;   // (§63: a host window runs each layer whole - its rows go up once a layer)
         for (int64_t il = lb; il < le && stopped_il < 0; ++il) {
             if (lm_release) release_done(false);
             for (int pass = 0; pass < (lm_split ? 2 : 1) && stopped_il < 0; ++pass)
@@ -2518,9 +2671,18 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
                     str.k = str.start[(size_t) il];
                     str.hold = c + 1 < K;
                 }
+                if (wgate && half == 2 && hp.is_moe(il)) {   // (the gate) the FFN pass: every chunk routed first, then each its own
+                    if (c == 0 && !route_window(il)) return false;
+                    lm_rows(c);   // (the pass moved the rows)
+                    str.pre_ids = lw_ids + (size_t) c * lw_cap * kk;
+                    str.pre_wts = lw_wts + (size_t) c * lw_cap * kk;
+                }
                 hb_il = (int) il;
                 hb_c = c;
-                if (!prompt_layer((int) il, w[(size_t) c].T, w[(size_t) c].pos0, str, err, half)) return false;
+                const bool lay_ok = prompt_layer((int) il, w[(size_t) c].T, w[(size_t) c].pos0, str, err, half);
+                str.pre_ids = nullptr;
+                str.pre_wts = nullptr;
+                if (!lay_ok) return false;
                 // the chunk end's copy of the layer's running state (its ring, its compressor's rows): the attention half
                 // writes it, so in the split it is taken after that half - before the next chunk's moves it on
                 if (half != 2 && ends[(size_t) c]) run_snap_layer(il, *ends[(size_t) c]);
@@ -2824,6 +2986,16 @@ void Engine::Impl::pl_add(int64_t k) {
 
 bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail, std::string& err) {
     if (n <= 0) return true;
+    // moex: where this call starts filling the engram row cache (Impl::eg_fill_from)
+    {
+        int64_t from = INT64_MIN;
+        if (eg && eg->cache.on()) {
+            const int64_t per = std::max<int64_t>(1, (int64_t) eg->L * eg->cols), half = (int64_t) (eg->cache.n_sets * 4 / 2) / per;
+            if ((int64_t) n > half) from = pos0 + n - half;
+        }
+        eg_fill_from.store(from, std::memory_order_relaxed);
+        eg_fill_end.store(pos0 + n, std::memory_order_relaxed);
+    }
     // moex (STRATA_HY4_KV_GROW): the sparse layers' caches mapped through the read (before any slot is lent)
     if ((hp.arch == Arch::hy4 || hp.arch == Arch::ernie) && kv_grow && !hy4_kv_ensure(pos0 + n + kTmax + 16, err)) return false;
     prompt_end = pos0 + n;
@@ -2892,6 +3064,9 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     }
     const int TM = *std::max_element(plan.begin(), plan.end());
     last_prompt_chunks = (int) plan.size();
+    // moex: a call of one piece - the plan ends a chunk at every checkpoint cut (its bounds), so one chunk is
+    // one piece, which the stages run one after the other (PROMPT_KEEP_DONE's "every layer below finished")
+    for (auto& gp : stages) gp->one_piece = plan.size() == 1;
     if (rio && rio->keep_on && !rio->keep_cap_long.empty() && rio->keep_cap_long[0] > 0 && plan.size() >= 2 &&
         replay_layer >= 0) {   // STRATA_DSV41_PROMPT_KEEP_LONG: a long prompt's chunks share the layers below
         std::lock_guard<std::mutex> lk(rio->mu);                         // the replayed ones - kept for its later chunks

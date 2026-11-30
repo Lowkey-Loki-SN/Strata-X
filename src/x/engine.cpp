@@ -1238,6 +1238,7 @@ const EngineStats& Engine::stats() const {
         s.prompt_kept = m.rio->kept_total.load();
         s.prompt_adm_free = m.rio->adm_free.load();
         s.prompt_adm_hot = m.rio->adm_hot.load();
+        s.prompt_adm_done = m.rio->adm_done.load();
         s.prompt_sync = m.rio->prompt_sync.load();
         s.prompt_orphan = m.rio->prompt_orphan.load();
         s.ms_idle_lend = m.rio->us_lend.load() / 1000.0;
@@ -1249,6 +1250,7 @@ const EngineStats& Engine::stats() const {
         s.ms_eg_rows = m.us_eg_rows.load() / 1000.0;
         s.eg_dedup_asked = (int64_t) m.eg_rows_asked.load();
         s.eg_dedup_read = (int64_t) m.eg_rows_read.load();
+        if (m.eg && m.eg->cache.on()) s.eg_dedup_cached = (int64_t) m.eg_rows_cached.load();
     }
     if (m.heg) {   // moex: Hy4-flash's Engram row cache (no record files: outside DeepSeek-V4.1's block above)
         s.hy4_eg_hits = m.heg->cache.hits.load(std::memory_order_relaxed);
@@ -1717,6 +1719,7 @@ bool Engine::window(const int32_t* tokens, int T, int64_t pos0, bool keep, std::
 /// it needs - decode windows of 8 (Strata's short reads).
 bool Engine::prefill(const int32_t* tokens, int n, int64_t pos0, std::string& err) {
     Impl& m = *p_;
+    m.prompt_keep_request();   // (moex: a request of its own - KEEP_DONE's quarter of each pool counts per request)
     const bool batched = n > m.prompt_short && m.opt.prefill_chunk != -1 && m.gub_max > 0 && m.mmq_all && mmq::built();
     if (batched) return m.prompt(tokens, n, pos0, n, err);
     for (int i = 0; i < n; i += kTmax)
@@ -1755,6 +1758,7 @@ void Engine::Impl::rollback_to(int n_keep) {
 
 bool Engine::generate(const std::vector<int32_t>& prompt, int n_gen, bool use_mtp, GenResult& r, std::string& err) {
     Impl& m = *p_;
+    m.prompt_keep_request();   // (moex: a request of its own - KEEP_DONE's quarter of each pool counts per request)
     r = GenResult{};
     const int N = (int) prompt.size();
     if (N == 0) return m.fail(err, "empty prompt");

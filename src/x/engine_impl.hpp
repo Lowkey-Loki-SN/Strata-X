@@ -465,6 +465,18 @@ public:
     };
     int lm_k = 0;                    ///< the window's chunks the next lend makes room for (Impl::prompt sets it; 0: off)
     std::vector<LmRows> lmw;         ///< [chunk of the window], carved by lend
+    /// moex, opt-in STRATA_DSV41_WINDOW_GATE=1: a window's stream gated - each MoE layer's routing, every
+    /// chunk's, before the layer's FFN halves (prompt_window), and the issuer reads the experts some chunk routes (the others'
+    /// slots go back unread) in place of every non-resident one.  lw_ids / lw_wts: chunk c's ids and weights at c x lw_cap x k
+    /// (Stream::pre_ids hands the running chunk's to moe_prompt); lw_cpre: a chunk's carried pre-mix kept across its routing
+    /// (V4.1's FFN mixer writes it).  Device memory of its own, grown as windows need (lw_grow), kept for the stage's life
+    int32_t* lw_ids = nullptr;
+    float* lw_wts = nullptr;
+    float* lw_cpre = nullptr;
+    int64_t lw_cap = 0;              ///< the rows of a chunk's slice
+    int lw_k = 0;                    ///< ... and the slices
+    bool lw_off = false;             ///< ... could not be allocated once: this stage's windows stream ungated from then on
+    bool lw_grow(int K, int64_t rows, std::string& err);   ///< the buffers for K chunks of up to `rows` rows
     /// moex (DSV41_PLAN §63), opt-in STRATA_DSV41_LM_HOST=1: a window of more chunks than the loan holds rows for - lm_win of
     /// them, their rows in pinned host memory (lmh: per chunk [R | the carried pre-mix | the top-k lists | the candidate masks],
     /// each part T rows long, so the first two are the hand-off's layout), the loan's lm_k sets their staging ring: (layer,
@@ -871,6 +883,9 @@ public:
     /// pool concurrently, their rows after the GPU's in the row map
     bool moe_prompt_cpu(int il, int T, std::string& err);
     bool cpu_moe = false;            ///< this prompt run streams nothing (Engine::Impl::prompt sets it)
+    /// moex: this call is one piece (its chunk not cut by a checkpoint): the stages run it one after the other,
+    /// so a layer's read issued after its routing finds every layer below finished (Engine::Impl::prompt sets it; KEEP_DONE)
+    bool one_piece = false;
     float* h_cx = nullptr;           ///< pinned (rows, n): the chunk's FFN inputs for the CPU pool
     float* h_cdm = nullptr;          ///< pinned (rows * k, n): the CPU's expert rows
     int64_t h_cx_rows = 0, h_cdm_rows = 0;
@@ -1242,6 +1257,31 @@ struct Engine::Impl {
     bool hy_mpos_live = false;          ///< the device tables hold a picture's positions (a header other than {0, 0, 0})
     std::vector<int32_t> h_mpos;        ///< the host copy (header as int32 pairs, then the triples)
     bool load_engram_hy4(std::string& err);   ///< after bind_layers: the table mapped (no-op without an Engram, or not Hy4)
+    /// moex (2026-11-19): an Engram's rows read lately, row by row - a 4-way set-associative cache, a lock a set (Hy4-flash's,
+    /// and DeepSeek-V4.1's).  The page cache keeps a 4 KB page for each 96-byte row the table's hashed order
+    /// scatters: ~1 useful row a page, so ~24 GB of it held ~6M of a long session's rows and the rest came off the
+    /// drive again.  Rows are copied out of the table on a miss: the same bytes.  Hy4-flash: STRATA_HY4_EG_CACHE_MIB sizes it (default 2048; 0: none), its memory touched only as rows arrive;
+    /// DeepSeek-V4.1: STRATA_DSV41_EG_ROW_CACHE_MIB (256), touched at its load.
+    struct EgRowCache {
+        int rb = 0;
+        uint64_t n_sets = 0;
+        std::unique_ptr<uint64_t[]> key;              ///< n_sets x 4: row + 1 (0: empty)
+        std::unique_ptr<uint8_t[]> data;              ///< n_sets x 4 x rb
+        /// a set's lock: one of 4,096 striped mutexes (a spin lock a set stalled the prompt's 2 x 32 gathering threads whenever
+        /// a holder was preempted: a 16K read 28 -> 109 s)
+        struct alignas(64) Stripe {
+            std::mutex mu;
+        };
+        static constexpr int kStripes = 4096;
+        std::unique_ptr<Stripe[]> lk;
+        std::unique_ptr<uint8_t[]> victim;            ///< a set's next way to replace
+        std::atomic<uint64_t> hits{0}, misses{0};
+        bool on() const { return n_sets > 0; }
+        void init(int row_bytes, uint64_t bytes);
+        bool get(uint64_t row, uint8_t* out);
+        void put(uint64_t row, const uint8_t* in);
+        bool has(uint64_t row);   ///< (moex) held now, nothing copied or counted
+    };
     /// The Engram's table (per_layer_token_embd, FP8 E4M3 rows of `dim` bytes in the GGUF), the compressed id of every
     /// position read so far, and the staging of a window's rows ([slot j][cap][cols][dim]) and validity ([cap][cols])
     struct Hy4Eg {
@@ -1255,30 +1295,7 @@ struct Engine::Impl {
         uint8_t* h_rows = nullptr;
         float* h_valid = nullptr;
         int cap = 0;
-        /// moex (2026-11-19): the rows read lately, row by row - a 4-way set-associative cache, a lock a set.  The page cache
-        /// keeps a 4 KB page for each 96-byte row the table's hashed order scatters: ~1 useful row a page, so ~24 GB of it held
-        /// ~6M of a long session's rows and the rest came off the drive again.  Rows are copied out of the table on a miss: the
-        /// same bytes.  STRATA_HY4_EG_CACHE_MIB sizes it (default 2048; 0: none); its memory is touched only as rows arrive.
-        struct RowCache {
-            int rb = 0;
-            uint64_t n_sets = 0;
-            std::unique_ptr<uint64_t[]> key;              ///< n_sets x 4: row + 1 (0: empty)
-            std::unique_ptr<uint8_t[]> data;              ///< n_sets x 4 x rb
-            /// a set's lock: one of 4,096 striped mutexes (a spin lock a set stalled the prompt's 2 x 32 gathering threads whenever
-            /// a holder was preempted: a 16K read 28 -> 109 s)
-            struct alignas(64) Stripe {
-                std::mutex mu;
-            };
-            static constexpr int kStripes = 4096;
-            std::unique_ptr<Stripe[]> lk;
-            std::unique_ptr<uint8_t[]> victim;            ///< a set's next way to replace
-            std::atomic<uint64_t> hits{0}, misses{0};
-            bool on() const { return n_sets > 0; }
-            void init(int row_bytes, uint64_t bytes);
-            bool get(uint64_t row, uint8_t* out);
-            void put(uint64_t row, const uint8_t* in);
-        };
-        RowCache cache;
+        EgRowCache cache;   ///< (the row cache: Impl::EgRowCache, shared with DeepSeek-V4.1's Engram)
     };
     std::unique_ptr<Hy4Eg> heg;
     /// moex (2026-11-19), opt-in STRATA_HY4_KV_GROW=1: Hy4-flash's sparse layers' caches and pooled keys on CUDA VMM - the
@@ -1391,6 +1408,7 @@ struct Engine::Impl {
         std::mutex mu;
         std::vector<uint8_t> ppin;                   ///< [slot]: used by the running prompt
         std::vector<int> keep_cap, kept;             ///< [pool]: the slots a prompt may fill, and how many it has
+        std::vector<int> kept_done;                  ///< moex: [pool] KEEP_DONE's evictions this request
         /// A prompt of two or more chunks streams layers 0 .. replay_layer - 1 once a chunk: with STRATA_DSV41_PROMPT_KEEP_LONG=F
         /// (opt-in, on in strata-dsv41.json: the cold 44K read's drive bytes -27%, DSV41_BACKLOG #29) its reads of them are
         /// kept, up to F of each pool, so its later chunks find them in RAM,
@@ -1402,6 +1420,7 @@ struct Engine::Impl {
         bool keep_on = false;
         std::atomic<int64_t> kept_total{0};          ///< records the prompts read into the cache (stats)
         std::atomic<int64_t> adm_free{0}, adm_hot{0};   ///< moex (§41): of them past the share, into free slots / routed by 1 / D
+        std::atomic<int64_t> adm_done{0};   ///< moex: ... by KEEP_DONE (an empty slot or a finished layer's)
         /// moex (DSV41_PLAN §63): a call read in one host window - its read-ahead takes the least recently used slot past the share,
         /// up to deep_cap held at once (dpin: such a slot, deep_n of them; a layer's go back once its chunks have run it,
         /// prompt_keep_release), so the drive reads layers ahead while GPU 0 runs a long one; adm_deep counts them
@@ -1438,8 +1457,12 @@ struct Engine::Impl {
     /// The SSD cache's slot for `key`, its read submitted when absent (demand or read-ahead); -1: every slot pinned or in flight
     int ssd_slot(int64_t key, bool demand);
     /// The cache's victim for key's record: the least recently used slot of its pool (that pool full: a larger one) not pinned
-    /// by this layer's call, not used by the running prompt, with no read in flight; -1 if none.  Under rio->mu.
-    int ssd_victim(int64_t key);
+    /// by this layer's call, not used by the running prompt, with no read in flight; -1 if none.  Under rio->mu.  below >= 0
+    /// (moex, KEEP_DONE): only an empty slot (taken first) or one holding an expert of a layer below it
+    int ssd_victim(int64_t key, int64_t below = -1);
+    /// moex: STRATA_DSV41_PROMPT_KEEP_DONE's victim for key's read at layer il - ssd_victim(key, il) while the
+    /// victim's pool has had under a quarter of its slots evicted that way this request; -1: none.  Under rio->mu
+    int keep_done_victim(int64_t key, int64_t il);
     /// moex (DSV41_PLAN §63 step 2): the SSD cache's blocks of `bytes` or more that could be lent now (no slot pinned, held,
     /// used by the running prompt or reading), and up to n of them lent - their records dropped, the least recently used
     /// blocks first - into out (how many); cache_unlend gives every lent block back empty (the caller has synchronized the
@@ -1450,7 +1473,12 @@ struct Engine::Impl {
     /// STRATA_DSV41_PROMPT_KEEP: the prompt stream's read of key into a cache slot - the slot, its read submitted; -2 when the
     /// cache holds the record already (issue_entry copies it from there); -1 when the prompt has filled its share or no slot
     /// is free (a bounce slot then).  The stages' issuers call it together.
-    int prompt_keep_slot(int64_t key, int cnt = 0, int rows = 0, int hot = -1);   ///< cnt: the chunk's rows routed to it (gated), rows: the chunk's
+    /// cnt: the chunk's rows routed to it (gated), rows: the chunk's; below_done (moex, KEEP_DONE): every layer below the
+    /// read's is finished for this call - a call of one piece, the read issued after its layer's routing (the gate's own look) -
+    /// STRATA_DSV41_PROMPT_KEEP_DONE keeps only such reads
+    int prompt_keep_slot(int64_t key, int cnt = 0, int rows = 0, int hot = -1, bool below_done = false);
+    /// moex: a request starts - KEEP_DONE's evictions (a quarter of each pool) are counted from here
+    void prompt_keep_request();
     void prompt_keep_drop(int slot);   ///< a failed read leaves the cache
     /// ... a cache slot for key's record without a read (the caller fills it - a lent VRAM slot's copy), kept for the prompt;
     /// -1 when the cache holds it already (kept for the prompt too) or no slot is free
@@ -1552,6 +1580,15 @@ struct Engine::Impl {
     int ahead_d = 1;
     EngineStats ssd_st;   ///< run_cpu_jobs' counters (cpu_ram, cpu_ssd, ms_ssd_wait), added into Engine::stats
     std::atomic<uint64_t> eg_rows_asked{0}, eg_rows_read{0};   ///< moex (#103): the deduplicated direct path's rows, asked / read
+    std::atomic<uint64_t> eg_rows_cached{0};                    ///< moex: ... and of the distinct ones, from the row cache
+    /// moex: a prompt chunk starting at or after this position puts its rows into the row cache (Impl::prompt sets it): all
+    /// of a call whose rows would take at most half of the cache, else the chunks inside the call's last half-cache's worth of
+    /// positions (one prompt() call: a read split across calls - text between pictures - fills by each part's rule) - a long read's millions
+    /// of rows, put in with the cache's round-robin replacement, would take the conversation's own rows out, and its tail is
+    /// what a re-read soon after asks for again.  It still takes its rows from the cache.  A decode window's always go in
+    std::atomic<int64_t> eg_fill_from{INT64_MIN};
+    std::atomic<int64_t> eg_fill_end{INT64_MAX};   ///< ... and the call's end: its last chunk fills whatever its start (a chunk longer
+                                                   ///< than half the cache would leave the tail rule nothing to fill)
     std::atomic<int64_t> us_eg_rows{0};   ///< DeepSeek-V4.1: the engram rows' fetch (row numbers, page reads, copies), microseconds
     /// moex (DSV41_BACKLOG #76): the engram rows' fetches in flight (eg_rows).  With eg_first (a layer-major call, opt-in
     /// STRATA_DSV41_EG_FIRST=1) the prompt streams' issuers start no record read from the drive meanwhile - behind a whole
@@ -1592,6 +1629,15 @@ struct Engine::Impl {
     /// STRATA_ROUTE_TRACE=FILE: every decode routing appended to FILE as int32 - layer, T, k, then the T x k expert ids - for an
     /// offline study of the tiers (moex/tools/dsv41/tier_sim.py); unset, one check per layer call
     void trace_route(int64_t il, int T, int k, const int32_t* ids);
+    /// moex (a diagnosis): STRATA_DSV41_LEAD_TRACE=FILE - for each expert a prompt chunk's routing chose, its
+    /// lead over the best expert not chosen (sqrt-softplus + bias, as route_kernel selects, the route bias left out), summed per
+    /// (layer, expert): how many times chosen, with a lead over 0.3 and over 1, the weight it took, and the chunks with each -
+    /// written to FILE when the process ends (moex/tools/dsv41/strong_profile.py reads it); with STRATA_DSV41_LEAD_SEQ=FILE too,
+    /// the chunks in order (each layer's chosen experts and those flags), for replaying cache rules.  Text batches only (an image
+    /// span's rows route with exp_probs_b_vl).  The prompt bias must be off (with it on the trace refuses, with a line): the lead
+    /// is measured against the routing's own choice, which the bias moves.  The router's logits are copied to the host after the routing's readback (synchronous:
+    /// a diagnosis only); the file is rewritten every 512 calls and at exit
+    void lead_trace(int64_t il, int T, int k, const int32_t* ids, const float* router_d, const DT& bias, cudaStream_t s, int stage);
     /// key on the SSD tier: a record expert with no RAM copy (the decode, the stream and the fills read it with rec_read)
     bool on_ssd(int64_t key) const {
         return rio && L[(size_t) (key / hp.n_expert)].rec_stride > 0 && (ram_off.empty() || ram_off[(size_t) key] < 0);
@@ -1615,6 +1661,13 @@ struct Engine::Impl {
         std::vector<int> wfd, sfd;                      ///< per engram layer: the tables opened O_DIRECT (-1: mapped reads only)
         int gfd = -1;                                   ///< moex (§73): the GGUF's MXFP8 table opened O_DIRECT (-1: none)
         std::vector<uint64_t> goff;                     ///< ... and each engram layer's first row's offset in that file
+        /// moex: the GGUF table's rows read lately - Hy4-flash's 4-way set-associative row cache, keyed by (engram
+        /// layer, row).  A prompt chunk's O_DIRECT reads and the decode windows' mapped copies take a row from it before the drive
+        /// and put what they read there: the same bytes.  A prompt token asks for dozens of distinct random rows, each a 4 KB
+        /// read (slow in the drive's slow mode).  STRATA_DSV41_EG_ROW_CACHE_MIB sizes it (256; 0: none); its memory is touched at the load, before the SSD tier
+        /// and the RAM copy are sized
+        mutable EgRowCache cache;
+        static uint64_t ckey(int j, int64_t row) { return ((uint64_t) j << 40) | (uint64_t) row; }
         /// moex (DSV41_BACKLOG #59), opt-in STRATA_DSV41_EG_READER=1: per engram layer, Strata's n-gram reader on the rows'
         /// and on the scales' table (Qwen's ngram/ple_reader: a chunk's pages deduplicated and sorted, a bounded number in
         /// flight, a row cache); empty: off

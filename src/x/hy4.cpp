@@ -760,7 +760,7 @@ bool Engine::Impl::load_engram_hy4(std::string& err) {
     if (cudaMallocHost(&e->h_rows, (size_t) e->L * kTmax * C * RB) != cudaSuccess ||
         cudaMallocHost(&e->h_valid, (size_t) kTmax * C * sizeof(float)) != cudaSuccess)
         return fail(err, "the Engram's pinned staging");
-    {   // moex (2026-11-19): the row cache (Hy4Eg::RowCache)
+    {   // moex (2026-11-19): the row cache (Impl::EgRowCache)
         const char* v = std::getenv("STRATA_HY4_EG_CACHE_MIB");
         const int64_t mib = v && *v ? std::max<int64_t>(0, std::atoll(v)) : 2048;
         e->cache.init((int) RB, (uint64_t) mib << 20);
@@ -774,15 +774,23 @@ bool Engine::Impl::load_engram_hy4(std::string& err) {
     return true;
 }
 
-void Engine::Impl::Hy4Eg::RowCache::init(int row_bytes, uint64_t bytes) {
+void Engine::Impl::EgRowCache::init(int row_bytes, uint64_t bytes) {
     rb = row_bytes;
+    n_sets = 0;
     const uint64_t per_set = 4 * (8 + (uint64_t) row_bytes) + 2;
-    n_sets = row_bytes > 0 ? bytes / per_set : 0;
-    if (n_sets == 0) return;
-    key.reset(new uint64_t[n_sets * 4]());                       // zeros: every way empty
-    data.reset(new uint8_t[n_sets * 4 * (uint64_t) row_bytes]);   // (untouched until a row lands there)
-    lk.reset(new Stripe[kStripes]);
-    victim.reset(new uint8_t[n_sets]());
+    const uint64_t ns = row_bytes > 0 ? bytes / per_set : 0;
+    if (ns == 0) return;
+    // (moex: allocated first and set last, so a failed allocation leaves the cache off with nothing held)
+    std::unique_ptr<uint64_t[]> k(new uint64_t[ns * 4]());              // zeros: every way empty
+    std::unique_ptr<uint8_t[]> d(new uint8_t[ns * 4 * (uint64_t) row_bytes]);   // (untouched until a row lands there - Hy4-flash's;
+                                                                              // V4.1's is touched at its load)
+    std::unique_ptr<Stripe[]> l(new Stripe[kStripes]);
+    std::unique_ptr<uint8_t[]> v(new uint8_t[ns]());
+    key = std::move(k);
+    data = std::move(d);
+    lk = std::move(l);
+    victim = std::move(v);
+    n_sets = ns;
 }
 
 namespace {
@@ -790,7 +798,7 @@ inline uint64_t eg_set_of(uint64_t row, uint64_t n_sets) { return (row * 0x9E377
 
 }  // namespace
 
-bool Engine::Impl::Hy4Eg::RowCache::get(uint64_t row, uint8_t* out) {
+bool Engine::Impl::EgRowCache::get(uint64_t row, uint8_t* out) {
     const uint64_t s = eg_set_of(row, n_sets);
     std::lock_guard<std::mutex> g(lk[s % kStripes].mu);
     for (int w = 0; w < 4; ++w)
@@ -803,7 +811,15 @@ bool Engine::Impl::Hy4Eg::RowCache::get(uint64_t row, uint8_t* out) {
     return false;
 }
 
-void Engine::Impl::Hy4Eg::RowCache::put(uint64_t row, const uint8_t* in) {
+bool Engine::Impl::EgRowCache::has(uint64_t row) {
+    const uint64_t s = eg_set_of(row, n_sets);
+    std::lock_guard<std::mutex> g(lk[s % kStripes].mu);
+    for (int w = 0; w < 4; ++w)
+        if (key[s * 4 + w] == row + 1) return true;
+    return false;
+}
+
+void Engine::Impl::EgRowCache::put(uint64_t row, const uint8_t* in) {
     const uint64_t s = eg_set_of(row, n_sets);
     std::lock_guard<std::mutex> g(lk[s % kStripes].mu);
     int w = -1;
@@ -898,9 +914,9 @@ bool Engine::Impl::hy4_eg_rows(const int32_t* toks, int64_t pos0, int T, int j0,
     std::vector<uint64_t> found;
     if (defer) found.assign((size_t) (j1 - j0) * T * C, 0);
     std::atomic<bool> bad{false};
-    // moex (2026-11-19): the row cache first (Hy4Eg::RowCache) - a hit is copied at once and asks the drive for nothing; a miss
+    // moex (2026-11-19): the row cache first (Impl::EgRowCache) - a hit is copied at once and asks the drive for nothing; a miss
     // is copied out of the mapping and kept
-    Hy4Eg::RowCache& rc = e.cache;
+    EgRowCache& rc = e.cache;
     constexpr uint64_t kHit = ~(uint64_t) 0;   // a found[] entry already copied from the cache
     auto take = [&](uint8_t* dst, uint64_t row) {
         if (rc.on() && rc.get(row, dst)) return;

@@ -552,6 +552,7 @@ bool Engine::run_request(const std::vector<int32_t>& prompt, int max_new, const 
         }
         ~PenPrompt() { m.pen_prompt = false; }
     } pen_prompt{m};
+    m.prompt_keep_request();   // (moex: KEEP_DONE's quarter of each pool counts per request)
 
     // 2. read the prompt tokens [resume, n - 1); the last one goes through the first decode window
     const int64_t to_read = (n - 1) - resume;

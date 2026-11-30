@@ -32,5 +32,6 @@ report prompt of the cold-read A/Bs) and `v43-number.png` (a picture of "7319").
 | `serve_guard_episode.py LOG_PREFIX NEW [HASH]` | §18 against the drive itself: the guard on the drive's counters, the engram cold, another program's lone 4 KB read every 100 ms timed meanwhile - its times at the floor and at full depth |
 | `serve_guard_decode.py LOG_PREFIX TODAY NEW` | §18: the decode at the guard's floor, the route bias off - the logits hash and 32 greedy tokens bit for bit with today's build |
 | `serve_short_warm.py LOG_PREFIX EXE` | §41: a conversation's short reads at the config's settings - a first turn, then `TURNS` follow-ups of `SHORT_N` new tokens, `DECODE_N` generated a turn: each read's time, drive records, waits, decode and first-token logits (`EXTRA_ENV`, `FIRST_N`; `NO_BIAS=1` for an exactness check; `STRATA_ROUTE_TRACE` records a trace for `prompt_cache_sim.py`) |
+| `soak.py OUT MINUTES` | a growing conversation of follow-ups on a run config as deployed (the real drive guard): each request's prompt time, drive records, engram rows and waits, decode and the guard's episodes; at the end the drive records a clean follow-up and the episodes per TB and per hour (`CONFIG`, `EXE`, `TURNS`, `REPEAT=1`, `SWITCHES`, `PROFILE`, `TEXT_FILES` / `TEXT_REV`) |
 
 `vision_followup43.py` imports `serve_pic.py`: run it with this directory on `PYTHONPATH`.
