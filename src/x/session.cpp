@@ -424,6 +424,16 @@ bool Engine::run_request(const std::vector<int32_t>& prompt, int max_new, const 
                          std::string& err, const std::vector<ImageSpan>* images) {
     Impl& m = *p_;
     rs = RequestStats{};
+    m.read_phase.store(1, std::memory_order_relaxed);   // (moex, STRATA_DSV41_CACHE_TRACE: a request up to its decode)
+    static int64_t n_requests = 0;
+    m.ctr('R', ++n_requests);   // (moex, STRATA_DSV41_CACHE_TRACE)
+    struct ReadPhaseEnd {
+        Impl& m;
+        ~ReadPhaseEnd() {
+            m.read_phase.store(3, std::memory_order_relaxed);   // (between requests)
+            if (m.ctrace) std::fflush(m.ctrace);
+        }
+    } read_phase_end{m};
     const int64_t n = (int64_t) prompt.size();
     rs.prompt = n;
     if (n < 1 || max_new < 1) return m.fail(err, "an empty prompt or max_new < 1");
@@ -543,15 +553,9 @@ bool Engine::run_request(const std::vector<int32_t>& prompt, int max_new, const 
     if (hooks.resume) hooks.resume(resume);
 
     // DeepSeek-V4.1's route bias is the decode's: while the prompt is read (windows included, up to and with the first
-    // decode window, which carries the last prompt token) its table holds zeros; the update after that window restores it
-    struct PenPrompt {
-        Impl& m;
-        explicit PenPrompt(Impl& mm) : m(mm) {
-            m.pen_prompt = true;
-            m.route_pen_update();
-        }
-        ~PenPrompt() { m.pen_prompt = false; }
-    } pen_prompt{m};
+    // decode window, which carries the last prompt token) its table holds zeros - or, with STRATA_DSV41_ROUTE_BIAS_PROMPT, the
+    // prompt's margin; the update after that window restores the decode's
+    Impl::PromptRead pr{m, false};   // (and the cache trace's phase 1, up to the decode)
     m.prompt_keep_request();   // (moex: KEEP_DONE's quarter of each pool counts per request)
 
     // 2. read the prompt tokens [resume, n - 1); the last one goes through the first decode window
@@ -986,7 +990,7 @@ bool Engine::run_request(const std::vector<int32_t>& prompt, int max_new, const 
     run.hist = &hist;
     run.token = [&](int32_t y) { return hooks.token ? hooks.token(y) : true; };
     run.stop = hooks.stop;
-    m.pen_prompt = false;   // the table keeps its zeros through the first window (the last prompt token); then the decode's
+    pr.done();   // the table keeps the prompt's values through the first window (the last prompt token); then the decode's
     if (!m.spec_decode(run, err)) return false;
     if (run.nonfinite) {   // #879: the poison may sit in any state this request wrote or reused - none of it is kept
         rs.finish = "nonfinite";

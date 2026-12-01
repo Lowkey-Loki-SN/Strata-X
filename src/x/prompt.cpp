@@ -643,6 +643,7 @@ void issue_entry(Stage& g, const Stream::Entry& en, int sl, size_t idx, Prefetch
             cudaEventSynchronize(g.rbounce_ev[b]);   // its previous copy has left it
             std::string rerr;
             const int64_t e = en.e;
+            g.m.ctr('b', key);   // (moex, STRATA_DSV41_CACHE_TRACE: read again, into a bounce slot)
             if (g.m.rec_read(en.l, &e, 1, &g.rbounce[b], rerr)) {
                 cudaMemcpyAsync(dst, g.rbounce[b], l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
             } else {
@@ -668,6 +669,7 @@ void issue_entry(Stage& g, const Stream::Entry& en, int sl, size_t idx, Prefetch
             cudaEventSynchronize(g.rbounce_ev[b]);   // its previous copy has left it
             std::string err;
             const int64_t e = en.e;
+            g.m.ctr('b', key);   // (moex, STRATA_DSV41_CACHE_TRACE)
             ok = g.m.rec_read(en.l, &e, 1, &g.rbounce[b], err);
         }
         if (!ok) {   // moex (DSV41_BACKLOG #47): once more; a second failure zeroes the slot (no stale weights) and ends the chunk
@@ -675,6 +677,7 @@ void issue_entry(Stage& g, const Stream::Entry& en, int sl, size_t idx, Prefetch
                     en.e);
             std::string rerr;
             const int64_t e = en.e;
+            g.m.ctr('b', key);   // (moex, STRATA_DSV41_CACHE_TRACE: read again)
             if (!g.m.rec_read(en.l, &e, 1, &g.rbounce[b], rerr)) {
                 g.read_failed.store(1 + key);
                 memset(g.rbounce[b], 0, l.fmt.bytes);
@@ -752,6 +755,7 @@ void read_ahead(Stage& g, Stream& str, Prefetch& pf, size_t from, bool block) {
                 cudaGetLastError();
                 idle_turn(g, pf, &Engine::Impl::RecordIo::us_bounce, [&] { cudaEventSynchronize(g.rbounce_ev[b]); });
             }
+            g.m.ctr('b', key);   // (moex, STRATA_DSV41_CACHE_TRACE: a prompt's read into a bounce slot - not kept)
             pf.q.push_back({pf.next, b, g.m.rec_submit(en.l, en.e, g.rbounce[b])});
         }
         ++pf.next;
@@ -819,7 +823,7 @@ void guess_reads(Stage& g, Stream& str, const Prefetch& pf, int L) {
     if ((int) cand.size() > prompt_guess()) cand.resize((size_t) prompt_guess());
     std::sort(cand.begin(), cand.end());   // (the stream's order: the MoE's groups go by expert id)
     for (int e : cand)
-        if (g.m.prompt_keep_slot((int64_t) L * E + e, votes[(size_t) e], rows, prompt_guess_hot()) >= 0) str.guess_e.push_back(e);
+        if (g.m.prompt_keep_slot((int64_t) L * E + e, votes[(size_t) e], rows, prompt_guess_hot(), false, true) >= 0) str.guess_e.push_back(e);
     str.guess_read += (int64_t) str.guess_e.size();
 }
 
@@ -872,7 +876,7 @@ void start_issuer(Stage& g, Stream& str) {
                 auto needs_drive = [&] {
                     const int64_t key = (int64_t) en.l * g.hp.n_expert + en.e;
                     if (g.m.src(key).pinned || (!pf.q.empty() && pf.q.front().idx == idx)) return false;
-                    return g.m.on_ssd(key) && !g.m.ssd_cached(key);
+                    return g.m.on_ssd(key) && !g.m.ssd_cached(key, false);
                 };
                 while (g.m.eg_hold() && needs_drive()) {
                     if (str.stop.load(std::memory_order_acquire)) return;
@@ -919,6 +923,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     } else {
         gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: 2 E logits)
         route(il, T, d_toks, m.prompt_pen_for(il));   // DeepSeek-V4's hash layers: the chunk's tokens (prompt_chunk uploaded them)
+        strong_mark(il, T);   // (moex: STRATA_DSV41_STRONG_LEARN; a gated window's pass marks its own)
     }
     if (!sync_check("MoE routing", il, err)) return false;
     cudaMemcpyAsync(h_ids, ids, (size_t) R * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
@@ -933,6 +938,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     const auto tw = clk::now();
     if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "the routing's readback failed");
     st.ms_prefill_wait += ms_since(tw);
+    strong_take();
     m.trace_route(1000 + il, T, k, h_ids);   // (STRATA_ROUTE_TRACE: a prompt chunk's layer, marked + 1000)
     if (!image_batch && !img_mix && !str.pre_ids)   // (moex: LEAD_TRACE; text only - a gated window's routing pass traces its own)
         m.lead_trace(il, T, k, h_ids, router, l.probs_b, s, di);
@@ -2342,6 +2348,62 @@ void Stage::eg_lm_fetch(int b, const std::vector<LmChunk>& w) {
     });
 }
 
+void Stage::strong_mark(int il, int T) {
+    if (!m.strong_on || !h_smark || il < hp.n_hash || il >= hp.n_layer || image_batch || T <= 0) return;
+    const int E = (int) hp.E_of(il), k = (int) hp.k_of(il);
+    if (E != (int) hp.n_expert || k < 1 || k >= 32 || k >= E) return;   // (the trunk's routed layers only; the kernel's bounds)
+    const Layer& l = L[(size_t) il];
+    if (smark_il >= 0) {   // (a mark never taken - its call failed after it: dropped, once its kernel is done with the buffer)
+        cudaStreamSynchronize(s);
+        std::memset(h_smark, 0, (size_t) hp.n_expert);
+    }
+    // (the buffer is zero here: strong_take clears what it reads; the kernel only sets)
+    smark_il = il;   // (before the launches: a launch that fails leaves marks the drop paths still find)
+    const float* bias = l.probs_b ? l.probs_b.f() : nullptr;
+    if (img_mix && img_pos0 >= 0 && !m.img.empty()) {   // text and picture rows in one batch: the text runs, as route() splits
+        for (int r0 = 0; r0 < T;) {                     // them (the rows it routes with the text bias); the pictures' not counted
+            const bool pic = m.image_row(img_pos0 + r0) != nullptr;
+            int r1 = r0 + 1;
+            while (r1 < T && (m.image_row(img_pos0 + r1) != nullptr) == pic) ++r1;
+            if (!pic) dsv41_strong_mark(router + (size_t) r0 * E, bias, E, k, r1 - r0, m.strong_margin, hp.v41, h_smark, s);
+            r0 = r1;
+        }
+    } else {
+        dsv41_strong_mark(router, bias, E, k, T, m.strong_margin, hp.v41, h_smark, s);
+    }
+}
+
+void Stage::strong_take() {
+    if (smark_il < 0) return;
+    const size_t E = (size_t) hp.n_expert, at = (size_t) smark_il * E;
+    const bool keep = at + E <= m.strong_call.size();   // (the call's marks: a layer is its stage's alone - no key shared)
+    for (size_t e = 0; e < E; ++e)
+        if (h_smark[e]) {
+            if (keep) m.strong_call[at + e] = 1;
+            h_smark[e] = 0;
+        }
+    smark_il = -1;
+}
+
+void Engine::Impl::strong_fold() {
+    if (!strong_on) return;
+    for (auto& gp : stages)   // (a mark a failed call never took: dropped, once its kernel is done - never counted later)
+        if (gp->smark_il >= 0) {
+            cudaStreamSynchronize(gp->s);
+            if (gp->h_smark) std::memset(gp->h_smark, 0, (size_t) hp.n_expert);
+            gp->smark_il = -1;
+        }
+    if (std::find(strong_call.begin(), strong_call.end(), (uint8_t) 1) == strong_call.end()) return;   // (nothing marked)
+    // a count a call: this run's earlier calls fade as the loaded profile's do (0.5^(1 / H) a call), so the score is one
+    // recency-weighted count across runs, whenever they restart
+    const float fade = (float) std::pow(0.5, 1.0 / (double) std::max<int64_t>(1, strong_half));
+    for (size_t key = 0; key < strong_call.size(); ++key) {
+        strong_run[key] = strong_run[key] * fade + (strong_call[key] ? 1.0f : 0.0f);
+        strong_call[key] = 0;
+    }
+    ++strong_calls;
+}
+
 bool Stage::lw_grow(int K, int64_t rows, std::string& err) {
     if (lw_ids && lw_k >= K && lw_cap >= rows) return true;
     K = std::max(K, lw_k);   // (never smaller than before in either: windows of several shapes take turns)
@@ -2576,6 +2638,7 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
                     if (!sync_check("FFN norm", (int) il, err) || !nan_check("FFN norm", (int) il, cur, (size_t) T * n, err)) return false;
                     gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);
                     route((int) il, T, d_toks, m.prompt_pen_for(il));
+                    strong_mark((int) il, T);   // (STRATA_DSV41_STRONG_LEARN, as moe_prompt's)
                     if (!sync_check("MoE routing", (int) il, err)) return false;
                     cudaMemcpyAsync(lw_ids + (size_t) c * lw_cap * kk, ids, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToDevice, s);
                     cudaMemcpyAsync(lw_wts + (size_t) c * lw_cap * kk, wts, (size_t) Rk * sizeof(float), cudaMemcpyDeviceToDevice, s);
@@ -2584,6 +2647,7 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
                     const auto tw = clk::now();
                     if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "a gated window's routing readback failed");
                     st.ms_prefill_wait += ms_since(tw);
+                    strong_take();
                     m.lead_trace(il, T, kk, h_ids, router, l.probs_b, s, di);   // (LEAD_TRACE, as moe_prompt's)
                     for (int i = 0; i < Rk; ++i) {
                         const int e = h_ids[i];
@@ -2986,6 +3050,11 @@ void Engine::Impl::pl_add(int64_t k) {
 
 bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail, std::string& err) {
     if (n <= 0) return true;
+    // moex (STRATA_DSV41_STRONG_LEARN): the call's marks into the run's counts on every way out, after the stages' threads
+    struct StrongEnd {
+        Engine::Impl& m;
+        ~StrongEnd() { m.strong_fold(); }
+    } strong_end{*this};
     // moex: where this call starts filling the engram row cache (Impl::eg_fill_from)
     {
         int64_t from = INT64_MIN;

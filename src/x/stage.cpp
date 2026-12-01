@@ -85,6 +85,7 @@ Stage::~Stage() {
         if (rbounce_ev[i]) cudaEventDestroy(rbounce_ev[i]);
     }
     for (void* p : {(void*) h_cx, (void*) h_cdm}) host_free(p);
+    if (h_smark) cudaFreeHost(h_smark);   // (moex: the strong-need learner's marks)
     mq.reset();
     for (auto& kv : gx) cudaGraphExecDestroy(kv.second);
     for (auto& kv : df_gx) cudaGraphExecDestroy(kv.second);

@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -134,6 +135,8 @@ bool Engine::Impl::load_experts(std::string& err) {
 /// "<layer> <expert> <count>" a line, in that order, which --expert-profile reads to plan the VRAM tier and the RAM copy.
 /// The count (choose_split's routed mass, and the next run's prior) is this run's decode routings plus half the count the
 /// loaded profile gave: a short run moves it little, an old one fades out.
+/// moex, STRATA_DSV41_STRONG_LEARN on (Impl::strong_on): the experts outside VRAM by the strong-need learner's score instead
+/// (then as above), and each line that score as a 4th column.
 bool Engine::Impl::save_profile(const std::string& path, std::string& err) const {
     const int64_t NE = hp.n_expert, k0 = hp.n_dense * NE, k1 = std::min<int64_t>(hp.n_layer * NE, (int64_t) routed.size());
     if (k1 <= k0) {
@@ -151,9 +154,24 @@ bool Engine::Impl::save_profile(const std::string& path, std::string& err) const
     };
     std::vector<int64_t> keys((size_t) (k1 - k0));
     for (int64_t key = k0; key < k1; ++key) keys[(size_t) (key - k0)] = key;
+    // moex (STRATA_DSV41_STRONG_LEARN): outside VRAM, the experts the prompts needed most first (Impl::strong_on); with the
+    // learner off, a loaded profile's scores are written back unchanged (the frequency order as before), so a run without it
+    // does not erase them
+    std::vector<float> score;
+    const bool by_score = strong_on && strong_run.size() == routed.size() && strong_prior.size() == routed.size();
+    if (by_score) {
+        const double fade = std::pow(0.5, (double) strong_calls / (double) std::max<int64_t>(1, strong_half));
+        score.assign((size_t) (k1 - k0), 0.0f);
+        for (int64_t key = k0; key < k1; ++key)
+            score[(size_t) (key - k0)] = (float) (strong_prior[(size_t) key] * fade + strong_run[(size_t) key]);
+    } else if (!strong_on && strong_prior.size() == routed.size()) {
+        score.assign(strong_prior.begin() + k0, strong_prior.begin() + k1);
+    }
     std::stable_sort(keys.begin(), keys.end(), [&](int64_t a, int64_t b) {
         const bool ra = res[(size_t) (a - k0)] != 0, rb = res[(size_t) (b - k0)] != 0;
         if (ra != rb) return ra;
+        if (!ra && by_score && score[(size_t) (a - k0)] != score[(size_t) (b - k0)])
+            return score[(size_t) (a - k0)] > score[(size_t) (b - k0)];
         if (routed[(size_t) a] != routed[(size_t) b]) return routed[(size_t) a] > routed[(size_t) b];
         const int64_t pa = prk(a), pb = prk(b);
         if (pa != pb) return pa < pb;
@@ -182,13 +200,29 @@ bool Engine::Impl::save_profile(const std::string& path, std::string& err) const
             snprintf(hex, sizeof hex, "; pack fnv64:%016llx", (unsigned long long) h);
             pack_id = hex;
         }
-    fprintf(f, "# strata-x expert profile: n_layer %lld n_expert %lld, %zu experts, %llu decode routings this run, %llu in VRAM "
-               "(layer expert count; the VRAM tier first, then the hottest - Strata's #477 order)%s\n",
+    // (one header: its first fields are what serve/server.py's profile_shape reads; moex: the part in parentheses by mode)
+    std::string what = "layer expert count; the VRAM tier first, then the hottest - Strata's #477 order";
+    if (by_score) {
+        char b[320];
+        snprintf(b, sizeof b, "layer expert count strong; the VRAM tier first, then by the prompts' strong need, a lead over %g - "
+                              "STRATA_DSV41_STRONG_LEARN, %lld calls this run, earlier ones halved every %lld",
+                 (double) strong_margin, (long long) strong_calls, (long long) strong_half);
+        what = b;
+    } else if (!score.empty()) {
+        what = "layer expert count strong; the VRAM tier first, then the hottest - Strata's #477 order; the strong-need scores as "
+               "loaded, " + (strong_loaded_margin.empty() ? std::string("their margin not named") : "a lead over " + strong_loaded_margin) +
+               ", the learner off";
+    }
+    fprintf(f, "# strata-x expert profile: n_layer %lld n_expert %lld, %zu experts, %llu decode routings this run, %llu in VRAM (%s)%s\n",
             (long long) hp.n_layer, (long long) hp.n_expert, keys.size(), (unsigned long long) total, (unsigned long long) in_vram,
-            pack_id.c_str());
+            what.c_str(), pack_id.c_str());
     for (int64_t k : keys) {
         const double prior = k < (int64_t) prior_count.size() ? prior_count[(size_t) k] : 0.0;
-        fprintf(f, "%lld %lld %.1f\n", (long long) (k / NE), (long long) (k % NE), (double) routed[(size_t) k] + 0.5 * prior);
+        if (score.empty())
+            fprintf(f, "%lld %lld %.1f\n", (long long) (k / NE), (long long) (k % NE), (double) routed[(size_t) k] + 0.5 * prior);
+        else
+            fprintf(f, "%lld %lld %.1f %.4f\n", (long long) (k / NE), (long long) (k % NE), (double) routed[(size_t) k] + 0.5 * prior,
+                    (double) score[(size_t) (k - k0)]);
     }
     if (fclose(f) != 0 || rename((path + ".tmp").c_str(), path.c_str()) != 0) {
         err = "cannot write " + path;
@@ -233,6 +267,68 @@ bool Engine::Impl::init_cache(std::string& err) {
     routed.assign((size_t) NK, 0);
     prior_rank.assign((size_t) NK, -1);
     prior_count.assign((size_t) NK, 0.0);
+    // moex, opt-in STRATA_DSV41_STRONG_LEARN=1 (Impl::strong_on): DeepSeek-V4.1 on its SSD tier only; its half-life
+    // STRATA_DSV41_STRONG_HALF=N calls (a whole number, default 200)
+    const char* sl = std::getenv("STRATA_DSV41_STRONG_LEARN");
+    const bool sl_on = sl && sl[0] == '1' && sl[1] == '\0';
+    if (sl && *sl && !sl_on && std::strcmp(sl, "0") != 0)
+        fprintf(stderr, "strata-x: STRATA_DSV41_STRONG_LEARN=%s: 1 turns it on (its half-life: STRATA_DSV41_STRONG_HALF) - off\n", sl);
+    else if (sl_on) {
+        strong_on = hp.v41 && rio && hp.n_expert <= 1024 && hp.n_used < 32;
+        if (!strong_on) {
+            fprintf(stderr, "strata-x: STRATA_DSV41_STRONG_LEARN: DeepSeek-V4.1 on its SSD tier only - off\n");
+        } else {
+            strong_half = 200;
+            if (const char* hh = std::getenv("STRATA_DSV41_STRONG_HALF"); hh && *hh) {
+                char* end = nullptr;
+                const long long h = std::strtoll(hh, &end, 10);
+                if (h >= 1 && end && *end == '\0') strong_half = h;
+                else fprintf(stderr, "strata-x: STRATA_DSV41_STRONG_HALF=%s is not a whole number of calls, 1 or more - 200\n", hh);
+            }
+            const char* rb = std::getenv("STRATA_DSV41_ROUTE_BIAS");   // (route_bias_init's parse of it, which runs later)
+            strong_margin = rb && std::atof(rb) > 0.0 ? (float) std::atof(rb) : 0.3f;
+            // (moex: the prompt's own margin when STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN gives one - the margin its routing uses)
+            if (const float pm = prompt_margin_env(); pm > 0.0f) strong_margin = pm;
+            strong_run.assign((size_t) NK, 0.0f);
+            strong_prior.assign((size_t) NK, 0.0f);
+            strong_call.assign((size_t) NK, 0);
+            // each stage's marks: mapped pinned host memory, zeroed (the kernel sets marks through the mapping; no VRAM taken),
+            // its address checked on that stage's GPU
+            int cur_dev = 0;
+            cudaGetDevice(&cur_dev);
+            for (auto& gp : stages) {
+                void* hb = nullptr;
+                void* dp = nullptr;
+                cudaSetDevice(gp->dev);
+                if (cudaHostAlloc(&hb, (size_t) NE, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                    cudaHostGetDevicePointer(&dp, hb, 0) != cudaSuccess || dp != hb) {
+                    cudaGetLastError();
+                    if (hb) cudaFreeHost(hb);
+                    for (auto& g2 : stages)
+                        if (g2->h_smark) {
+                            cudaFreeHost(g2->h_smark);
+                            g2->h_smark = nullptr;
+                        }
+                    strong_on = false;
+                    fprintf(stderr, "strata-x: STRATA_DSV41_STRONG_LEARN: its pinned marks could not be had (or not at one "
+                                    "address on the GPUs) - off\n");
+                    break;
+                }
+                std::memset(hb, 0, (size_t) NE);
+                gp->h_smark = static_cast<uint8_t*>(hb);
+            }
+            cudaSetDevice(cur_dev);
+            if (strong_on) {
+                fprintf(stderr, "strata-x: the strong-need learner (STRATA_DSV41_STRONG_LEARN): the prompts' experts chosen by a "
+                                "lead over %g, counted once a call; the profile's earlier counts halve every %lld calls\n",
+                        (double) strong_margin, (long long) strong_half);
+            } else {
+                strong_run.clear();
+                strong_prior.clear();
+                strong_call.clear();
+            }
+        }
+    }
     ram_off.assign((size_t) NK, -1);
     ram_cap.assign((size_t) NK, 0);
     khash.assign((size_t) NK * 3, 0);
@@ -322,7 +418,7 @@ bool Engine::Impl::init_cache(std::string& err) {
         std::vector<char> seen((size_t) NK, 0);
         if (!opt.expert_profile.empty())
             if (FILE* fp = fopen(opt.expert_profile.c_str(), "r")) {
-                char line[256];
+                char line[1024];   // (moex: a long header read whole)
                 while (fgets(line, sizeof line, fp)) {
                     long long il, e2;
                     double c;
@@ -447,17 +543,34 @@ bool Engine::Impl::init_cache(std::string& err) {
         if (!opt.expert_profile.empty()) {
             FILE* fp = fopen(opt.expert_profile.c_str(), "r");
             if (!fp) return fail(err, "cannot read " + opt.expert_profile);
-            char line[256];
+            char line[1024];   // (moex: a header whole - the learner's saves name their margin late in it; the lines are short)
+            int64_t n_scored = 0;   // (moex: lines with the strong-need learner's score)
+            bool first_line = true;
             while (fgets(line, sizeof line, fp)) {
                 long long il, e;
-                double c;
-                if (line[0] == '#' || sscanf(line, "%lld %lld %lf", &il, &e, &c) != 3) continue;
+                double c, sc = 0.0;
+                if (first_line && line[0] == '#') {   // (moex: the margin a learner's save names - "a lead over M")
+                    if (const char* lo = std::strstr(line, "a lead over "); lo) {
+                        char* end = nullptr;
+                        const double mv = std::strtod(lo + 12, &end);
+                        if (end != lo + 12 && mv > 0.0) strong_loaded_margin.assign(lo + 12, (size_t) (end - (lo + 12)));
+                    }
+                }
+                first_line = false;
+                if (line[0] == '#') continue;
+                const int nf = sscanf(line, "%lld %lld %lf %lf", &il, &e, &c, &sc);
+                if (nf < 3) continue;
                 if (il < hp.n_dense || il >= n_xl || e < 0 || e >= NE) continue;
                 const int64_t key = il * NE + e;
                 if (!ranked[(size_t) key]) {
                     ranked[(size_t) key] = 1;
                     prior_rank[(size_t) key] = (int32_t) rank.size();   // the saved profile's tie-break (save_profile)
                     prior_count[(size_t) key] = c;
+                    if (nf == 4 && std::isfinite(sc)) {   // (moex: the strong-need learner's score; kept with it off too)
+                        ++n_scored;
+                        if (strong_prior.empty()) strong_prior.assign((size_t) NK, 0.0f);
+                        if (sc > 0.0 && key < (int64_t) strong_prior.size()) strong_prior[(size_t) key] = (float) sc;
+                    }
                     rank.push_back(key);
                 }
                 if (plan_slot[(size_t) key] >= 0 || L[(size_t) il].fmt.bytes > slot_bytes || n_slots == 0) continue;
@@ -468,6 +581,19 @@ bool Engine::Impl::init_cache(std::string& err) {
                 ++filled;   // usage starts at 0: the profile places the experts, this run's own traffic ranks them (Strata)
             }
             fclose(fp);
+            const std::string prof_name = opt.expert_profile.substr(opt.expert_profile.find_last_of('/') + 1);
+            if (strong_on && n_scored == 0)
+                fprintf(stderr, "strata-x: the strong-need learner: %s has no scores (no 4th column) - it starts from this run's "
+                                "own counts (a seed: moex/tools/dsv41/strong_profile.py --strong-column)\n", prof_name.c_str());
+            if (!strong_on && n_scored > 0)
+                fprintf(stderr, "strata-x: %s has the strong-need learner's scores (a 4th column); with the learner off this run "
+                                "adds none, and its saves carry them unchanged\n", prof_name.c_str());
+            if (strong_on && n_scored > 0 && !strong_loaded_margin.empty() &&
+                std::fabs(std::atof(strong_loaded_margin.c_str()) - strong_margin) > 1e-6)
+                fprintf(stderr, "strata-x: the strong-need learner: %s's scores count leads over %s, this run over %g - the units "
+                                "differ\n", prof_name.c_str(), strong_loaded_margin.c_str(), (double) strong_margin);
+        } else if (strong_on) {
+            fprintf(stderr, "strata-x: the strong-need learner: no expert profile - it starts from this run's own counts\n");
         }
         for (int64_t key = hp.n_dense * NE; key < NKX; ++key)
             if (!ranked[(size_t) key]) rank.push_back(key);   // the rest in layer order

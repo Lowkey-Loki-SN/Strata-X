@@ -43,6 +43,7 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -444,6 +445,13 @@ public:
     std::vector<int> used_of;
     std::vector<char> live;
     int32_t* h_ids = nullptr;        ///< pinned: a chunk's routed ids
+    /// moex (STRATA_DSV41_STRONG_LEARN): layer smark_il's marks of the running chunk (Impl::strong_on) - h_smark, mapped
+    /// pinned host memory (no VRAM: the VRAM plan and the loans see the same free memory as without the learner), which the
+    /// kernel writes on `s` before the routing's readback; strong_take() counts them once that readback has landed
+    uint8_t* h_smark = nullptr;
+    int smark_il = -1;
+    void strong_mark(int il, int T);
+    void strong_take();
     int32_t* h_grp = nullptr;        ///< pinned: the grouping tables (mirrors mb.grp)
     float* h_hand[2] = {nullptr, nullptr};   ///< pinned: the residual rows handed to the next stage (double buffer)
     uint8_t* own_prompt = nullptr;   ///< the prompt buffers' own allocation when nothing is lent
@@ -1179,6 +1187,55 @@ struct Engine::Impl {
                                         ///< writes; as Strata's #477, a prompt read's routing is not counted)
     std::vector<int32_t> prior_rank;    ///< [key]: its line in the --expert-profile this run started from (-1: not in it)
     std::vector<double> prior_count;    ///< [key]: that line's count
+    /// moex, opt-in STRATA_DSV41_STRONG_LEARN=1 (DeepSeek-V4.1 on its SSD tier; H = STRATA_DSV41_STRONG_HALF, default 200
+    /// calls): the profile learns which experts
+    /// the prompt reads NEED.  Per prompt call (Impl::prompt: a request reads its text in one, or one between pictures when
+    /// they are not merged; a call that stops or fails counts what it routed) and layer, the experts some text row's routing
+    /// chose by a lead over strong_margin (the prompt routing's margin - STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN's where it
+    /// applies, else the route bias's - 0.3 without one; the lead measured with the bias left out;
+    /// picture rows not counted) - Stage::strong_mark marks them per chunk, strong_call holds the call's (one mark a call,
+    /// however many chunks), strong_fold adds them to strong_run at the call's end, its earlier counts fading by 0.5^(1 / H)
+    /// a call.  The save (save_profile) orders the experts outside VRAM by strong_prior x 0.5^(strong_calls / H) + strong_run
+    /// - one recency-weighted count across runs - and writes it as each line's 4th column, which the next start reads back as
+    /// strong_prior (a line without one: 0).  Not counted: the reads through decode windows (short reads up to --short-read,
+    /// a read's tail behind its last cut: their routings are the decode's, the 3rd column), the CPU read and the share (they
+    /// never run with the SSD tier) and the layers the prompt path never routes (STRATA_DSV41_LAST_RING's last layer: score 0,
+    /// so its experts outside VRAM rank after every scored one - a seed from lead traces has the same tail).  With the learner
+    /// off, a loaded profile's scores are written back unchanged by its saves (an older build drops them); without
+    /// --expert-profile-save the counts are not kept
+    bool strong_on = false;
+    float strong_margin = 0.3f;
+    int64_t strong_half = 200;
+    std::vector<float> strong_run, strong_prior;   ///< [key] (strong_prior also with the learner off: a save carries it)
+    std::string strong_loaded_margin;              ///< the margin the loaded profile's header names ("" none)
+    std::vector<uint8_t> strong_call;              ///< [key]: marked in the running call (each layer's by its own stage)
+    int64_t strong_calls = 0;                      ///< prompt calls with a mark this run (the prior's decay)
+    void strong_fold();
+    /// moex (STRATA_DSV41_CACHE_TRACE): what the engine is doing - 0 the start (the load, the warm fill), 1 a prompt read (a
+    /// request's work up to its decode - its pictures, its windows - or Engine::generate's / prefill's PromptRead), 2 the rest
+    /// of a request (its decode), 3 between requests (run_request's; the CLI's runs mark 1 and 2 only, and no R events)
+    std::atomic<int> read_phase{0};
+    /// moex (STRATA_DSV41_CACHE_TRACE=FILE, a diagnosis): the SSD cache's events, 8 bytes each (int32 key, its kind, read_phase,
+    /// two zero bytes) - h / m: a decode's demand hit / miss, a: a decode read-ahead (or the start's STRATA_DSV41_CACHE_REFILL
+    /// read), q / Q / b: a prompt's hit / read kept / read
+    /// into a bounce slot (not kept; once a read), g: a prompt read-ahead or guess, t / T: a lent VRAM record
+    /// cached already / copied in, W: the warm fill, V: a swap's victim, X: a record gone to VRAM or its slot lent (or freed after
+    /// its refill), x: a failed read dropped, R: a
+    /// request (key = its number); FILE.pools the pools ("v2" on its first line). Not traced: VRAM fills and refills
+    /// (fill_slot, ssd_hold) - from the cache, or for a record it lacks the drive's read into staging - and a prompt's copy from
+    /// a cached record while the engram holds the drive (EG_FIRST / EG_URGENT), and a decode read's second try after a failed
+    /// one. A prompt stream's read issued before its layer's routing (STRATA_DSV41_FIRST_AHEAD / GATE_AHEAD) is a q / Q as a
+    /// routed one is. A diagnosis: each event is written where it happens, under the cache's lock at most sites, into a 1 MiB
+    /// stdio buffer. moex/tools/dsv41/cache_trace_sim.py replays them
+    FILE* ctrace = nullptr;
+    std::unique_ptr<char[]> ctrace_buf;   ///< its stdio buffer (1 MiB; ~Impl closes ctrace before the members go)
+    void ctr(char kind, int64_t key) {
+        if (!ctrace) return;
+        const int32_t k = (int32_t) key;
+        uint8_t b[8] = {0, 0, 0, 0, (uint8_t) kind, (uint8_t) std::clamp(read_phase.load(std::memory_order_relaxed), 0, 3), 0, 0};
+        std::memcpy(b, &k, 4);
+        std::fwrite(b, 1, 8, ctrace);
+    }
     bool save_profile(const std::string& path, std::string& err) const;
     bool sync_check = false;            ///< STRATA_X_SYNC_CHECK=1: the prompt path syncs and checks after every step (debugging)
     std::map<std::string, uint64_t> dense_hash;   ///< STRATA_X_SYNC_CHECK=2: each dense tensor's hash as read from the file
@@ -1475,15 +1532,16 @@ struct Engine::Impl {
     /// is free (a bounce slot then).  The stages' issuers call it together.
     /// cnt: the chunk's rows routed to it (gated), rows: the chunk's; below_done (moex, KEEP_DONE): every layer below the
     /// read's is finished for this call - a call of one piece, the read issued after its layer's routing (the gate's own look) -
-    /// STRATA_DSV41_PROMPT_KEEP_DONE keeps only such reads
-    int prompt_keep_slot(int64_t key, int cnt = 0, int rows = 0, int hot = -1, bool below_done = false);
+    /// STRATA_DSV41_PROMPT_KEEP_DONE keeps only such reads; ahead (moex): a guess read ahead of its routing (the cache trace's
+    /// g, and no q event when the cache holds it)
+    int prompt_keep_slot(int64_t key, int cnt = 0, int rows = 0, int hot = -1, bool below_done = false, bool ahead = false);
     /// moex: a request starts - KEEP_DONE's evictions (a quarter of each pool) are counted from here
     void prompt_keep_request();
     void prompt_keep_drop(int slot);   ///< a failed read leaves the cache
     /// ... a cache slot for key's record without a read (the caller fills it - a lent VRAM slot's copy), kept for the prompt;
     /// -1 when the cache holds it already (kept for the prompt too) or no slot is free
     int prompt_keep_take(int64_t key);
-    void prompt_keep_reset();          ///< the prompt is over: its slots are ordinary LRU slots again
+    void prompt_keep_reset();          ///< the prompt is over: its slots are ordinary LRU slots again (and free_refilled's free)
     /// moex (DSV41_PLAN §37), opt-in STRATA_DSV41_TAIL_AHEAD=1: during GPU 0's last layer-major window the deferred tails'
     /// records (the last stage's layers from replay_layer on, neither in VRAM nor in the RAM copy) go into SSD cache slots at
     /// the read-ahead's class - the ones the cache holds pinned first, then the others read as slots come free (the window
@@ -1513,7 +1571,7 @@ struct Engine::Impl {
     std::vector<uint8_t> lent_key;     ///< [key]: an expert the running prompt lent from VRAM (its refill reads it again)
     /// The prompt stream's look into the SSD cache: key's record when a slot holds it (a read still in flight is waited for),
     /// else nullptr.  Read-only - the stages' issuers call it together, and no decode runs meanwhile to evict a slot.
-    const uint8_t* ssd_cached(int64_t key);
+    const uint8_t* ssd_cached(int64_t key, bool use = true);   ///< use: false - no trace event (the lookup's other effects stay)
     /// The prompt stream's gate on the SSD tier: a chunk of at most this many tokens streams only its routed experts, each
     /// layer's after its routing (STRATA_DSV41_STREAM_GATE=N; 0: every chunk streams every non-resident expert ahead).  Every
     /// chunk by default since 2026-10-18: a 2,000-token chunk routes ~11,200 of the ~13,800 experts it streamed ahead, and
@@ -1558,6 +1616,20 @@ struct Engine::Impl {
         static const bool v = [] {
             const char* e = std::getenv("STRATA_DSV41_SWAP_CACHE");
             return e && e[0] == '1';
+        }();
+        return v;
+    }
+    /// moex (opt-in STRATA_DSV41_FREE_REFILLED=1, with STRATA_DSV41_SWAP_CACHE=1 and the async fills): the end of a prompt call
+    /// (or of the image encoder's lend) frees the cache copies of the lent records its refill put back in VRAM
+    /// (prompt_keep_reset): the decode reads those records from VRAM, so their slots go to its own.  The trade: the next lend
+    /// copies each such record out of VRAM again (lend_top, prompt_keep_take - a copy, its sync, and a slot taken from the
+    /// least recently used) where it would have found it cached, and a swap-out copies its victim from VRAM into a cache slot
+    /// (STRATA_DSV41_SWAP_CACHE, which acts only with the async fills).  Without those a swap-out drops its victim, so it stays
+    /// off; with STRATA_DSV41_PROMPT_KEEP=0 no lent record is kept, so there is nothing to free
+    static bool free_refilled() {
+        static const bool v = [] {
+            const char* e = std::getenv("STRATA_DSV41_FREE_REFILLED");
+            return e && e[0] == '1' && swap_cache() && ssd_async_fill();
         }();
         return v;
     }
@@ -1912,11 +1984,47 @@ struct Engine::Impl {
     /// the prompt's routing is biased away from the SSD the same way, so a chunk reads fewer records (it changes how the
     /// prompt is read, not only the decode)
     bool route_bias_prompt = false;
+    /// moex (opt-in STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN=M): the prompt's own margin while a prompt is read
+    /// (pen_prompt), the decode's route_margin otherwise; 0: the decode's for both, as before
+    float prompt_margin = 0.0f;
     const float* prompt_pen_for(int64_t il) const { return route_bias_prompt ? route_pen_for(il) : nullptr; }
-    /// A prompt is being read (run_request, up to its decode): the table holds zeros, so the prompt tokens a short read or
-    /// a tail sends through decode windows route as the release does - the bias is the decode's alone (the audit of
-    /// 2026-10-19 found those tokens' K/V written from biased routing, 54% of a 174K-token context)
+    /// A prompt is being read (PromptRead: run_request up to its decode, Engine::generate, Engine::prefill): without
+    /// STRATA_DSV41_ROUTE_BIAS_PROMPT the table holds zeros, so the prompt tokens a short read or a tail sends through decode
+    /// windows route as the release does - the bias is the decode's alone (the audit of 2026-10-19 found those tokens' K/V
+    /// written from biased routing, 54% of a 174K-token context); with it, the prompt's margin (prompt_margin) or the decode's
     bool pen_prompt = false;
+    /// moex: a prompt being read (run_request, Engine::generate, Engine::prefill) - pen_prompt set (the route-bias table the
+    /// prompt's) and the cache trace's phase 1 - until done() or the scope's end.  Then the decode's: table_now (Engine::prefill,
+    /// whose caller's next window is a decode's) puts the decode's table back at once; otherwise the table keeps the prompt's
+    /// through the first decode window (it carries the last prompt token) and that window's update puts the decode's back
+    struct PromptRead {
+        Impl& m;
+        const bool table_now;
+        bool on = true;
+        PromptRead(Impl& mm, bool now) : m(mm), table_now(now) {
+            m.pen_prompt = true;
+            m.route_pen_update();
+            m.read_phase.store(1, std::memory_order_relaxed);
+        }
+        void done() {
+            if (!on) return;
+            on = false;
+            m.pen_prompt = false;
+            if (table_now) m.route_pen_update();
+            m.read_phase.store(2, std::memory_order_relaxed);
+        }
+        ~PromptRead() { done(); }
+        PromptRead(const PromptRead&) = delete;
+        PromptRead& operator=(const PromptRead&) = delete;
+    };
+    /// moex: STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN's margin where it applies (STRATA_DSV41_ROUTE_BIAS above 0 and
+    /// STRATA_DSV41_ROUTE_BIAS_PROMPT=1), else 0 - route_bias_init's prompt_margin and the strong-need learner's margin
+    static float prompt_margin_env() {
+        const char* rb = std::getenv("STRATA_DSV41_ROUTE_BIAS");
+        const char* bp = std::getenv("STRATA_DSV41_ROUTE_BIAS_PROMPT");
+        const char* pm = std::getenv("STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN");
+        return rb && std::atof(rb) > 0.0 && bp && bp[0] == '1' && pm && std::atof(pm) > 0.0 ? (float) std::atof(pm) : 0.0f;
+    }
     // the adaptive tier's copies in flight (engine.cpp swap_round / finalize_swaps)
     struct PendingSwap {
         int32_t slot, key;              ///< the slot and the expert coming in

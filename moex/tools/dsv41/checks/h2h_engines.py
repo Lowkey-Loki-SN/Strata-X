@@ -77,7 +77,7 @@ def binary_profile() -> str:
     counts = [0] * (40 * 384)
     for line in profile_txt.read_text().splitlines():
         if line and not line.startswith("#"):
-            il, e, c = line.split()
+            il, e, c = line.split()[:3]   # (a 4th column: the strong-need learner's score - not theirs)
             counts[int(il) * 384 + int(e)] = min(0xFFFFFFFF, int(round(float(c))))
     prof.write_bytes(b"".join(x.to_bytes(4, "little") for x in counts))
     return str(prof)

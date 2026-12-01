@@ -81,6 +81,24 @@ class StrongProfile(unittest.TestCase):
             self.assertEqual(keys[3:5], [(1, 3), (2, 2)])
             self.assertIn("3 in VRAM", lines[0])
 
+    def test_strong_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, plain = run(tmp, BASE, [TRACE_A, TRACE_B])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r, lines = run(tmp, BASE, [TRACE_A, TRACE_B], "--strong-column")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            # the same order and counts as without it, each line with the summed chunks_lead>0.3 as a 4th column
+            self.assertEqual([" ".join(ln.split()[:3]) for ln in lines[1:]], plain[1:])
+            score = {tuple(map(int, ln.split()[:2])): ln.split()[3] for ln in lines[1:]}
+            self.assertEqual(score[(1, 0)], "5.00")   # a VRAM expert keeps its count too
+            self.assertEqual(score[(2, 1)], "5.00")   # 1 + 4: summed over the traces
+            self.assertEqual(score[(1, 1)], "0.00")
+            self.assertTrue(all(len(ln.split()) == 4 for ln in lines[1:]))
+            self.assertIn("the strong-need learner's score", lines[0])
+            self.assertIn("a lead over 0.3 -", lines[0])   # (the engine reads the seed's margin from this)
+            self.assertLess(lines[0].index("a lead over"), 1000)   # (the engine reads a header's first 1023 bytes)
+            self.assertTrue(re.search(r"n_layer 3 n_expert 4, 8 experts, 2 in VRAM", lines[0]))
+
     def test_refuses_bad_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             r, _ = run(tmp, BASE, ["1 0 10 9\n"])   # not a lead trace line
@@ -89,6 +107,13 @@ class StrongProfile(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             r, _ = run(tmp, BASE, [TRACE_A], "--vram", "9")   # more than the base profile's experts
             self.assertNotEqual(r.returncode, 0)
+            r, _ = run(tmp, BASE, [TRACE_A], "--strong-column", "--lead", "1")   # the learner counts by 0.3's units
+            self.assertNotEqual(r.returncode, 0)
+            scored = "".join(ln if ln.startswith("#") or not ln.strip() else ln.rstrip("\n") + " 3.00\n" for ln in BASE.splitlines(True))
+            for extra in (("--strong-column",), ()):   # a base with the learner's scores: refused, with the column or not
+                r, _ = run(tmp, scored, [TRACE_A], *extra)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("learner's scores", r.stderr)
 
 
 if __name__ == "__main__":

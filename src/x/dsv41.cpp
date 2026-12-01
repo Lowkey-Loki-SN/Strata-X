@@ -1160,6 +1160,27 @@ bool Engine::Impl::rec_io_init(std::string& err) {
         fprintf(stderr, "strata-x: DeepSeek switches: %s\n", sw.empty() ? "none" : sw.c_str());
     }
     rio = std::move(r);
+    if (const char* ct = std::getenv("STRATA_DSV41_CACHE_TRACE"); ct && ct[0]) {   // (moex: a diagnosis, Impl::ctr)
+        ctrace = std::fopen(ct, "wb");
+        if (ctrace) {   // (its own buffer: glibc keeps its default size for a null one; flushed at each request's end)
+            ctrace_buf.reset(new char[(size_t) 1 << 20]);
+            std::setvbuf(ctrace, ctrace_buf.get(), _IOFBF, (size_t) 1 << 20);
+        }
+        FILE* pf = ctrace ? std::fopen((std::string(ct) + ".pools").c_str(), "w") : nullptr;
+        if (ctrace && !pf) fprintf(stderr, "strata-x: STRATA_DSV41_CACHE_TRACE: its .pools file CANNOT OPEN\n");
+        if (pf) {
+            std::fprintf(pf, "%lld %lld %zu v2\n", (long long) n_xl, (long long) hp.n_expert, rio->pool_stride.size());
+            for (size_t pi = 0; pi < rio->pool_stride.size(); ++pi)
+                std::fprintf(pf, "%llu %zu\n", (unsigned long long) rio->pool_stride[pi], rio->pool_slots[pi].size());
+            for (size_t il = 0; il < rio->layer_pool.size(); ++il) std::fprintf(pf, "%d%c", rio->layer_pool[il], il + 1 < rio->layer_pool.size() ? ' ' : '\n');
+            std::fclose(pf);
+        }
+        const char* cb = std::strrchr(ct, '/');
+        fprintf(stderr, "strata-x: STRATA_DSV41_CACHE_TRACE: the SSD cache's events into %s%s\n", cb ? cb + 1 : ct, ctrace ? "" : " - CANNOT OPEN");
+    }
+    if (const char* fr = std::getenv("STRATA_DSV41_FREE_REFILLED"); fr && fr[0] == '1' && !free_refilled())
+        fprintf(stderr, "strata-x: STRATA_DSV41_FREE_REFILLED without STRATA_DSV41_SWAP_CACHE=1 and the async fills "
+                        "(STRATA_DSV41_ASYNC_FILL not 0) - ignored (a swap-out would drop the record its cache copy was freed for)\n");
     return true;
 }
 
@@ -1279,6 +1300,7 @@ int Engine::Impl::ssd_slot(int64_t key, bool demand) {
             }
             ++r.hits;
             c.tick = ++r.clock;
+            ctr('h', key);
         }
         return it->second;
     }
@@ -1297,6 +1319,7 @@ int Engine::Impl::ssd_slot(int64_t key, bool demand) {
     c.key = key;
     c.spec = !demand;
     c.tick = ++r.clock;
+    ctr(demand ? 'm' : 'a', key);
     c.h = rec_io(il, e, c.p, demand ? dsv41::IoClass::Demand : dsv41::IoClass::Ahead);
     ++r.reads;
     if (demand && il < 256) ++g_layer_reads[(size_t) il];
@@ -1389,12 +1412,13 @@ void Engine::Impl::prompt_keep_request() {
     std::fill(rio->kept_done.begin(), rio->kept_done.end(), 0);
 }
 
-int Engine::Impl::prompt_keep_slot(int64_t key, int cnt, int rows, int hot, bool below_done) {   // hot: PROMPT_HOT's divisor (-1: its own)
+int Engine::Impl::prompt_keep_slot(int64_t key, int cnt, int rows, int hot, bool below_done, bool ahead) {   // hot: PROMPT_HOT's divisor (-1: its own)
     RecordIo& r = *rio;
     std::lock_guard<std::mutex> lk(r.mu);
     if (auto it = r.where.find(key); it != r.where.end()) {   // cached (or read by the other stage just now): copied from there
         r.ppin[(size_t) it->second] = 1;
         if (prompt_lru()) r.cs[(size_t) it->second].tick = ++r.clock;
+        if (!ahead) ctr('q', key);
         return -2;
     }
     const int64_t il = key / hp.n_expert, e = key % hp.n_expert;
@@ -1434,7 +1458,7 @@ int Engine::Impl::prompt_keep_slot(int64_t key, int cnt, int rows, int hot, bool
         }
         share = false;
     }
-    if (best < 0) return -1;
+    if (best < 0) return -1;   // (not kept: the issuer reads it into a bounce slot - its trace event there, once a read)
     RecordIo::Slot& c = r.cs[(size_t) best];
     if (r.cached.empty()) r.cached.assign((size_t) n_xl * hp.n_expert, 0);
     if (c.key >= 0) {
@@ -1444,6 +1468,7 @@ int Engine::Impl::prompt_keep_slot(int64_t key, int cnt, int rows, int hot, bool
     c.key = key;
     c.spec = false;
     c.tick = ++r.clock;
+    ctr(ahead ? 'g' : 'Q', key);
     c.h = rec_io(il, e, c.p, dsv41::IoClass::Demand);
     r.where[key] = best;
     r.cached[(size_t) key] = 1;
@@ -1466,6 +1491,7 @@ int Engine::Impl::prompt_keep_take(int64_t key) {
     if (auto it = r.where.find(key); it != r.where.end()) {
         r.ppin[(size_t) it->second] = 1;
         if (prompt_lru()) r.cs[(size_t) it->second].tick = ++r.clock;
+        ctr('t', key);
         return -1;
     }
     const int best = ssd_victim(key);
@@ -1479,6 +1505,7 @@ int Engine::Impl::prompt_keep_take(int64_t key) {
     c.key = key;
     c.spec = false;
     c.tick = ++r.clock;
+    ctr('T', key);
     c.h = nullptr;   // no read: the caller copies the record in (and waits for it) before anyone reads the slot
     r.where[key] = best;
     r.cached[(size_t) key] = 1;
@@ -1491,6 +1518,7 @@ void Engine::Impl::prompt_keep_drop(int slot) {
     std::lock_guard<std::mutex> lk(r.mu);
     RecordIo::Slot& c = r.cs[(size_t) slot];
     if (c.key >= 0) {
+        ctr('x', c.key);
         r.where.erase(c.key);
         if (!r.cached.empty()) r.cached[(size_t) c.key] = 0;
         c.key = -1;
@@ -1542,6 +1570,7 @@ int Engine::Impl::cache_lend(int n, size_t bytes, std::vector<uint8_t*>& out) {
         for (int i = r.block_first[k]; i < r.block_first[k] + r.block_n[k]; ++i) {
             RecordIo::Slot& c = r.cs[(size_t) i];
             if (c.key >= 0) {
+                ctr('X', c.key);   // (lent: the record leaves the cache)
                 r.where.erase(c.key);
                 r.cached[(size_t) c.key] = 0;
             }
@@ -1678,12 +1707,14 @@ void Engine::Impl::ssd_warm_finish() {
             c.key = key;
             c.spec = false;
             c.tick = ++r.clock;
+            ctr('W', key);
             c.h = nullptr;
             r.where[key] = slot;
             r.cached[(size_t) key] = 1;
             bytes += L[(size_t) (key / NE)].fmt.bytes;
             ++ok;
         }
+        if (ctrace) std::fflush(ctrace);   // (STRATA_DSV41_CACHE_TRACE: the start's events on disk now)
     }
     if (opt.verbose || bad)
         fprintf(stderr, "strata-x: SSD tier: the cache filled at the start with the profile's %zu hottest experts outside VRAM and the "
@@ -1722,6 +1753,7 @@ void Engine::Impl::ssd_publish(int slot, int64_t key) {
     if (r.cached.empty()) r.cached.assign((size_t) n_xl * hp.n_expert, 0);
     c.key = key;
     c.tick = ++r.clock;
+    ctr('V', key);
     r.where[key] = slot;
     r.cached[(size_t) key] = 1;
     if (r.hold[(size_t) slot] > 0) --r.hold[(size_t) slot];
@@ -1732,6 +1764,7 @@ void Engine::Impl::ssd_free_dup(int slot, int64_t key) {
     std::lock_guard<std::mutex> lk(r.mu);
     RecordIo::Slot& c = r.cs[(size_t) slot];
     if (c.key != key || r.hold[(size_t) slot] || r.ppin[(size_t) slot] || (c.h && !c.h->done.load(std::memory_order_acquire))) return;
+    ctr('X', key);
     r.where.erase(key);
     if (!r.cached.empty()) r.cached[(size_t) key] = 0;
     c.key = -1;
@@ -1743,6 +1776,23 @@ void Engine::Impl::prompt_keep_reset() {
     tail_ahead_stop();   // (moex, §37: a call that ended early)
     RecordIo& r = *rio;
     std::lock_guard<std::mutex> lk(r.mu);
+    // moex (Impl::free_refilled, opt-in): the cache copies of the lent VRAM records the call's refill put back go free for the
+    // decode's records - the next lend copies them out of VRAM again (the call's end: its pins go below; the refill's copies have
+    // landed)
+    if (free_refilled() && !lent_key.empty() && !r.cached.empty())
+        for (size_t k = 0; k < lent_key.size(); ++k) {
+            if (!lent_key[k] || k >= resident.size() || resident[k] < 0) continue;
+            const auto it = r.where.find((int64_t) k);
+            if (it == r.where.end()) continue;
+            const int sl = it->second;
+            RecordIo::Slot& c = r.cs[(size_t) sl];
+            if (r.hold[(size_t) sl] || (c.h && !c.h->done.load(std::memory_order_acquire))) continue;
+            ctr('X', (int64_t) k);
+            r.where.erase(it);
+            r.cached[k] = 0;
+            c.key = -1;
+            c.tick = 0;   // the next record taken goes here
+        }
     std::fill(r.ppin.begin(), r.ppin.end(), 0);
     std::fill(r.dpin.begin(), r.dpin.end(), 0);
     r.deep_n = r.deep_cap = 0;
@@ -1781,6 +1831,7 @@ int Engine::Impl::prompt_keep_ahead(int64_t key) {
     c.key = key;
     c.spec = false;
     c.tick = ++r.clock;
+    ctr('g', key);
     c.h = rec_io(il, e, c.p, dsv41::IoClass::Ahead);
     r.where[key] = best;
     r.cached[(size_t) key] = 1;
@@ -1909,9 +1960,20 @@ void Stage::replay_shift(int T, int Tr) {
 
 bool Engine::Impl::route_bias_init(std::string& err) {
     const char* e = std::getenv("STRATA_DSV41_ROUTE_BIAS");
+    const char* pm = std::getenv("STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN");
+    if (pm && pm[0] && hp.v41 && rio && !(e && std::atof(e) > 0.0))
+        fprintf(stderr, "strata-x: STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN without STRATA_DSV41_ROUTE_BIAS - ignored\n");
     if (!hp.v41 || !rio || !e || std::atof(e) <= 0.0) return true;
     route_margin = (float) std::atof(e);
     if (const char* p = std::getenv("STRATA_DSV41_ROUTE_BIAS_PROMPT"); p && p[0] == '1') route_bias_prompt = true;
+    prompt_margin = prompt_margin_env();
+    if (pm && pm[0] && !route_bias_prompt)
+        fprintf(stderr, "strata-x: STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN without STRATA_DSV41_ROUTE_BIAS_PROMPT=1 - ignored\n");
+    else if (pm && pm[0] && prompt_margin <= 0.0f)
+        fprintf(stderr, "strata-x: STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN=%s is not above 0 - ignored\n", pm);
+    if (prompt_margin > 0.0f)
+        fprintf(stderr, "strata-x: STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN: the prompt's margin %g, the decode's %g\n", prompt_margin,
+                route_margin);
     const size_t n = (size_t) hp.n_layer * hp.n_expert;
     if (cudaHostAlloc((void**) &route_pen, n * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
         return fail(err, "the route bias table");
@@ -1930,7 +1992,8 @@ bool Engine::Impl::route_bias_init(std::string& err) {
     if (opt.verbose)
         fprintf(stderr, "strata-x: ROUTE BIAS ON (STRATA_DSV41_ROUTE_BIAS=%g%s): an expert the SSD would read is chosen only when it leads "
                         "the best resident one by more than %g - the output differs from the release's routing\n", route_margin,
-                route_bias_prompt ? ", the prompt path too" : ", decode only", route_margin);
+                !route_bias_prompt ? ", decode only" : prompt_margin > 0.0f ? ", the prompt path by its own margin" : ", the prompt path too",
+                route_margin);
     return true;
 }
 
@@ -1941,6 +2004,7 @@ void Engine::Impl::route_pen_update() {
         std::fill(route_pen, route_pen + (size_t) hp.n_layer * NE, 0.0f);
         return;
     }
+    const float mg = pen_prompt && prompt_margin > 0.0f ? prompt_margin : route_margin;   // (moex: ROUTE_BIAS_PROMPT_MARGIN)
     for (int64_t il = 0; il < hp.n_layer; ++il)
         for (int64_t e = 0; e < NE; ++e) {
             const int64_t key = il * NE + e;
@@ -1948,11 +2012,11 @@ void Engine::Impl::route_pen_update() {
                               : (key < (int64_t) resident.size() && resident[(size_t) key] >= 0) ? false
                               : (!ram_off.empty() && ram_off[(size_t) key] >= 0) ? false
                               : !(key < (int64_t) rio->cached.size() && rio->cached[(size_t) key]);
-            route_pen[key] = miss ? route_margin : 0.0f;
+            route_pen[key] = miss ? mg : 0.0f;
         }
 }
 
-const uint8_t* Engine::Impl::ssd_cached(int64_t key) {
+const uint8_t* Engine::Impl::ssd_cached(int64_t key, bool use) {
     RecordIo& r = *rio;
     const RecordIo::Slot* cp = nullptr;
     {
@@ -1963,6 +2027,7 @@ const uint8_t* Engine::Impl::ssd_cached(int64_t key) {
         cp = &r.cs[(size_t) it->second];
         if (r.keep_on) r.ppin[(size_t) it->second] = 1;   // the copy from it is queued: it stays until the prompt ends
         if (prompt_lru()) r.cs[(size_t) it->second].tick = ++r.clock;
+        if (use && !r.keep_on) ctr('q', key);   // (STRATA_DSV41_CACHE_TRACE: with PROMPT_KEEP the issuer's lookup is the event)
     }
     const RecordIo::Slot& c = *cp;
     if (c.h) {
@@ -2254,9 +2319,7 @@ bool Engine::Impl::run_cpu_jobs(int64_t il, std::vector<kc::ExpertJobMulti>& job
                 if (!h2->error.load()) c.h = h2;
             }
             if (c.h && c.h->error.load()) {   // a failed read leaves the cache
-                r.where.erase(c.key);
-                if (!r.cached.empty()) r.cached[(size_t) c.key] = 0;
-                c.key = -1;
+                prompt_keep_drop(slot[i]);   // (moex: under the cache's lock, as every other path changes the map)
                 return fail(err, "an O_DIRECT read of layer " + std::to_string(il) + "'s records failed");
             }
             kc::ExpertJobMulti& jb = ssd[b0 + i];

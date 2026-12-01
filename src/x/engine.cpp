@@ -64,6 +64,10 @@ Engine::Impl::~Impl() {
     for (void* p : {(void*) h_x, (void*) h_parts, (void*) h_ids, (void*) h_amax, (void*) staging, (void*) h_hist, (void*) nf_h, (void*) route_pen})
         if (p) cudaFreeHost(p);
     arena.reset();
+    if (ctrace) {   // moex (STRATA_DSV41_CACHE_TRACE): the events still buffered - after every thread that writes them has ended
+        std::fclose(ctrace);
+        ctrace = nullptr;
+    }
 }
 
 // ------------------------------------------------------------------ loading
@@ -1295,7 +1299,7 @@ int64_t Engine::Impl::choose_split(const std::vector<int>& devs) {
         double c;
     };
     std::vector<Hot> prof;
-    char line[256];
+    char line[1024];   // (moex: a long header read whole)
     while (fgets(line, sizeof line, fp)) {
         long long il, e;
         double c;
@@ -1720,6 +1724,9 @@ bool Engine::window(const int32_t* tokens, int T, int64_t pos0, bool keep, std::
 bool Engine::prefill(const int32_t* tokens, int n, int64_t pos0, std::string& err) {
     Impl& m = *p_;
     m.prompt_keep_request();   // (moex: a request of its own - KEEP_DONE's quarter of each pool counts per request)
+    // moex: a prompt read here routes as run_request's does - DeepSeek-V4.1's route-bias table the prompt's (its own margin with
+    // STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN, zeros without STRATA_DSV41_ROUTE_BIAS_PROMPT) while it is read, the decode's after it
+    Impl::PromptRead pr{m, true};
     const bool batched = n > m.prompt_short && m.opt.prefill_chunk != -1 && m.gub_max > 0 && m.mmq_all && mmq::built();
     if (batched) return m.prompt(tokens, n, pos0, n, err);
     for (int i = 0; i < n; i += kTmax)
@@ -1768,6 +1775,7 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int n_gen, bool use_mt
     // (Strata: "the path all three model files share").  With MTP the NextN block's caches follow the trunk's.
     const int head_n = N - 1;
     const bool batched = head_n > m.prompt_short && m.opt.prefill_chunk != -1 && m.gub_max > 0 && m.mmq_all && mmq::built();
+    Impl::PromptRead pr{m, false};   // (moex: the prompt read routes as run_request's; the decode's table after the first window)
     if (head_n > 0) {
         if (batched) {
             if (!m.prompt(prompt.data(), head_n, 0, use_mtp ? N : 0, err)) return false;
@@ -1780,6 +1788,7 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int n_gen, bool use_mt
         }
     }
     r.ms_prefill = ms_since(t0);
+    pr.done();
     t0 = clk::now();
     // the decode: Strata's window loop (spec.cpp), greedy
     const SamplingParams sp;

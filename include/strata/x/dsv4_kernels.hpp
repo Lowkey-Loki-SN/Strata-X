@@ -223,6 +223,11 @@ void dsv4_hc_head(const float* x, const float* mixes, const float* hc_scale, con
 /// log(1 + e^x), V4's (llama.cpp's)
 void dsv4_route(const float* logits, const float* bias, const int32_t* hash_ids, int E, int k, float scale, int32_t* ids,
                 float* weights, int T, void* stream, const float* pen = nullptr, bool exact_softplus = false);
+/// moex (STRATA_DSV41_STRONG_LEARN): from the same logits, mark[e] = 1 for every expert some token's routing chooses by a
+/// lead over `margin` - its selection score (dsv4_route's, the route bias left out) above the best expert not chosen.  mark
+/// (E bytes) is only set, never cleared; it changes nothing the routing reads.  1 <= k < 32, k < E <= 1024.
+void dsv41_strong_mark(const float* logits, const float* bias, int E, int k, int T, float margin, bool exact_softplus,
+                       uint8_t* mark, void* stream);
 /// moex (DSV41_BACKLOG #112): dsv4_route's ids and weights (the same bits) and doorbell_publish's hand-off of the ids and the
 /// n_x activations `x` (m_ids, m_x: mapped; the word m_seq from the counter d_cnt) in one launch.  False (nothing launched)
 /// past 16 tokens.

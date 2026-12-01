@@ -2060,6 +2060,72 @@ void dsv4_route(const float* logits, const float* bias, const int32_t* hash_ids,
     check_launch("dsv4_route");
 }
 
+/// moex (STRATA_DSV41_STRONG_LEARN): a warp per token, route_kernel's layout and selection score with the route bias left out
+/// (sqrt-softplus + the model's bias), k + 1 rounds of its arg-max: each of the token's k picks whose score leads the (k+1)-th
+/// best by more than `margin` sets mark[expert] = 1 (never cleared here).  It reads the router's logits only: the routing's
+/// own kernel and its output are untouched
+template <int EPL>
+__global__ void __launch_bounds__(128) strong_mark_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int E,
+                                                          int k, int T, float margin, bool exact, uint8_t* __restrict__ mark) {
+    const int t = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (t >= T) return;   // warp-uniform
+    const int lane = threadIdx.x & 31;
+    const float* lg = logits + (size_t) t * E;
+    float sw[EPL];
+#pragma unroll
+    for (int i = 0; i < EPL; ++i) {
+        const int e = lane + 32 * i;
+        sw[i] = e < E ? (bias != nullptr ? sqrt_softplus(lg[e], exact) + bias[e] : sqrt_softplus(lg[e], exact)) : -INFINITY;
+    }
+    float my_v = -INFINITY, last = -INFINITY;   // lane r < k: the r-th pick's score and expert; last: the (k+1)-th score
+    int my_e = -1;
+    for (int r = 0; r <= k; ++r) {
+        float bv = sw[0];
+        int be = lane;
+#pragma unroll
+        for (int i = 1; i < EPL; ++i) {
+            const int e = lane + 32 * i;
+            if (e < E && sw[i] > bv) {
+                bv = sw[i];
+                be = e;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oe = __shfl_xor_sync(0xffffffffu, be, o);
+            if (ov > bv || (ov == bv && oe < be)) {
+                bv = ov;
+                be = oe;
+            }
+        }
+        if (r == k) {
+            last = bv;
+            break;
+        }
+        if ((be & 31) == lane) {
+#pragma unroll
+            for (int i = 0; i < EPL; ++i)
+                if (i == (be >> 5)) sw[i] = -INFINITY;
+        }
+        if (lane == r) {
+            my_v = bv;
+            my_e = be;
+        }
+    }
+    if (lane < k && my_e >= 0 && my_e < E && my_v - last > margin) mark[my_e] = 1;
+}
+
+void dsv41_strong_mark(const float* logits, const float* bias, int E, int k, int T, float margin, bool exact_softplus,
+                       uint8_t* mark, void* stream) {
+    if (E < 2 || E > 1024 || k < 1 || k >= 32 || k >= E) throw std::runtime_error("dsv41_strong_mark: 1 <= k < 32, k < E <= 1024");
+    if (T <= 0) return;
+    const int nb = blocks(T, 4);
+    if (E <= 512) strong_mark_kernel<16><<<nb, 128, 0, st(stream)>>>(logits, bias, E, k, T, margin, exact_softplus, mark);
+    else strong_mark_kernel<32><<<nb, 128, 0, st(stream)>>>(logits, bias, E, k, T, margin, exact_softplus, mark);
+    check_launch("dsv41_strong_mark");
+}
+
 bool dsv4_route_publish(const float* logits, const float* bias, const int32_t* hash_ids, int E, int k, float scale, int32_t* ids,
                         float* weights, int T, void* stream, const float* pen, bool exact_softplus, const float* x, int n_x,
                         int32_t* m_ids, float* m_x, volatile uint32_t* m_seq, uint32_t* d_cnt) {

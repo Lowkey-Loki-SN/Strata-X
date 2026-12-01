@@ -327,10 +327,15 @@ int serve(Engine& eng, const ServeOptions& so) {
     // counters, its lines) are neither gathered nor written; main.cpp drops stderr itself
     static const bool quiet = std::getenv("STRATA_X_QUIET") && std::getenv("STRATA_X_QUIET")[0] == '1';
     const std::string disk = quiet ? std::string() : disk_stat_path(so.pack);
-    Commands q;
-    std::atomic<bool> stop{false};
-    // stdin is read with read(2) on a detached thread: a blocked stdio read would hold the stdin lock that exit() waits for
-    std::thread([&q, &stop] {
+    // stdin is read with read(2) on a detached thread: a blocked stdio read would hold the stdin lock that exit() waits for.
+    // moex: the thread outlives this function - a SIGINT / SIGTERM ends the loop while the client may still write, and a
+    // client may close the pipe once its QUIT is in - so the queue and the flag it touches are never freed (as locals, a line
+    // or an EOF arriving after the return locked a freed mutex, and glibc aborted the exit)
+    Commands& q = *new Commands;
+    std::atomic<bool>& stop = *new std::atomic<bool>{false};
+    std::thread([qp = &q, sp = &stop] {
+        Commands& q = *qp;
+        std::atomic<bool>& stop = *sp;
         std::string line;
         char buf[65536];
         for (;;) {

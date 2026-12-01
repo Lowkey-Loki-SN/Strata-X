@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 #include <numeric>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -513,6 +515,111 @@ void test_candidates() {
         bool ok = true;
         for (int i = 0; i < 7 * 24; ++i) ok = ok && got[(size_t) i] == (i % 24 == 0 ? 1.0f : 0.0f);
         report_bool("dsv41_pre_onehot: rows {1, 0, ..., 0}", ok);
+    }
+}
+
+// ------------------------------------------------------------------ 3b. the strong-need learner's marks (moex)
+
+/// dsv41_strong_mark against a CPU transcription: per token the top-k of sqrt(softplus(x)) + bias (torch's log1p(e^x),
+/// NaN ranking last; ties to the lower expert), and each pick whose score leads the (k+1)-th by more than the margin marked.
+/// Marks are only set: entries set before the call stay set.  On device memory and on mapped pinned host memory (the
+/// engine's), at E 384 (16 a lane) and E 1000 (32 a lane, a partial last register)
+void test_strong_mark() {
+    auto ref = [](const std::vector<float>& lg, const std::vector<float>* bias, int E, int k, int T, float margin, std::vector<uint8_t>& mark,
+                  std::vector<std::set<int>>* picks = nullptr) {
+        std::vector<float> sw((size_t) E);
+        std::vector<int> ord((size_t) E);
+        for (int t = 0; t < T; ++t) {
+            for (int e = 0; e < E; ++e) {
+                const float x = lg[(size_t) t * E + e];
+                float v = std::sqrt(x > 20.0f ? x : log1pf(expf(x)));
+                if (std::isnan(v)) v = -FLT_MAX;
+                sw[(size_t) e] = bias ? v + (*bias)[(size_t) e] : v;
+            }
+            std::iota(ord.begin(), ord.end(), 0);
+            std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return sw[(size_t) a] > sw[(size_t) b]; });
+            const float last = sw[(size_t) ord[(size_t) k]];
+            for (int j = 0; j < k; ++j)
+                if (sw[(size_t) ord[(size_t) j]] - last > margin) mark[(size_t) ord[(size_t) j]] = 1;
+            if (picks) picks->emplace_back(ord.begin(), ord.begin() + k);
+        }
+    };
+    for (const int E : {384, 1000}) {
+        const int k = E == 384 ? 6 : 8, T = 37;
+        const float margin = 0.3f;
+        std::vector<float> lg = randn((size_t) T * E, 2.0f), bias = randn((size_t) E, 0.1f);
+        // crafted rows: k + 1 experts tied at the top (no lead over the one left out), every logit the same (no lead), a NaN
+        // logit (ranks last), a huge logit (past softplus's linear switch)
+        for (int e = 0; e < E; ++e) lg[(size_t) 1 * E + e] = -3.0f;
+        for (int j = 0; j < k + 1; ++j) lg[(size_t) 1 * E + 5 + 7 * j] = 1.0f;   // k + 1 tied at the top: one left out
+        for (int e = 0; e < E; ++e) lg[(size_t) 2 * E + e] = 0.25f;
+        lg[(size_t) 3 * E + 11] = NAN;
+        lg[(size_t) 4 * E + 17] = 40.0f;
+        for (const int pass : {0, 1}) {   // 0: the model's bias; 1: none
+            const std::vector<float>* bp = pass == 0 ? &bias : nullptr;
+            std::vector<uint8_t> pre((size_t) E, 0);
+            pre[3] = pre[(size_t) E - 1] = 1;   // set before the call: must stay set
+            std::vector<uint8_t> want = pre;
+            ref(lg, bp, E, k, T, margin, want);
+            Dev<float> dl(lg), db(bias);
+            // device memory
+            Dev<uint8_t> dm(pre);
+            g::dsv41_strong_mark(dl.p, bp ? db.p : nullptr, E, k, T, margin, true, dm.p, nullptr);
+            const auto got = dm.down();
+            size_t mm = 0, nset = 0;
+            for (int e = 0; e < E; ++e) {
+                mm += got[(size_t) e] != want[(size_t) e];
+                nset += want[(size_t) e] != 0;
+            }
+            char name[160];
+            snprintf(name, sizeof name, "dsv41_strong_mark (E %d, top-%d, %d tokens%s): the marks", E, k, T, bp ? "" : ", no bias");
+            report_bool(name, mm == 0, std::to_string(mm) + " of " + std::to_string(E) + " differ, " + std::to_string(nset) + " set");
+            // a wrong reference: margin 0 marks more
+            std::vector<uint8_t> bad = pre;
+            ref(lg, bp, E, k, T, 0.0f, bad);
+            snprintf(name, sizeof name, "dsv41_strong_mark (E %d%s) vs a reference with margin 0", E, bp ? "" : ", no bias");
+            report_bool_neg(name, bad == got);
+            if (pass == 0) {   // the reference's picks are the routing's own: dsv4_route on the same logits (no penalty)
+                std::vector<std::set<int>> picks;
+                std::vector<uint8_t> scratch((size_t) E, 0);
+                ref(lg, bp, E, k, T, margin, scratch, &picks);
+                Dev<int32_t> did((size_t) T * k);
+                Dev<float> dw((size_t) T * k);
+                g::dsv4_route(dl.p, db.p, nullptr, E, k, 1.0f, did.p, dw.p, T, nullptr, nullptr, true);
+                const auto rid = did.down();
+                int same = 0;
+                std::set<int> routed;
+                for (int t = 0; t < T; ++t) {
+                    const std::set<int> rs(rid.begin() + (size_t) t * k, rid.begin() + (size_t) (t + 1) * k);
+                    same += rs == picks[(size_t) t];
+                    routed.insert(rs.begin(), rs.end());
+                }
+                bool sub = true;   // every mark the kernel set (beyond the preset ones) is an expert the routing chose
+                for (int e = 0; e < E; ++e) sub = sub && (!got[(size_t) e] || pre[(size_t) e] || routed.count(e));
+                snprintf(name, sizeof name, "dsv41_strong_mark (E %d): the reference's top-%d = dsv4_route's ids", E, k);
+                report_bool(name, same == T, std::to_string(same) + " of " + std::to_string(T) + " tokens");
+                snprintf(name, sizeof name, "dsv41_strong_mark (E %d): its marks are dsv4_route's picks", E);
+                report_bool(name, sub);
+            }
+            // mapped pinned host memory, as the engine keeps the marks
+            uint8_t* hm = nullptr;
+            CK(cudaHostAlloc((void**) &hm, (size_t) E, cudaHostAllocMapped | cudaHostAllocPortable));
+            std::memcpy(hm, pre.data(), (size_t) E);
+            g::dsv41_strong_mark(dl.p, bp ? db.p : nullptr, E, k, T, margin, true, hm, nullptr);
+            CK(cudaDeviceSynchronize());
+            snprintf(name, sizeof name, "dsv41_strong_mark (E %d%s) into mapped host memory", E, bp ? "" : ", no bias");
+            report_bool(name, std::memcmp(hm, want.data(), (size_t) E) == 0);
+            CK(cudaFreeHost(hm));
+        }
+    }
+    {   // the bounds: refused, nothing launched
+        bool threw = false;
+        try {
+            g::dsv41_strong_mark(nullptr, nullptr, 384, 32, 1, 0.3f, true, nullptr, nullptr);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        report_bool("dsv41_strong_mark refuses k >= 32", threw);
     }
 }
 
@@ -1284,6 +1391,7 @@ int main() {
     test_fake_quants();
     test_compressor();
     test_candidates();
+    test_strong_mark();
     test_rope_shift();
     test_indexer();
     test_attention();

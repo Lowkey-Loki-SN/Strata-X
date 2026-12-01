@@ -64,11 +64,12 @@ def read_trace(path: str):
 
 
 def read_profile(path: str) -> np.ndarray:
-    """A strata-x expert profile file ('layer expert count' lines, '#' header) as routing counts (DSV41_PLAN §66)."""
+    """A strata-x expert profile file ('layer expert count' lines, '#' header) as routing counts (DSV41_PLAN §66).  The count
+    column only: a profile the strong-need learner saved (its order by a 4th column's score) is simulated by its counts."""
     c = np.zeros(NL * NE, dtype=np.float64)
     for line in pathlib.Path(path).read_text().splitlines():
         f = line.split()
-        if len(f) == 3 and not line.startswith("#"):
+        if len(f) >= 3 and not line.startswith("#"):   # (a 4th column: the strong-need learner's score - not read here)
             il, e = int(f[0]), int(f[1])
             if 0 <= il < NL and 0 <= e < NE:
                 c[il * NE + e] = float(f[2])

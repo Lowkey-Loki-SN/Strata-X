@@ -103,7 +103,7 @@ def load_profile(path):
     for line in open(path):
         if line.startswith("#"):
             continue
-        l, e, c = line.split()
+        l, e, c = line.split()[:3]   # (a 4th column: the strong-need learner's score - not read here)
         key = int(l) * NE + int(e)
         order.append(key)
         cnt[key] = float(c)
