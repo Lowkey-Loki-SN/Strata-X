@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """serve/vision_dsv41.py - DeepSeek-V4.1-Flash's image encoder for the server (moex): the release's ViT and aligner
-(inference/vision.py) and its image plan (inference/image_processor.py), as a resident process with the protocol of the
-server's other encoders (serve/server.py Vision): READY, then per line `ENC <image file> <out file>` -> `OK <rows>` (the out file
-one SVE1 record: magic "SVE1", rows, nx, ny, width, then rows x width float32) or `ERR <why>`; QUIT ends it.
+(inference/vision.py) and its image plan (inference/image_processor.py) - DeepSeek's code, MIT, see THIRD_PARTY_NOTICES.md -
+as a resident process with the protocol of the server's other encoders (serve/server.py Vision): READY, then per line
+`ENC <image file> <out file>` -> `OK <rows>` (the out file one SVE1 record: magic "SVE1", rows, nx, ny, width, then
+rows x width float32) or `ERR <why>`; QUIT ends it.
 
 A record is the image's whole span as the model reads it - image_processor.image_token_types:
 

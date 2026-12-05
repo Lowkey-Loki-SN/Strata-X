@@ -257,7 +257,8 @@ def hc_params(w: Weights, p: str) -> HcParams:
 
 
 def mhc_pre(R: torch.Tensor, hp: HcParams, cfg: Cfg, hook=None, il: int = -1):
-    """One sublayer's pre (vLLM-ERNIE mhc_kernels.py:262-317; its torch reference tests/models/ernie5_5/test_mhc.py:18-33):
+    """One sublayer's pre (vLLM-ERNIE mhc_kernels.py:262-317; its torch reference tests/models/ernie5_5/test_mhc.py:18-33,
+    Apache-2.0, see THIRD_PARTY_NOTICES.md):
     the mixer's RMS factor 1 / (sqrt(mean) + eps) - ERNIE's, eps outside the root. R [T, 4, n] -> (the collapsed input
     [T, n], post [T, 4], comb [T, 4, 4] with row j the source stream and column k the destination)"""
     T, S, n = R.shape

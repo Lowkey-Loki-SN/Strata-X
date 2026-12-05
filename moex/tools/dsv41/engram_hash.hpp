@@ -1,9 +1,9 @@
 // moex/tools/dsv41/engram_hash.hpp - DeepSeek-V4.1 engram row numbers from token ids (header-only).
 //
-// The release's NgramHashState (inference/engram.py) for one sequence: every position hashes the 2..max_ngram
-// grams of compressed ids ending there; the look-back stops at the sequence start and at dead tokens (image
-// spans), whose slots and all older ones become the compressed pad id. Row = offset + (xor-fold of id * multiplier)
-// mod prime, per (layer, n-gram size, head). The fixed tables come from engram_tables.py.
+// The release's NgramHashState (inference/engram.py; DeepSeek, MIT, see THIRD_PARTY_NOTICES.md) for one sequence:
+// every position hashes the 2..max_ngram grams of compressed ids ending there; the look-back stops at the sequence
+// start and at dead tokens (image spans), whose slots and all older ones become the compressed pad id. Row = offset +
+// (xor-fold of id * multiplier) mod prime, per (layer, n-gram size, head). The fixed tables come from engram_tables.py.
 //
 // The row numbers depend only on token ids, so the engine computes them as soon as a token is sampled or drafted
 // and reads the rows from the SSD ahead of the engram layers.

@@ -1213,8 +1213,9 @@ __global__ void __launch_bounds__(128) scores_w_kernel(const float* __restrict__
 }
 
 /// The same scores as scores_w_kernel, as a register-tiled FP32 GEMM for a prompt sub-batch (Project Maya's
-/// dsa_score_tiled_kernel, MIT, rearranged to be BIT-IDENTICAL to scores_w_kernel): a block takes 4 tokens' 32 heads (128
-/// query rows) against 64 pools, k in chunks of 32 through shared memory, 8 x 4 accumulators a thread.
+/// dsa_score_tiled_kernel, MIT, see THIRD_PARTY_NOTICES.md; rearranged to be BIT-IDENTICAL to scores_w_kernel): a block
+/// takes 4 tokens' 32 heads (128 query rows) against 64 pools, k in chunks of 32 through shared memory, 8 x 4 accumulators
+/// a thread.
 ///  - each dot is one fmaf chain over d = 0..127, as a lane of scores_w_kernel runs it;
 ///  - a thread's 8 rows are one token's heads i, i+4, ..., i+28 (i = its residue mod 4): the first three levels of
 ///    warp_sum's butterfly (h + h^16, then ^8, then ^4) pair exactly those heads, so they run in registers in that order,

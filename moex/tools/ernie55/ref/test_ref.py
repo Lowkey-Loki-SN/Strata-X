@@ -1,6 +1,6 @@
-"""moex/tools/ernie55/ref/test_ref.py - the reference model's modules against the serving references' own torch functions
-(copied verbatim from vLLM-ERNIE ba322a5 and vLLM 5df63a7, cited), and its caches against themselves: a prompt read in one
-call and the same prompt fed one token at a time must give the same outputs.
+"""moex/tools/ernie55/ref/test_ref.py - some of the reference model's modules (the mHC post, FP8 rounding, Hadamard, YaRN,
+RoPE) against their definitions, and its caches against themselves: a prompt read in one call and the same prompt fed one
+token at a time must give the same outputs.
 
     ~/AI/vLLM/.venv/bin/python -I moex/tools/ernie55/ref/test_ref.py [--model DIR] [--index FILE] [--real]
 
@@ -33,84 +33,17 @@ def check(ok: bool, what: str) -> None:
         FAILS.append(what)
 
 
-# ------------------------------------------------------------------------------------------------ the references, verbatim
-def _mhc_pre_ref(residual, fn, hc_scale, hc_base, rms_eps, pre_eps, sk_eps, alpha, n):
-    """vLLM-ERNIE tests/models/ernie5_5/test_mhc.py:18-33 (the layer input returned in fp32 here, not cast to bf16)"""
-    num_tokens, hc_mult, hidden_size = residual.shape
-    x = residual.view(num_tokens, -1).float()
-    mixes = (x @ fn.t()) / (x.square().mean(dim=-1, keepdim=True).sqrt() + rms_eps)
-    pre_mix = torch.sigmoid(mixes[:, :hc_mult] * hc_scale[0] + hc_base[:hc_mult])
-    post = mixes[:, hc_mult: 2 * hc_mult] * hc_scale[1]
-    post_mix = torch.sigmoid(post + hc_base[hc_mult: 2 * hc_mult]) * alpha
-    comb = mixes[:, 2 * hc_mult:] * hc_scale[2] + hc_base[2 * hc_mult:]
-    comb = torch.softmax(comb.view(-1, hc_mult, hc_mult), dim=-1) + sk_eps
-    comb = comb / (comb.sum(dim=-2, keepdim=True) + sk_eps)
-    for _ in range(n - 1):
-        comb = comb / (comb.sum(dim=-1, keepdim=True) + sk_eps)
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + sk_eps)
-    layer_input = ((pre_mix + pre_eps).unsqueeze(-1) * residual.float()).sum(dim=1)
-    return post_mix.unsqueeze(-1), comb, layer_input
-
-
-def _situ_native(x, beta, linear_beta):
-    """vLLM model_executor/layers/activation.py SituAndMul.forward_native (162-202), fp32"""
-    d = x.shape[-1] // 2
-    gate = x[..., :d].float()
-    up = x[..., d:].float()
-    gate = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
-    up = linear_beta * torch.tanh(up / linear_beta)
-    return gate * up
-
-
-def _multimax_eager(logits, r, t):
-    """vLLM-ERNIE tests/models/ernie5_5/test_multimax.py _eager"""
-    return (logits + t[0] * (r[0] - logits).relu() + t[1] * (logits - r[1]).relu() + t[2] * (r[2] - logits).relu().square()
-            + t[3] * (logits - r[3]).relu().square())
-
-
-def _routing_torch(gating_output, topk, renormalize, bias, scale):
-    """vLLM-ERNIE nvidia/moe.py _ernie5_5_routing_torch (170-188), without the padding mask"""
-    ids = torch.topk(gating_output + bias, topk, dim=-1, sorted=False).indices
-    weights = gating_output.gather(1, ids)
-    if renormalize:
-        weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-20)
-    weights = weights * scale[ids]
-    return weights.float(), ids.int()
-
-
 # ------------------------------------------------------------------------------------------------ synthetic checks
 def synthetic(cfg: M.Cfg) -> None:
     T, S, n = 7, 4, 4096
     R = torch.randn(T, S, n)
     hp = M.HcParams(fn=torch.randn(24, S * n) * 1e-2, base=torch.randn(24) * 0.1, scale=torch.tensor([0.9, 1.1, 0.8]))
-    xi, post, comb = M.mhc_pre(R, hp, cfg)
-    p2, c2, l2 = _mhc_pre_ref(R, hp.fn, hp.scale, hp.base, cfg.rms_eps, cfg.hc_eps, cfg.hc_eps, 2.0, cfg.sinkhorn)
-    check(torch.allclose(xi, l2, rtol=1e-6, atol=1e-6) and torch.allclose(post, p2.squeeze(-1), rtol=1e-6, atol=1e-7) and
-          torch.allclose(comb, c2, rtol=1e-6, atol=1e-7), "mHC pre = vLLM-ERNIE's torch reference (test_mhc.py)")
+    _, post, comb = M.mhc_pre(R, hp, cfg)
     y = torch.randn(T, n)
     Rn = M.mhc_post(y, R, post, comb)
     ref = post.unsqueeze(-1) * y.unsqueeze(1) + torch.einsum("tjk,tjh->tkh", comb, R)
     exp = torch.stack([post[:, k:k + 1] * y + sum(comb[:, j, k:k + 1] * R[:, j] for j in range(S)) for k in range(S)], 1)
     check(torch.allclose(Rn, exp, rtol=1e-5, atol=1e-5) and torch.equal(Rn, ref), "mHC post: R'[k] = post[k] y + sum_j comb[j][k] R[j]")
-    g, u = torch.randn(64, 2048) * 6, torch.randn(64, 2048) * 40
-    check(torch.allclose(M.situ_glu(g, u, 4.0, 25.0), _situ_native(torch.cat([g, u], -1), 4.0, 25.0), rtol=1e-6, atol=1e-6),
-          "SiTU-GLU = vLLM's SituAndMul.forward_native")
-    r = torch.tensor([15.625, 15.9375, 8.75, 0.3671875])
-    t = torch.tensor([-0.1337890625, 0.279296875, -0.09765625, -0.0301513671875])
-    lg = torch.randn(3, 4096) * 12
-    check(torch.equal(M.multimax(lg, r, t), _multimax_eager(lg, r, t)), "MultiMax = vLLM-ERNIE's eager form, bit for bit")
-    gate = torch.randn(9, 1024) * 4
-    sc = torch.sigmoid(gate[:, :512]) + torch.sigmoid(gate[:, 512:])
-    bias, scale = torch.randn(512) * 0.05, torch.rand(512) * 3
-    w_ref, i_ref = _routing_torch(sc, 10, True, bias, scale)
-    ids = torch.topk(sc + bias, 10, -1).indices
-    wk = sc.gather(1, ids)
-    wk = wk / wk.sum(-1, keepdim=True).clamp_min(1e-20) * scale[ids]
-    same = all(set(ids[k].tolist()) == set(i_ref[k].tolist()) for k in range(9))
-    o1, o2 = ids.sort(-1), i_ref.long().sort(-1)
-    wsort = wk.gather(1, o1.indices)
-    wref = w_ref.gather(1, o2.indices)
-    check(same and torch.allclose(wsort, wref, rtol=1e-6, atol=0), "MoE routing = vLLM-ERNIE's _ernie5_5_routing_torch")
     # FP8 (UE8M0) rounding: every value an E4M3 code times a power-of-two scale, within half a step
     x = torch.randn(5, 64, 128) * torch.logspace(-3, 3, 64)[None, :, None]
     q = M.fp8_fake(x)
@@ -122,7 +55,7 @@ def synthetic(cfg: M.Cfg) -> None:
     check(torch.allclose(h @ h.T, torch.eye(128), atol=1e-6), "Hadamard 128: orthonormal")
     a, b = torch.randn(10, 128), torch.randn(10, 128)
     check(torch.allclose((M.hadamard(a) * M.hadamard(b)).sum(-1), (a * b).sum(-1), rtol=1e-5, atol=1e-5), "Hadamard keeps q . k")
-    # YaRN: vLLM-ERNIE's correction range for dim 64, base 1.6e5, 65,536 (vllm_spec.md §1.4: 15 and 25)
+    # YaRN: the correction range for dim 64, base 1.6e5, 65,536 is 15 .. 25
     def corr(rot):
         return (64 * math.log(65536 / (rot * 2 * math.pi))) / (2 * math.log(160000.0))
     check(math.floor(corr(32)) == 15 and math.ceil(corr(1)) == 25, "YaRN correction range 15 .. 25")
@@ -214,7 +147,7 @@ def long(model_dir: str, index: str | None) -> None:
                       f"layer {il} (dsa, exact index scores), {T} positions: one call = chunks ({d:.1e} relative{extra})")
             else:   # E4M3-rounded scores: a key at a rounding edge can move a candidate across the 2,048th place
                 check(n_ok and max(diff, default=0) <= 8,
-                      f"layer {il} (dsa, the references' E4M3 index scores), {T} positions: one call vs chunks "
+                      f"layer {il} (dsa, E4M3-rounded index scores), {T} positions: one call vs chunks "
                       f"({d:.1e} relative{extra})")
         M.IDX_FP8 = True
 

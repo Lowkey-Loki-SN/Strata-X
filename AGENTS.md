@@ -51,6 +51,13 @@ offers the same steps as tools.
   itself. Git's commit dates carry your own offset: commit with `TZ=UTC` if you would rather not publish it (commits
   already made keep theirs unless reset: `TZ=UTC git commit --amend --reset-author`, `TZ=UTC git rebase
   --reset-author-date`).
+- Code, templates, text or data taken from another project or a model release (copied, adapted, ported, or translated
+  into another language - an implementation that follows another project's code step by step counts): check that its
+  license allows it (no license means no permission), add its copyright notice and license to
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) in the same change (a long license text goes in `LICENSES/`), meet
+  the license's other terms (Apache-2.0 and licenses derived from it: mark the files you changed), and say at the code
+  where it came from. Code written from a description of an algorithm is your own; credit an idea taken from another
+  project in a comment.
 - A new feature is opt-in, and the default path stays byte-identical to the last release. Say how you checked.
 - Build every backend a file touches (CUDA, HIP, SYCL) before asking for review.
 - Change a default only where you measured it faster, and show the numbers with what they were measured on.

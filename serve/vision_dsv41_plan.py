@@ -1,6 +1,7 @@
-"""serve/vision_dsv41_plan.py - DeepSeek-V4.1-Flash's image plan (moex): the release's inference/image_processor.py arithmetic,
-without torch, for the image encoder (serve/vision_dsv41.py, which plans each picture's patches with it) and for the server,
-which counts a picture's tokens with it without running the encoder (count_tokens, DSV41_BACKLOG #56).
+"""serve/vision_dsv41_plan.py - DeepSeek-V4.1-Flash's image plan (moex): the release's inference/image_processor.py arithmetic
+(DeepSeek's code, MIT, see THIRD_PARTY_NOTICES.md), without torch, for the image encoder (serve/vision_dsv41.py, which
+plans each picture's patches with it) and for the server, which counts a picture's tokens with it without running the
+encoder (count_tokens, DSV41_BACKLOG #56).
 
 A picture of n_llm_h x n_llm_w aligner cells is a span of
 

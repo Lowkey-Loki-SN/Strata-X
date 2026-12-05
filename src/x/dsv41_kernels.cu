@@ -82,7 +82,7 @@ __global__ void fq_fp4_kernel(float* __restrict__ x, int64_t n, bool e4m3_scale)
 }
 
 /// moex (DSV41_BACKLOG #104): the E2M1 code of a value round_e2m1 returned - magnitudes 0 .5 1 1.5 2 3 4 6 as 0 .. 7, bit 3
-/// the sign (-0 kept)
+/// the sign (-0 kept).  From Project Maya (MIT, see THIRD_PARTY_NOTICES.md).
 __device__ __forceinline__ uint32_t e2m1_code(float q) {
     const float a = fabsf(q);
     const uint32_t m = a <= 1.5f ? (uint32_t) (a * 2.0f) : a <= 2.0f ? 4u : a <= 3.0f ? 5u : a <= 4.0f ? 6u : 7u;

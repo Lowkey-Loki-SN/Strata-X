@@ -6,6 +6,9 @@ The processor (the release's processor_config.json, image_processor_type HYV4VLI
 hy_v4_vl/processor.rs smart_resize): both sides to multiples of factor = patch_size x merge_size (32), Python's round (half
 to even); over max_pixels both scaled down by sqrt(h w / max_pixels) and floored to the factor, under min_pixels scaled up and
 ceiled.  The rows (vision_token_count): (height / 32) merged rows of (width / 32) cells and the newline column.
+
+smart_resize follows vLLM's port and the resize below follows PyTorch's (itself from Pillow-SIMD); their notices are in
+THIRD_PARTY_NOTICES.md.
 """
 from __future__ import annotations
 

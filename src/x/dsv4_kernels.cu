@@ -59,7 +59,7 @@ __device__ __forceinline__ float e4m3_val(uint32_t b) {
     f.__x = (__nv_fp8_storage_t) b;
     return (float) f;
 }
-__device__ __forceinline__ float ue8m0_val(uint32_t b) { return __uint_as_float(b << 23); }
+__device__ __forceinline__ float ue8m0_val(uint32_t b) { return __uint_as_float(b << 23); }   // (Project Maya's, MIT; THIRD_PARTY_NOTICES.md)
 /// The halves of the 8 values whose codes are the nibbles of `codes` (value j at bits 4j) and whose scale is `sc`
 __device__ __forceinline__ uint4 unpack8(uint32_t codes, float sc) {
     uint32_t w[4];

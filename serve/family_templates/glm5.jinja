@@ -1,3 +1,4 @@
+{#- moex: the release's chat template (zai-org/GLM-5.3-Flash, MIT, see THIRD_PARTY_NOTICES.md). -#}
 [gMASK]<sop>
 {%- set effective_reasoning_effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}
 {%- if effective_reasoning_effort is not none -%}<|system|>Reasoning Effort: {{ effective_reasoning_effort | capitalize }}{%- endif -%}

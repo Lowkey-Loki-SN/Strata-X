@@ -5054,7 +5054,8 @@ class Service:
                                             break
                                         if self.reasoning_loop_recovery == "wrap":
                                             # moex: close the thinking as the thinking budget does (the family's
-                                            # wrap-up and its end tag) and let the model answer from what it thought;
+                                            # wrap-up and its end tag) and let the model answer from what it thought
+                                            # (Xolotl had a "wrap" recovery first, its c269f2e2);
                                             # once a reply (recovery_count), the answer's own guard still applies
                                             recovery_count += 1
                                             loop_wrapped = wrap = True

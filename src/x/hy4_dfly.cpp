@@ -1,5 +1,6 @@
 // src/x/hy4_dfly.cpp - moex: Hy4-flash's DFly2 drafter (moex/docs/HY4_PORT.md, "Speculative decoding and images"), as vLLM
-// runs it (PR #68296: vllm/models/hy_v4/nvidia/dfly.py, dfly_speculator.py HYV4DFlyQueryModel, dfly_inputs.py):
+// runs it (PR #68296: vllm/models/hy_v4/nvidia/dfly.py, dfly_speculator.py HYV4DFlyQueryModel, dfly_inputs.py; vLLM is
+// Apache-2.0, see THIRD_PARTY_NOTICES.md):
 //   * the model: five dense MLA layers (HYV4DecoderLayer without iHC: x += attn(norm(x)); x += ffn(norm(x)); the gated MLA with
 //     sinks and its post-projection norm, as the trunk's; a plain SwiGLU) and a final norm, over the trunk's embedding table and
 //     head; the anchor row fused with the trunk's normed last row (mtp_fusion: x + gate * eh_proj(enorm(x) | hnorm(h))); per

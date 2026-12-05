@@ -247,7 +247,7 @@ class DeepseekSyntax(Syntax):
 class Deepseek41Syntax(DeepseekSyntax):
     """DeepSeek-V4.1's DSML: V4's grammar with a space before each tag name (`<｜DSML｜ calls>`, `<｜DSML｜ invoke name=`,
     `<｜DSML｜ parameter name=`, encoding.py's tool_calls_block_name etc.).  V4's unspaced tags are no call here: the
-    release's parser refuses them too."""
+    release's parser refuses them too (DeepSeek's code, MIT, see THIRD_PARTY_NOTICES.md)."""
     key = "deepseek41"
     opener = "<" + DSML + " calls>"
     closer = "</" + DSML + " calls>"
@@ -321,8 +321,8 @@ class ErnieSyntax(Syntax):
     """ERNIE-5.5-Flash (arch ernie55): `<ernie:tool_call>\\n<invoke name="NAME"><parameter name="K">V</parameter>...</invoke>\\n
     ...</ernie:tool_call>` - one block of invokes, each value as written (a string) or JSON, which the tool's schema decides
     (the release's encoding_ernie.py writes a past call so; its decoding_ernie.py reads `<invoke\\s+name="..">` and
-    `<parameter\\s+name="..">` the same way).  The thinking is `<ernie:think>` .. `</ernie:think>`; the answer is the text
-    between `</ernie:think>` and the next marker, as written."""
+    `<parameter\\s+name="..">` the same way; Baidu's code, Apache-2.0, see THIRD_PARTY_NOTICES.md).  The thinking is
+    `<ernie:think>` .. `</ernie:think>`; the answer is the text between `</ernie:think>` and the next marker, as written."""
     key = "ernie55"
     opener = "<ernie:tool_call>"
     closer = "</ernie:tool_call>"

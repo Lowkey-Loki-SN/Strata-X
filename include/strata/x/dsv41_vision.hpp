@@ -1,5 +1,6 @@
 // include/strata/x/dsv41_vision.hpp - moex (DSV41_PLAN §54): DeepSeek-V4.1-Flash's image encoder on the GPU - the
-// release's ViT and aligner (inference/vision.py; serve/vision_dsv41.py is the CPU encoder) in fp32 throughout, as the CPU
+// release's ViT and aligner (inference/vision.py, DeepSeek's code, MIT, see THIRD_PARTY_NOTICES.md; serve/vision_dsv41.py
+// is the CPU encoder) in fp32 throughout, as the CPU
 // encoder computes them with STRATA_DSV41_VISION_DTYPE=fp32:
 //   * the linear layers: cuBLAS SGEMM in pedantic math (no TF32), the bias and the residual added after it, as F.linear's
 //     addmm and the block's `x + ...` round them;

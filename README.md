@@ -290,4 +290,5 @@ its own license. The GGUF sets `moex/docs/QUANTS.md` names are their makers' (Un
 tarruda). Each model's arithmetic was checked against llama.cpp or a float reference of its release; the notes say how,
 and how far.
 
-Strata-X is open source under the [MIT License](LICENSE), as Strata is.
+Strata-X is open source under the [MIT License](LICENSE), as Strata is. Code, templates and text it takes from other
+projects are listed, with each project's license, in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
