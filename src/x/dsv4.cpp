@@ -494,8 +494,10 @@ bool Stage::route_publish(int il, int T, const int32_t* tok_d, const float* pen)
         dsv4_hash_ids(static_cast<const int32_t*>(l.tid2eid.d), tok_d, k, T, dhash, s);
         hash = dhash;
     }
+    const bool strong_pub = m.strong_cache_on() && !hash && pen != nullptr && dd_strong != nullptr;
     return dsv4_route_publish(router, hash ? nullptr : (l.probs_b ? l.probs_b.f() : nullptr), hash, E, k, hp.ew_scale, ids, wts, T, s,
-                              hash ? nullptr : pen, hp.v41, cur, T * (int) hp.n_embd, dd_ids, dd_x, dd_seq, d_pub_cnt);
+                              hash ? nullptr : pen, hp.v41, cur, T * (int) hp.n_embd, dd_ids, dd_x, dd_seq, d_pub_cnt,
+                              strong_pub ? dd_strong : nullptr, strong_pub ? m.route_margin : 0.0f);
 }
 
 bool Stage::upload_toks(const int32_t* toks, int T, std::string& err) {

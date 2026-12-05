@@ -164,7 +164,13 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
                     hvision->host_bytes() / 1048576.0);
         }
     } else {
-        if (!vision) vision = std::make_unique<Dsv41Vision>([](size_t b) { return host_buf(b); }, [](void* p) { host_free(p); });
+        if (!vision)
+            vision = std::make_unique<Dsv41Vision>(
+                [this](size_t b) {
+                    elastic_ensure_room(b);
+                    return host_buf(b);
+                },
+                [](void* p) { host_free(p); });
         if (!vision->loaded()) {
             const auto tl = clk::now();
             if (!vision->load(opt.vision_manifest, err)) return false;
@@ -209,6 +215,7 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
         if (g.n_slots <= 0 || slot_bytes == 0) return fail(err, room + "expert slots (none)");
         finalize_swaps(true);   // a copy in flight into a slot lands before the slot is lent
         prompt_keep_reset();
+        if (lend_buf_on()) lend_buf_begin_prompt();
         bool failed = false;
         ws = g.lend_top(need, g.lendable(), failed, err);
         lent = g.lent;

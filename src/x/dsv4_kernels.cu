@@ -1651,13 +1651,14 @@ __global__ void __launch_bounds__(128) route_kernel(const float* __restrict__ lo
 /// warp t < T routes token t with route_kernel's arithmetic (the same expressions in the same order, so the same ids and
 /// weights) and writes its ids to the mapped block too, the other warps copy the activations meanwhile; then
 /// doorbell_publish_kernel's fences and word.  One launch a MoE layer instead of two, the copy beside the routing
-template <int EPL, bool PRE = false>
+template <int EPL, bool PRE = false, bool STRONG = false>
 __global__ void __launch_bounds__(1024) route_publish_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
                                                              const int32_t* __restrict__ hash_ids, int E, int k, float scale,
                                                              int32_t* __restrict__ ids, float* __restrict__ weights, int T,
                                                              const float* __restrict__ pen, bool exact, const float* __restrict__ x,
                                                              int n_x, int32_t* __restrict__ m_ids, float* __restrict__ m_x,
-                                                             volatile uint32_t* __restrict__ m_seq, uint32_t* __restrict__ d_cnt) {
+                                                             volatile uint32_t* __restrict__ m_seq, uint32_t* __restrict__ d_cnt,
+                                                             uint8_t* __restrict__ m_strong, float strong_margin) {
     const int t = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (t >= T) {   // the activations' copy (doorbell_publish_kernel's), by the warps that route nothing
         for (int i = threadIdx.x - T * 32; i < n_x; i += blockDim.x - T * 32) m_x[i] = x[i];
@@ -1672,11 +1673,14 @@ __global__ void __launch_bounds__(1024) route_publish_kernel(const float* __rest
                 const float wn = wv / sum;
                 ids[(size_t) t * k + lane] = id;
                 m_ids[(size_t) t * k + lane] = id;
+                if constexpr (STRONG)
+                    if (m_strong != nullptr) m_strong[(size_t) t * k + lane] = 1u;
                 weights[(size_t) t * k + lane] = do_scale ? wn * scale : wn;
             }
         } else {
             float wt[EPL], sw[EPL];
-            if (PRE) {
+            uint32_t pen_mask = 0u;   // bit i = 1 when pen[lane + 32*i] > 0 (1 register instead of EPL floats)
+            if constexpr (PRE) {
                 float lv[EPL], bv[EPL], pv[EPL];
 #pragma unroll
                 for (int i = 0; i < EPL; ++i) {
@@ -1685,6 +1689,8 @@ __global__ void __launch_bounds__(1024) route_publish_kernel(const float* __rest
                     lv[i] = ok ? lg[e] : 0.0f;
                     bv[i] = ok && bias != nullptr ? bias[e] : 0.0f;
                     pv[i] = ok && pen != nullptr ? pen[e] : 0.0f;
+                    if constexpr (STRONG)
+                        if (pv[i] > 0.0f) pen_mask |= (1u << i);
                 }
 #pragma unroll
                 for (int i = 0; i < EPL; ++i) {
@@ -1699,10 +1705,13 @@ __global__ void __launch_bounds__(1024) route_publish_kernel(const float* __rest
                     const int e = lane + 32 * i;
                     const bool ok = e < E;
                     wt[i] = ok ? sqrt_softplus(lg[e], exact) : -INFINITY;
-                    sw[i] = ok ? (bias != nullptr ? wt[i] + bias[e] : wt[i]) - (pen != nullptr ? pen[e] : 0.0f) : -INFINITY;
+                    const float p = ok && pen != nullptr ? pen[e] : 0.0f;
+                    if constexpr (STRONG)
+                        if (p > 0.0f) pen_mask |= (1u << i);
+                    sw[i] = ok ? (bias != nullptr ? wt[i] + bias[e] : wt[i]) - p : -INFINITY;
                 }
             }
-            float out_w = 0.0f, wsum = 0.0f;
+            float out_w = 0.0f, out_s = 0.0f, wsum = 0.0f;
             int out_id = 0;
             for (int r = 0; r < k; ++r) {
                 float bv = sw[0], bw = wt[0];
@@ -1734,10 +1743,32 @@ __global__ void __launch_bounds__(1024) route_publish_kernel(const float* __rest
                 }
                 if (lane == r) {
                     out_w = bw;
+                    if constexpr (STRONG) out_s = bv;
                     out_id = be;
                 }
             }
             const float inv = 1.0f / fmaxf(warp_sum(wsum), 6.103515625e-5f);
+            if constexpr (STRONG) {
+                uint8_t is_strong = 1u;
+                if (pen != nullptr) {
+                    float r7 = -INFINITY;
+#pragma unroll
+                    for (int i = 0; i < EPL; ++i) {
+                        const int e = lane + 32 * i;
+                        if (e < E && ((pen_mask >> i) & 1u) == 0u && sw[i] > r7) r7 = sw[i];
+                    }
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        const float ov = __shfl_xor_sync(0xffffffffu, r7, o);
+                        if (ov > r7) r7 = ov;
+                    }
+                    if (lane < k) {
+                        const float op = pen[out_id];
+                        is_strong = (op > 0.0f || (out_s - r7 > strong_margin)) ? 1u : 0u;
+                    }
+                }
+                if (lane < k) m_strong[(size_t) t * k + lane] = is_strong;
+            }
             if (lane < k) {
                 ids[(size_t) t * k + lane] = out_id;
                 m_ids[(size_t) t * k + lane] = out_id;
@@ -2128,7 +2159,8 @@ void dsv41_strong_mark(const float* logits, const float* bias, int E, int k, int
 
 bool dsv4_route_publish(const float* logits, const float* bias, const int32_t* hash_ids, int E, int k, float scale, int32_t* ids,
                         float* weights, int T, void* stream, const float* pen, bool exact_softplus, const float* x, int n_x,
-                        int32_t* m_ids, float* m_x, volatile uint32_t* m_seq, uint32_t* d_cnt) {
+                        int32_t* m_ids, float* m_x, volatile uint32_t* m_seq, uint32_t* d_cnt, uint8_t* m_strong,
+                        float strong_margin) {
     if (E < 1 || E > 1024 || k < 1 || k > 32 || k > E) throw std::runtime_error("dsv4_route_publish: 1 <= k <= 32, k <= E <= 1024");
     if (T <= 0 || T > 16) return false;   // (16 routing warps at most: the copy keeps half the block)
     const int epl = (E + 31) / 32;
@@ -2136,14 +2168,24 @@ bool dsv4_route_publish(const float* logits, const float* bias, const int32_t* h
         const char* e = std::getenv("STRATA_DSV41_PRELOAD");
         return e && e[0] == '1';
     }();
-#define RP_ARGS logits, bias, hash_ids, E, k, scale, ids, weights, T, pen, exact_softplus, x, n_x, m_ids, m_x, m_seq, d_cnt
-    if (epl <= 1) route_publish_kernel<1><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
-    else if (epl <= 2) route_publish_kernel<2><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
-    else if (epl <= 4) route_publish_kernel<4><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
-    else if (epl <= 8) route_publish_kernel<8><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
-    else if (epl <= 16 && pre) route_publish_kernel<16, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
-    else if (epl <= 16) route_publish_kernel<16><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
-    else route_publish_kernel<32><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+#define RP_ARGS logits, bias, hash_ids, E, k, scale, ids, weights, T, pen, exact_softplus, x, n_x, m_ids, m_x, m_seq, d_cnt, m_strong, strong_margin
+    if (m_strong != nullptr) {
+        if (epl <= 1) route_publish_kernel<1, false, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 2) route_publish_kernel<2, false, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 4) route_publish_kernel<4, false, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 8) route_publish_kernel<8, false, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 16 && pre) route_publish_kernel<16, true, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 16) route_publish_kernel<16, false, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else route_publish_kernel<32, false, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+    } else {
+        if (epl <= 1) route_publish_kernel<1><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 2) route_publish_kernel<2><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 4) route_publish_kernel<4><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 8) route_publish_kernel<8><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 16 && pre) route_publish_kernel<16, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 16) route_publish_kernel<16><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else route_publish_kernel<32><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+    }
 #undef RP_ARGS
     check_launch("dsv4_route_publish");
     return true;

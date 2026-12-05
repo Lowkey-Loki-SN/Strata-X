@@ -157,7 +157,11 @@ bool Engine::Impl::park_live(const std::vector<int32_t>& prompt, const std::vect
         own_bytes -= ck_bytes(*checks[own.back()]);
         own.pop_back();
     }
-    const uint64_t avail = mem_available();
+    uint64_t avail = mem_available();
+    if (rio && rio->elastic_on && avail != UINT64_MAX && avail < need + floor) {
+        elastic_ensure_room(need + floor > avail ? need + floor - avail : 0);
+        avail = mem_available();
+    }
     if (parked.size() >= slots || !park::fits(parked_bytes() + own_bytes, need, budget, avail, floor)) {
         std::fprintf(stderr, "strata-x serve: conversation cache: skipped %lld tokens (%.0f MiB: over the %lld MiB budget, the slots "
                              "or the %lld MiB free-RAM floor - %.0f MiB available); parked=%zu bytes=%llu\n",

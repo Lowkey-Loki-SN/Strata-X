@@ -39,7 +39,7 @@ cmake --build build-dsv41 --target strata-x
    set from its headers before you download it).
 2. Export its tokenizer: `"$STRATA_PYTHON" tools/strata_tokenizer_families.py --gguf FIRST_SHARD.gguf --out "$STRATA_X_DATA/tokenizers/<family>"`
    (ERNIE-5.5's GGUF carries none: `moex/docs/QUANTS.md` has its `--hf-json` command).
-3. Make a run config from its template (`configs/README.md`).
+3. Make a run config from its template ([`configs/README.md`](configs/README.md)), and see [`docs/TUNING.md`](docs/TUNING.md) to adapt the layout, memory and switch settings to your hardware.
 4. Start the server, from the checkout's folder:
 
 ```bash
@@ -110,6 +110,7 @@ time, so a line number can be out of date.
 | [`ERNIE55_PLAN.md`](docs/ERNIE55_PLAN.md) | ERNIE-5.5-Flash: the port, our GGUF set, the server path and the speed work |
 | [`VISION.md`](docs/VISION.md) | Images on the family engines |
 | [`QUANTS.md`](docs/QUANTS.md) | Which model files and quantizations each model runs from |
+| [`TUNING.md`](docs/TUNING.md) | Hardware tuning guide and wired `strata-x` CLI flag / `STRATA_*` switch reference |
 
 ## Port-planning tools
 

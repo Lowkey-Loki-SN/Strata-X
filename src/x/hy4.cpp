@@ -795,7 +795,13 @@ void Engine::Impl::EgRowCache::init(int row_bytes, uint64_t bytes) {
 
 namespace {
 inline uint64_t eg_set_of(uint64_t row, uint64_t n_sets) { return (row * 0x9E3779B97F4A7C15ull >> 17) % n_sets; }
-
+inline bool eg_clock_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DSV41_EG_CLOCK");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
 }  // namespace
 
 bool Engine::Impl::EgRowCache::get(uint64_t row, uint8_t* out) {
@@ -803,6 +809,7 @@ bool Engine::Impl::EgRowCache::get(uint64_t row, uint8_t* out) {
     std::lock_guard<std::mutex> g(lk[s % kStripes].mu);
     for (int w = 0; w < 4; ++w)
         if (key[s * 4 + w] == row + 1) {
+            if (eg_clock_on()) victim[s] |= (uint8_t) (1u << (2 + w));   // 4-way Clock reference bit
             std::memcpy(out, data.get() + (s * 4 + w) * (uint64_t) rb, (size_t) rb);
             hits.fetch_add(1, std::memory_order_relaxed);
             return true;
@@ -826,11 +833,32 @@ void Engine::Impl::EgRowCache::put(uint64_t row, const uint8_t* in) {
     for (int i = 0; i < 4 && w < 0; ++i)
         if (key[s * 4 + i] == row + 1 || key[s * 4 + i] == 0) w = i;   // (two threads may bring the same row: one way)
     if (w < 0) {
-        w = victim[s] & 3;
-        victim[s] = (uint8_t) (w + 1);
+        if (eg_clock_on()) {
+            uint8_t v = victim[s];
+            int hand = v & 3;
+            uint8_t refs = (v >> 2) & 0xFu;
+            for (int step = 0; step < 5; ++step) {
+                if (!(refs & (1u << hand))) {
+                    w = hand;
+                    hand = (hand + 1) & 3;
+                    break;
+                }
+                refs &= (uint8_t) ~(1u << hand);
+                hand = (hand + 1) & 3;
+            }
+            if (w < 0) {
+                w = hand;
+                hand = (hand + 1) & 3;
+            }
+            victim[s] = (uint8_t) ((refs << 2) | hand);
+        } else {
+            w = victim[s] & 3;
+            victim[s] = (uint8_t) (w + 1);
+        }
     }
     std::memcpy(data.get() + (s * 4 + w) * (uint64_t) rb, in, (size_t) rb);
     key[s * 4 + w] = row + 1;
+    if (eg_clock_on()) victim[s] &= (uint8_t) ~(1u << (2 + w));
 }
 
 bool Stage::hy_eg_grow(int rows, std::string& err) {

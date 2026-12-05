@@ -432,7 +432,12 @@ void Engine::Impl::disk_offer(const std::vector<int32_t>& prompt, const std::vec
         for (const DiskCk& c : r.checks)
             if (c.len < len) need += c.bytes[si];
     }
-    const uint64_t floor = (uint64_t) opt.conv_cache_min_free_mib << 20, avail_ram = mem_available();
+    const uint64_t floor = (uint64_t) opt.conv_cache_min_free_mib << 20;
+    uint64_t avail_ram = mem_available();
+    if (rio && rio->elastic_on && avail_ram != UINT64_MAX && avail_ram < need + floor) {
+        elastic_ensure_room(need + floor - avail_ram);
+        avail_ram = mem_available();
+    }
     if (avail_ram != UINT64_MAX && avail_ram < need + floor) {
         std::fprintf(stderr, "strata-x serve: conversation cache: %lld saved tokens not read back (%.0f MiB, %.0f MiB available, the "
                              "floor %lld MiB)\n",

@@ -25,6 +25,7 @@
 namespace strata::x {
 
 Engine::Impl::~Impl() {
+    elastic_watchdog_stop();   // stop before freeing stages, rio, or lend_buf
     eg_help_stop();   // moex (DSV41_PLAN §42): the engram rows' helper (STRATA_DSV41_EG_LATE)
     if (eg && eg->pre.joinable()) {   // moex (DSV41_PLAN §18): the scale tables' pre-read ends first
         eg->pre_stop = true;
@@ -37,6 +38,16 @@ Engine::Impl::~Impl() {
     warm_cv.notify_all();
     if (warm_thr.joinable()) warm_thr.join();
     pool.reset();
+    if (draft_q4_lo_buf) {
+        if (!stages.empty()) set_dev(stages[0]->dev);
+        cudaFree(draft_q4_lo_buf);
+        draft_q4_lo_buf = nullptr;
+    }
+    if (draft_q4_hi_buf) {
+        if (!stages.empty()) set_dev(stages.back()->dev);
+        cudaFree(draft_q4_hi_buf);
+        draft_q4_hi_buf = nullptr;
+    }
     stages.clear();
     for (const auto& [p, len] : rec_maps) munmap(p, len);   // DeepSeek-V4.1's record files
     if (eg)   // ... its engram tables' O_DIRECT descriptors
@@ -57,11 +68,19 @@ Engine::Impl::~Impl() {
             } else {
                 cudaFreeHost(rio->blocks[k]);
             }
+        for (size_t k = 0; k < rio->elastic_blocks.size(); ++k)
+            if (rio->elastic_blocks[k]) munmap(rio->elastic_blocks[k], (size_t) rio->elastic_bytes[k]);
+    }
+    if (lend_buf) {
+        munmap(lend_buf, lend_buf_cap);
+        lend_buf = nullptr;
+        lend_buf_cap = 0;
     }
     for (size_t di = 0; di < arenas.size(); ++di)
         if (arenas[di]) cudaFree(arenas[di]);
     for (void* p : dense_extra) cudaFree(p);
-    for (void* p : {(void*) h_x, (void*) h_parts, (void*) h_ids, (void*) h_amax, (void*) staging, (void*) h_hist, (void*) nf_h, (void*) route_pen})
+    for (void* p : {(void*) h_x, (void*) h_parts, (void*) h_ids, (void*) h_amax, (void*) staging, (void*) h_hist, (void*) nf_h,
+                    (void*) route_pen, (void*) am_x_h, (void*) am_ids_h, (void*) am_parts_h})
         if (p) cudaFreeHost(p);
     arena.reset();
     if (ctrace) {   // moex (STRATA_DSV41_CACHE_TRACE): the events still buffered - after every thread that writes them has ended
@@ -420,10 +439,16 @@ bool Engine::Impl::load_dense(std::string& err) {
         }
         return (int) stages.size() - 1;   // the head and its norm go with the last layers
     };
-    // moex (§76): the head's split (below) - two GPUs, DeepSeek-V4.1, no drafter; the ERNIE-5.5 hill-climb: ERNIE-5.5 too (its BF16
-    // head is 201,216 x 4,096: 1.65 GB a token, ~2.3 ms of the last GPU with the first idle)
+    // moex (§76): the head's split (below) - two GPUs, DeepSeek-V4.1, no drafter (or DSpark with opt-in
+    // STRATA_DSV41_DRAFT_Q4_HEAD=1); ERNIE-5.5 too
+    static const bool dsp_split_head = [] {
+        const char* b = std::getenv("STRATA_DSV41_DRAFT_Q4_HEAD");
+        return b && b[0] == '1';
+    }();
     int64_t head_pct = 0;
-    if ((hp.v41 || hp.arch == Arch::ernie) && stages.size() == 2 && opt.dspark.empty() && !mtp_on && !dfl) {
+    if ((hp.v41 || hp.arch == Arch::ernie) && stages.size() == 2 &&
+        (opt.dspark.empty() || (hp.v41 && dsp_split_head)) &&
+        (!mtp_on || (hp.v41 && dsp_split_head && !opt.dspark.empty())) && !dfl) {
         const char* e = std::getenv("STRATA_DSV41_HEAD_SPLIT");
         head_pct = e && *e ? std::clamp<int64_t>(std::atoll(e), 0, 90) : 45;
     }
@@ -1045,6 +1070,8 @@ bool Engine::Impl::forward_graph(const int32_t* toks, int T, int64_t pos0, bool 
             cudaStreamWaitEvent(g.s, prev->hand, 0);
         }
         set_dev(g.dev);
+        if (auto it = g.gx_hit_ok.find(key); it != g.gx_hit_ok.end()) g.hit_ok = it->second;
+        if (auto it = g.gx_strong_pub_ok.find(key); it != g.gx_strong_pub_ok.end()) g.strong_pub_ok = it->second;
         if (cudaGraphLaunch(g.gx[key], g.s) != cudaSuccess) return fail(err, "graph launch failed on GPU " + std::to_string(g.dev));
         // moex (§76, eg_ring): the graph's wait for the engram rows is in the layer before the first engram layer - released by
         // the fetch's thread as it ends (or here, if it has ended), not by this thread after that layer's CPU experts
@@ -1359,6 +1386,24 @@ int64_t Engine::Impl::choose_split(const std::vector<int>& devs) {
     head += (uint64_t) kTmax * hp.n_vocab * 4;   // the head's logits
     head += dflash_vram;                          // MiMo's DFlash drafter: its weights, rings and buffers ride on the last GPU
     head += dfly_vram;                            // moex: Hy4-flash's DFly2 drafter, the same
+    uint64_t head0 = 0;
+    if (hp.v41 && !opt.dspark.empty()) {
+        // Opt-in Q4_0 draft LM head: account for each GPU's share in auto split (leaves default split byte-identical)
+        const char* q4e = std::getenv("STRATA_DSV41_DRAFT_Q4_HEAD");
+        if (q4e && q4e[0] == '1') {
+            const uint64_t q4_row = (uint64_t) (hp.n_embd / 32) * 18;
+            const uint64_t q4_tot = (uint64_t) hp.n_vocab * q4_row;
+            const char* hs = std::getenv("STRATA_DSV41_HEAD_SPLIT");
+            const int64_t pct = hs && *hs ? std::clamp<int64_t>(std::atoll(hs), 0, 90) : 45;
+            if (pct > 0 && hp.n_vocab >= 1024) {
+                const int64_t v0 = std::clamp<int64_t>((hp.n_vocab * pct / 100) & ~int64_t(63), 64, hp.n_vocab - 64);
+                head0 += (uint64_t) v0 * q4_row;
+                head += (uint64_t) (hp.n_vocab - v0) * q4_row;
+            } else {
+                head += q4_tot;
+            }
+        }
+    }
     // the slot size init_cache will pick: the most experts per byte (a mixed GGUF's larger-blob layers stay on the CPU)
     uint64_t slot = 0;
     {
@@ -1396,7 +1441,7 @@ int64_t Engine::Impl::choose_split(const std::vector<int>& devs) {
     for (int64_t K = hp.n_dense + 1; K < NL; ++K) {
         int64_t cap[2];
         for (int i = 0; i < 2; ++i) {
-            uint64_t need = i == 1 ? head : 0;
+            uint64_t need = i == 1 ? head : head0;
             for (int64_t il = i == 0 ? 0 : K; il < (i == 0 ? K : NL); ++il) need += dense[(size_t) il] + state[(size_t) il];
             cap[i] = free_b[i] > need ? (int64_t) ((free_b[i] - need) / slot) : 0;
         }
@@ -1470,8 +1515,10 @@ bool Engine::load(const std::string& gguf, const EngineOptions& o, std::string& 
     if (m.mtp_on && m.hp.arch == Arch::mimo2 && !m.dfl) m.snap_T = (int) std::min<int64_t>(m.snap_T, 1 + m.hp.n_layer_all - m.hp.n_layer);
     if (m.dfl) m.snap_T = std::min(m.snap_T, m.dfl->block);   // DFlash: the anchor and block - 1 drafts at most
     if (m.dfy) m.snap_T = std::min(m.snap_T, m.dfy->block);   // DFly2: the bonus row and block - 1 drafts at most
-    // prompt lookup: Strata's window (the MTP's + 2, or 6 alone); GLM-5.3 within its KDA snapshot rows; not beside DSpark
-    if (o.suffix_draft > 0 && o.dspark.empty()) {
+    // prompt lookup: Strata's window (the MTP's + 2, or 6 alone); GLM-5.3 within its KDA snapshot rows; opt-in beside V4.1 DSpark
+    const bool dsp_v41_lk =
+        !o.dspark.empty() && m.hp.v41 && std::getenv("STRATA_DSV41_DSPARK_LOOKUP") && std::getenv("STRATA_DSV41_DSPARK_LOOKUP")[0] == '1';
+    if (o.suffix_draft > 0 && (o.dspark.empty() || dsp_v41_lk)) {
         int S = o.lookup_window > 0 ? o.lookup_window : (m.mtp_on ? m.snap_T + 2 : 6);
         if (m.hp.arch == Arch::glm5) S = std::min(S, m.snap_T);
         m.lookup_S = std::min(S, kTmax) >= 2 ? std::min(S, kTmax) : 0;
@@ -1552,10 +1599,11 @@ bool Engine::load(const std::string& gguf, const EngineOptions& o, std::string& 
                 (long long) (m.hp.n_layer_all - m.hp.n_layer),
                 (long long) m.hp.n_embd,
                 (long long) m.hp.n_expert, (long long) m.hp.n_used, (long long) o.n_ctx);
-    // the DSpark drafter before the trunk's experts: its pinned RAM comes out of what the resident RAM mode then sees
+    // the DSpark drafter before the trunk's experts: its GPU weights & RAM expert arena come out of what the slot/RAM planners see
     if (!(m.load_dense(err) && m.bind_layers(err) && m.load_engram(err) && m.load_engram_hy4(err) &&
           (!m.hp.engram || m.eg || m.heg || m.fail(err, "an Engram no loader takes (DeepSeek-V4.1's and Hy4-flash's only)")) &&
-          m.load_dspark(err) && m.load_draft_mtp(err) && m.load_dflash(err) &&
+          m.load_dspark(err) && m.init_draft_q4_head(err) && m.init_arena_mapped(err) &&
+          m.load_draft_mtp(err) && m.load_dflash(err) &&
           m.load_experts(err) &&
           m.alloc_state(err) && m.load_dfly(err) && m.init_cache(err) && m.route_bias_init(err)))
         return false;
@@ -1698,20 +1746,57 @@ void Engine::set_prompt_options(int prefill_chunk, int prefill_ring, int prefill
 
 bool Engine::step(int32_t token, int64_t pos, std::string& err) { return window(&token, 1, pos, false, err); }
 
-bool Engine::Impl::run_window(const int32_t* tokens, int T, int64_t pos0, bool keep, std::string& err) {
+bool Engine::Impl::run_window(const int32_t* tokens, int T, int64_t pos0, bool keep, std::string& err, bool defer_upkeep) {
     const auto t0 = clk::now();
     if (!forward(tokens, T, pos0, keep, err)) return false;
     for (auto& gp : stages) gp->st.tokens += T;
+    if (!defer_upkeep) {
+        const auto tu = clk::now();
+        maintain_cache();
+        stages[0]->st.ms_upkeep += ms_since(tu);
+        if (sync_check)
+            for (auto& gp : stages) {
+                set_dev(gp->dev);
+                cudaDeviceSynchronize();
+                if (!gp->sync_check("the tier's upkeep (fills, swaps, checks)", (int) gp->lb, err)) return false;
+            }
+    }
+    stages[0]->st.ms_total += ms_since(t0);
+    return true;
+}
+
+bool Engine::Impl::finish_spec_window(int accepted_rows, bool run_upkeep, std::string& err) {
+    const bool filter_tier = spec_filter_tier;
+    const bool filter_ssd = spec_filter_ssd;
+    spec_filter_tier = false;
+    spec_filter_ssd = false;
+    if (filter_tier) dsv41_policy::spec_apply_accepted_tier(spec_picks, accepted_rows, heat, routed, token_misses);
+    if (filter_ssd && !spec_ssd_new.empty() && rio) {
+        const dsv41_policy::SpecAcceptedKeys acc = dsv41_policy::spec_accepted_keys(spec_picks, accepted_rows);
+        RecordIo& r = *rio;
+        std::lock_guard<std::mutex> lk(r.mu);
+        dsv41_policy::spec_demote_rejected_ssd(spec_ssd_new, acc, [&](int32_t key, bool evict_first) {
+            const auto it = r.where.find(key);
+            if (it == r.where.end()) return;
+            RecordIo::Slot& c = r.cs[(size_t) it->second];
+            c.strong_tick = 0;
+            if (evict_first) c.tick = 1;   // rejected-only draft miss: evict ahead of real probation slots
+        });
+    }
+    spec_picks.clear();
+    spec_ssd_new.clear();
+    if (!run_upkeep) return true;
     const auto tu = clk::now();
-    maintain_cache();
-    stages[0]->st.ms_upkeep += ms_since(tu);
+    maintain_cache(accepted_rows);
+    const double ms_u = ms_since(tu);
+    stages[0]->st.ms_upkeep += ms_u;
+    stages[0]->st.ms_total += ms_u;
     if (sync_check)
         for (auto& gp : stages) {
             set_dev(gp->dev);
             cudaDeviceSynchronize();
             if (!gp->sync_check("the tier's upkeep (fills, swaps, checks)", (int) gp->lb, err)) return false;
         }
-    stages[0]->st.ms_total += ms_since(t0);
     return true;
 }
 

@@ -1,23 +1,47 @@
 #!/bin/sh
-# DeepSeek-V4.1-Flash with unsloth's UD-Q2_K_XL routed experts, for testing (strata-dsv41-ud-q2kxl.json): the experts from the
-# UD-Q2_K_XL set's files 2-5 (~/AI/Models/dsv41-1017/ud-q2kxl, repo commit 2688c0c3, each SHA-256 checked as it downloaded;
-# the set's file 7, its Q5_K engram, is not downloaded); the dense part, the full engram table (the release's FP8 values: our
-# set's file 8) and the settings from our MXFP4 set (gguf-mxfp4).  Everything else as strata-dsv41-native.json - the route
-# bias 0.3, every switch, port 1234, the model name - so a client connects the same way; its own expert profile (seeded
-# from the native one) and conversation folder.  The binary is 0be985bf (DSV41_PLAN §75, §76: aaef063b's output bit for bit on
-# this set with the lookup off, 19.25 -> 21.15 tok/s); its GPU kernel checks ran when it was installed (checks-0be985bf/PASSED - without that
-# marker they run again before the start).  It starts only when files 1-6 are all there: the saved conversations' identity
-# stamps every file of the set, so a file arriving after the first start would drop them once.  One server at a time, as
-# launch-dsv4.1-flash.sh.
-# Optional server arguments are forwarded unchanged; no arguments keeps the current config/default host.
+# DeepSeek-V4.1-Flash with Unsloth's UD-Q2_K_XL routed experts (strata-dsv41-ud-q2kxl.json): experts via --experts-gguf
+# (~/AI/Models/dsv41-1017/ud-q2kxl, files 1-6; file 7's Q5_K engram is unused), dense weights and FP8 Engram from the
+# mainline MXFP4 GGUF set (gguf-mxfp4), and DSpark via --draft-dspark + --pack (optional for GGUF-only runs - see
+# moex/configs/README.md). Uses its own tuned switch set (decode route bias 0.5, prompt route bias margin 0.3,
+# WINDOW_GATE=1, --spec-policy gate), its own expert profile and conversation folder, port 1234, and model name
+# deepseek-v4.1-flash. Starts only when files 1-6 are all present (saved conversations stamp every file of the set),
+# and runs GPU kernel checks once before starting when $STRATA_X_DATA/checks-0be985bf/PASSED is absent. One server at a time, as launch-dsv4.1-flash.sh.
+# Optional server arguments are forwarded unchanged; no arguments keeps the current config/default loopback host.
 # Local (unchanged): ./launch-dsv4.1-flash-ud-q2kxl.sh
-# Docker bridge: ./launch-dsv4.1-flash-ud-q2kxl.sh --host 172.17.0.1 --api-key 'your-secret-key'
-# Use a real API key for any non-loopback bind, and use that same key in the client.
+# Non-loopback bind: STRATA_API_KEY='your-secret-key' ./launch-dsv4.1-flash-ud-q2kxl.sh --host 0.0.0.0
+# Use STRATA_API_KEY (keeps the secret out of ps) or --api-key with any non-loopback --host argument; this guard checks CLI flags and STRATA_API_KEY only (not "host" or "api_key" in the run config).
 # the checkout this launcher is in; moex/env.sh sets STRATA_X_ROOT, STRATA_MODELS, STRATA_X_DATA, STRATA_PYTHON
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
 . moex/env.sh
 cfg="$STRATA_X_ROOT/strata-dsv41-ud-q2kxl.json"
 me=launch-dsv4.1-flash-ud-q2kxl.sh
+bind_host=""
+has_key=""
+[ -n "${STRATA_API_KEY:-}" ] && has_key=1
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--host" ]; then
+        bind_host=$arg; prev=""; continue
+    elif [ "$prev" = "--api-key" ]; then
+        [ -n "$arg" ] && has_key=1
+        prev=""; continue
+    fi
+    case "$arg" in
+        --ho|--hos|--host) prev="--host" ;;
+        --ho=*|--hos=*|--host=*) bind_host=${arg#*=} ;;
+        --api-k|--api-ke|--api-key) prev="--api-key" ;;
+        --api-k=*|--api-ke=*|--api-key=*) [ -n "${arg#*=}" ] && has_key=1 ;;
+    esac
+done
+case "$bind_host" in
+    ""|127.0.0.1|localhost|::1) ;;
+    *)
+        if [ -z "$has_key" ]; then
+            echo "$me: refusing non-loopback --host '$bind_host' without STRATA_API_KEY or --api-key" >&2
+            exit 1
+        fi
+        ;;
+esac
 if pgrep -f "serve/server.py --engine strata" >/dev/null 2>&1; then
     echo "$me: a Strata server is running - stop it first (Ctrl+C in its terminal)" >&2
     exit 1

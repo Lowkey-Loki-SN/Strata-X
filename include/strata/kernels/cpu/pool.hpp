@@ -316,6 +316,7 @@ private:
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
     };
     const NativeFmt* nfmt_ = nullptr;
+    std::atomic<uint64_t> pack_gen_{0};
     std::vector<SplitBufMulti> split_multi_;
     /// moex (DSV41_BACKLOG #94), opt-in STRATA_POOL_PIPELINE=1: run_split_multi_native's two phases as one batch (mode 8) -
     /// its gate/up tasks, then its down tasks, claimed in that order; an expert's down rows start once its own gate/up rows are

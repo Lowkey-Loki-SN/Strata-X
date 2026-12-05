@@ -181,8 +181,91 @@ inline void row_dot64(const uint8_t* row, int nblocks, const block_q8_K* const* 
 }
 #endif
 
+#if STRATA_ROWS_ZMM
+// Full 512-bit AVX-512BW dot (bit-exact with row_dot64 / row_dot): keeps gathers and arithmetic in 512-bit ZMM registers
+// throughout the inner loop and uses all 32 ZMM registers to avoid spills at NT=5..8.
+template <int TY, int NT> STRATA_ROWS_FN
+STRATA_ALWAYS_INLINE void row_dot64_zmm(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res, int pf) {
+    const __m512i zero = _mm512_setzero_si512();
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * Fmt64<TY>::bytes;
+        if (pf > 0) rows_ahead(blk, pf);
+        __m512i acci[NT];
+        for (int t = 0; t < NT; ++t) acci[t] = _mm512_setzero_si512();
+        for (int j = 0; j < 4; ++j) {
+            __m512i g, sc;
+            uint64_t neg;
+            Fmt64<TY>::decode512(blk, j, g, neg, sc);
+            const __mmask64 km = _cvtu64_mask64(neg);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
+                const __m512i p16 = _mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(yv, km, zero, yv));
+                acci[t] = _mm512_add_epi32(acci[t], _mm512_madd_epi16(p16, sc));
+            }
+        }
+        const float dx = h2f(u16(blk)) * Fmt64<TY>::K;
+        for (int t = 0; t < NT; ++t) {
+            const __m256i sum8 = _mm256_add_epi32(_mm512_castsi512_si256(acci[t]), _mm512_extracti64x4_epi64(acci[t], 1));
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sum8), accf[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+}
+
+// Dual-row 512-bit AVX-512BW dot: computes two independent weight rows (gate+up or two down rows) side-by-side,
+// sharing each activation load across both rows and overlapping two 512-bit gathers per iteration (NT <= 4).
+template <int TY, int NT> STRATA_ROWS_FN
+STRATA_ALWAYS_INLINE void row_dot64_zmm_pair(const uint8_t* rowA, const uint8_t* rowB, int nblocks,
+                                             const block_q8_K* const* y, float* resA, float* resB, int pf) {
+    const __m512i zero = _mm512_setzero_si512();
+    __m256 accfA[NT], accfB[NT];
+    for (int t = 0; t < NT; ++t) accfA[t] = accfB[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blkA = rowA + (size_t) i * Fmt64<TY>::bytes;
+        const uint8_t* blkB = rowB + (size_t) i * Fmt64<TY>::bytes;
+        if (pf > 0) { rows_ahead(blkA, pf); rows_ahead(blkB, pf); }
+        __m512i accA[NT], accB[NT];
+        for (int t = 0; t < NT; ++t) accA[t] = accB[t] = _mm512_setzero_si512();
+        for (int j = 0; j < 4; ++j) {
+            __m512i gA, scA, gB, scB;
+            uint64_t negA, negB;
+            Fmt64<TY>::decode512(blkA, j, gA, negA, scA);
+            Fmt64<TY>::decode512(blkB, j, gB, negB, scB);
+            const __mmask64 kmA = _cvtu64_mask64(negA), kmB = _cvtu64_mask64(negB);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
+                const __m512i pA = _mm512_maddubs_epi16(gA, _mm512_mask_sub_epi8(yv, kmA, zero, yv));
+                const __m512i pB = _mm512_maddubs_epi16(gB, _mm512_mask_sub_epi8(yv, kmB, zero, yv));
+                accA[t] = _mm512_add_epi32(accA[t], _mm512_madd_epi16(pA, scA));
+                accB[t] = _mm512_add_epi32(accB[t], _mm512_madd_epi16(pB, scB));
+            }
+        }
+        const float dxA = h2f(u16(blkA)) * Fmt64<TY>::K;
+        const float dxB = h2f(u16(blkB)) * Fmt64<TY>::K;
+        for (int t = 0; t < NT; ++t) {
+            const __m256i sA = _mm256_add_epi32(_mm512_castsi512_si256(accA[t]), _mm512_extracti64x4_epi64(accA[t], 1));
+            const __m256i sB = _mm256_add_epi32(_mm512_castsi512_si256(accB[t]), _mm512_extracti64x4_epi64(accB[t], 1));
+            accfA[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxA * y[t][i].d), _mm256_cvtepi32_ps(sA), accfA[t]);
+            accfB[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxB * y[t][i].d), _mm256_cvtepi32_ps(sB), accfB[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        resA[t] = hsum8(accfA[t]);
+        resB[t] = hsum8(accfB[t]);
+    }
+}
+#endif
+
 template <int TY, int NT> STRATA_ROWS_FN
 inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+#if STRATA_ROWS_ZMM
+    if constexpr (Fmt64<TY % 100>::ok512) {
+        row_dot64_zmm<TY % 100, NT>(row, nblocks, y, res, prefetch_distance());
+        return;
+    }
+#endif
 #if STRATA_ROWS_WIDE
     if constexpr (Fmt64<TY % 100>::ok) {   // (118, 121, 122: the gathered Fmt32 of 18, 21, 22)
         row_dot64<TY % 100, NT>(row, nblocks, y, res);
@@ -199,6 +282,43 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
+#if STRATA_ROWS_ZMM
+    if constexpr (Fmt64<TY % 100>::ok512) {
+        // Compute dot products in 32-row pure-SIMD batches so expf@PLT / vzeroupper never interrupt the inner loop
+        // and constants stay hoisted in vector registers across all rows of the batch (100% bit-identical to per-row).
+        const int pf = prefetch_distance();
+        constexpr int kChunk = 32;
+        float gbuf[kChunk][NT], ubuf[kChunk][NT];
+        for (int r0c = r0; r0c < r1; r0c += kChunk) {
+            const int r1c = r0c + kChunk < r1 ? r0c + kChunk : r1;
+            const int nr = r1c - r0c;
+            for (int k = 0; k < nr; ++k) {
+                const uint8_t* rg = blob + (size_t) (r0c + k) * gu_row;
+                const uint8_t* ru = blob + up_off + (size_t) (r0c + k) * gu_row;
+                if constexpr (NT <= 4) row_dot64_zmm_pair<TY % 100, NT>(rg, ru, nb, y, gbuf[k], ubuf[k], pf);
+                else { row_dot64_zmm<TY % 100, NT>(rg, nb, y, gbuf[k], pf); row_dot64_zmm<TY % 100, NT>(ru, nb, y, ubuf[k], pf); }
+            }
+            if (lim < 0.0f) {
+                for (int k = 0; k < nr; ++k)
+                    for (int t = 0; t < NT; ++t) ff[t][r0c + k] = strata::kernels::situ_glu(gbuf[k][t], ubuf[k][t]);
+            } else if (lim > 0.0f) {
+                for (int k = 0; k < nr; ++k)
+                    for (int t = 0; t < NT; ++t) {
+                        const float gv = std::min(gbuf[k][t], lim);
+                        const float uv = std::max(-lim, std::min(ubuf[k][t], lim));
+                        ff[t][r0c + k] = (gv / (1.f + std::exp(-gv))) * uv;
+                    }
+            } else {
+                for (int k = 0; k < nr; ++k)
+                    for (int t = 0; t < NT; ++t) {
+                        const float gv = gbuf[k][t];
+                        ff[t][r0c + k] = (gv / (1.f + std::exp(-gv))) * ubuf[k][t];
+                    }
+            }
+        }
+        return;
+    }
+#endif
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
         row_dot_any<TY, NT>(blob + (size_t) r * gu_row, nb, y, g);
@@ -220,9 +340,31 @@ template <int TY, int NT> STRATA_ROWS_FN
 void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
+    const int nb = n / QK_K;
     float res[NT];
-    for (int r = r0; r < r1; ++r) {
-        row_dot_any<TY, NT>(w + (size_t) r * row_bytes, n / QK_K, y, res);
+    int r = r0;
+#if STRATA_ROWS_ZMM
+    if constexpr (Fmt64<TY % 100>::ok512) {
+        const int pf = prefetch_distance();
+        if constexpr (NT <= 4) {
+            float res1[NT];
+            for (; r + 1 < r1; r += 2) {
+                row_dot64_zmm_pair<TY % 100, NT>(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes, nb, y, res, res1, pf);
+                for (int t = 0; t < NT; ++t) {
+                    out[t][r] = res[t];
+                    out[t][r + 1] = res1[t];
+                }
+            }
+        }
+        for (; r < r1; ++r) {
+            row_dot64_zmm<TY % 100, NT>(w + (size_t) r * row_bytes, nb, y, res, pf);
+            for (int t = 0; t < NT; ++t) out[t][r] = res[t];
+        }
+        return;
+    }
+#endif
+    for (; r < r1; ++r) {
+        row_dot_any<TY, NT>(w + (size_t) r * row_bytes, nb, y, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
 }
@@ -250,6 +392,12 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
         case 2: dot_rows<TY, 2>(w, row_bytes, n, act, out, r0, r1); break;
         case 3: dot_rows<TY, 3>(w, row_bytes, n, act, out, r0, r1); break;
         case 4: dot_rows<TY, 4>(w, row_bytes, n, act, out, r0, r1); break;
+#if STRATA_ROWS_ZMM
+        case 5: dot_rows<TY, 5>(w, row_bytes, n, act, out, r0, r1); break;
+        case 6: dot_rows<TY, 6>(w, row_bytes, n, act, out, r0, r1); break;
+        case 7: dot_rows<TY, 7>(w, row_bytes, n, act, out, r0, r1); break;
+        case 8: dot_rows<TY, 8>(w, row_bytes, n, act, out, r0, r1); break;
+#endif
         default: for (int t0 = 0; t0 < nt; t0 += 4) {
             const int k = nt - t0 < 4 ? nt - t0 : 4;
             dot_rows_nt<TY>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
@@ -339,4 +487,5 @@ STRATA_ROWS_FN void iq4nl_nt(const uint8_t* w, size_t row_bytes, int n, const bl
 
 #undef STRATA_ROWS_VNNI
 #undef STRATA_ROWS_WIDE
+#undef STRATA_ROWS_ZMM
 #undef STRATA_ROWS_FN

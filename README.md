@@ -20,7 +20,7 @@ engine, get a model's files and make its run config, as below.
 | --- | --- | --- | --- | --- |
 | GLM-5.3-Flash | a Q2_K set, Unsloth's UD-IQ3_XXS | 256K | yes | its MTP block |
 | DeepSeek-V4-Flash | a UD-IQ3_S set, tarruda's Q3_K once re-quantized | 256K | yes | its MTP file |
-| DeepSeek-V4.1-Flash | the release's MXFP4 experts; Unsloth's UD-Q2_K_XL, UD-IQ3_XXS and UD-IQ1_M experts | 1M | yes | none |
+| DeepSeek-V4.1-Flash | the release's MXFP4 experts; Unsloth's UD-Q2_K_XL, UD-IQ3_XXS and UD-IQ1_M experts | 1M | yes | DSpark (in `-native` and `-ud-q2kxl`; none in `strata-dsv41.json`) |
 | MiMo-V2.6-Flash | AesSedai's BPW3.0, an SX-124G set | 256K | yes | none |
 | Hy4-flash | [AngelSlim's](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) Q4_K_M | 1M | yes | DFly2 |
 | ERNIE-5.5-Flash | the two sets this repo's converter made, IQ3_S and IQ3_XXS experts ([on Hugging Face](https://huggingface.co/Lowkey-Loki/Ernie-5.5-Flash-Preview-Custom-IQ4_XS-GGUF)) | 1M | no | none |
@@ -168,8 +168,8 @@ Each one's tokenizer comes from its first GGUF file, into the folder below:
 | Model | Template (launcher) | Tokenizer folder | The files it names | More |
 | --- | --- | --- | --- | --- |
 | Hy4-flash | `strata-hy4.json` (`launch-hy4-flash.sh`) | `hy4` | [AngelSlim/Hy4-flash-GGUF](https://huggingface.co/AngelSlim/Hy4-flash-GGUF)'s Q4_K_M; for pictures its mmproj and the release's `processor_config.json`; the DFly2 drafter, made from [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash)'s last file and `config.json` by `moex/tools/hy4/dfly_to_gguf.py` | [HY4_PORT.md](moex/docs/HY4_PORT.md) |
-| DeepSeek-V4.1-Flash | `strata-dsv41-ud-q2kxl.json` (`launch-dsv4.1-flash-ud-q2kxl.sh`) | `deepseek4` | [unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)'s UD-Q2_K_XL experts, with the dense part and the MXFP8 Engram table of the release's GGUF conversion by `moex/tools/dsv41/gguf_convert.py` (mainline llama.cpp's converter, [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)); for pictures the release's own encoder | [QUANTS.md](moex/docs/QUANTS.md), [DSV41_PLAN.md](moex/docs/DSV41_PLAN.md) §68, [VISION.md](moex/docs/VISION.md) |
-| DeepSeek-V4.1-Flash | `strata-dsv41-native.json` (`launch-dsv4.1-flash.sh`) | `deepseek4` | that conversion, with the release's MXFP4 experts as a pack (`moex/tools/dsv41/`) | the same |
+| DeepSeek-V4.1-Flash | `strata-dsv41-ud-q2kxl.json` (`launch-dsv4.1-flash-ud-q2kxl.sh`) | `deepseek4` | [unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)'s UD-Q2_K_XL experts (`--experts-gguf`), with the dense part and the MXFP8 Engram table of the release's GGUF conversion by `moex/tools/dsv41/gguf_convert.py` ([deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)), plus DSpark (`write_dense_gguf.py` + `experts/M0..M2.bin` in `--pack` from `convert_pack.py`; remove `--draft-dspark`/`--spec*`/`--pack` for a GGUF-only run — see [`moex/configs/README.md`](moex/configs/README.md)); for pictures the release's own encoder | [QUANTS.md](moex/docs/QUANTS.md), [DSV41_PLAN.md](moex/docs/DSV41_PLAN.md) §68, [VISION.md](moex/docs/VISION.md) |
+| DeepSeek-V4.1-Flash | `strata-dsv41-native.json` (`launch-dsv4.1-flash.sh`) | `deepseek4` | that conversion for dense + Engram (a complete mainline MXFP4 GGUF set at `-m` streams its own routed experts automatically, using `--pack` only for DSpark's `experts/M0..M2.bin` from `convert_pack.py`; when `-m` has no routed experts, `--pack` supplies `experts/L00..L39.bin` via `write_dense_gguf.py`'s `deepseek41.expert_record.*` metadata or via `experts.tsv` when `-m` lacks it) and DSpark dense GGUF (`write_dense_gguf.py`); or remove `--draft-dspark`/`--spec*`/`--pack` to run GGUF-only from a complete mainline MXFP4 GGUF set ([`moex/configs/README.md`](moex/configs/README.md)) | the same |
 | GLM-5.3-Flash | `strata-glm.json` | `glm5` | Unsloth's UD-IQ3_XXS, and an mmproj of type `glm5v` for pictures | [QUANTS.md](moex/docs/QUANTS.md), [VISION.md](moex/docs/VISION.md) |
 | DeepSeek-V4-Flash | `strata-dsv4.json` | `deepseek4` | tarruda's Q3_K of the Vision-Exp release once its BF16 head, compressor and indexer-compressor weights are re-quantized, ggml-org's MTP file, and the release's mmproj | [QUANTS.md](moex/docs/QUANTS.md) |
 | MiMo-V2.6-Flash | `strata-mimo.json` | `mimo2` | an SX-124G set, and an mmproj made by `moex/tools/convert_mimo_mmproj.py` | [QUANTS.md](moex/docs/QUANTS.md), [VISION.md](moex/docs/VISION.md) |
@@ -204,7 +204,7 @@ measurements and their conditions):
   an early pack, fresh coding text went from 1.20 to 3.78 tokens/s, and from 93.3 to 26.5 drive reads a token.
   `STRATA_DSV41_CACHE_WARM=1` fills it with the expert profile's hottest experts at the start: a first turn decoded at
   3.37-3.40 tokens/s instead of 1.12.
-- **Route bias** (`STRATA_DSV41_ROUTE_BIAS=0.3` in the templates; **it changes the output**): during decode, an expert that
+- **Route bias** (`STRATA_DSV41_ROUTE_BIAS=0.3` in `strata-dsv41.json` and `strata-dsv41-native.json`; `0.5` plus prompt route bias in `strata-dsv41-ud-q2kxl.json`; **it changes the output**): during decode, an expert that
   would need a drive read has its routing score lowered a little. On an earlier pack, decode went from 6.97 / 10.44 / 12.04
   to 11.07 / 17.55 / 21.00 tokens/s over three passes of the same text, for a mean KL divergence 0.0054 higher on wikitext
   and 0.0083 higher on code and agent text.
@@ -245,10 +245,12 @@ environment variables in its `"env"`. DeepSeek-V4.1's SSD switches are in the se
 | `--conversation-cache-mib N` and the config's `"conversation_dir"` | off | Parked conversations, in RAM and on disk, resumed without a re-read (DeepSeek-V4 and V4.1) | A 16K conversation resumed in 7.4 s instead of 51.2 s |
 | `--prefill-ring-frac F` | 0.55 | The share of a layer's experts streamed ahead while a prompt is read | ERNIE-5.5 at 0.75: a 24K read 5.9% faster, a 240,953-token read 532 → 491 s |
 | `STRATA_X_TC3=1` (other roundings) | off | The prompt's BF16 / FP8 matrix products on tensor cores | ERNIE-5.5: a 24K read 47.9 → 44.6 s, the KL divergence unchanged within its noise |
-| `--mtp`, `--draft-mtp F`, `--draft-dfly F`, `--draft-dflash F`, `--draft-dspark F` | off | The model's own drafter: GLM-5.3's, DeepSeek-V4's, Hy4-flash's, MiMo's, DeepSeek-V4.1's | GLM-5.3 34.4-35.0 against 27.0 tokens/s plain; DeepSeek-V4 31.2 against 27.7; Hy4-flash +15% overall (code +43%, prose -3%); MiMo's and DeepSeek-V4.1's were slower here, so off |
+| `--mtp`, `--draft-mtp F`, `--draft-dfly F`, `--draft-dflash F`, `--draft-dspark F` | off | The model's own drafter: GLM-5.3's, DeepSeek-V4's, Hy4-flash's, MiMo's, DeepSeek-V4.1's | GLM-5.3 34.4-35.0 against 27.0 tokens/s plain; DeepSeek-V4 31.2 against 27.7; Hy4-flash +15% overall (code +43%, prose -3%); MiMo's was slower here, so off; DeepSeek-V4.1's DSpark is enabled in `strata-dsv41-native.json` and `strata-dsv41-ud-q2kxl.json` (draft experts in CPU pinned RAM, optionally requantized via `STRATA_DSV41_DRAFT_EXPS_QTYPE`, with copy-engine-free mapped host I/O staging via `STRATA_DSV41_ARENA_MAPPED=1`; see [`TUNING.md`](moex/docs/TUNING.md)) |
 | `--suffix-draft N`, `--lookup-window N` | on (matches of 3 tokens) | Drafts copied from the conversation itself | Where a reply repeats its prompt: MiMo +27% on a code edit; ERNIE-5.5 44.6-46.0 against 27.7 tokens/s on a verbatim repeat |
 
-The notes have what each switch was measured against, and the ones tried and not kept.
+For a step-by-step guide to adapting a run config to your own GPU, RAM, CPU and drive, plus a reference of
+wired `strata-x` CLI flags and `STRATA_*` switches, see [moex/docs/TUNING.md](moex/docs/TUNING.md). The notes have what each switch
+was measured against, and the ones tried and not kept.
 
 ## The repository
 
@@ -256,6 +258,7 @@ The notes have what each switch was measured against, and the ones tried and not
 | --- | --- |
 | [`moex/README.md`](moex/README.md) | The fork's own README: what it adds, the paths, the tests and the index of the notes |
 | [`moex/docs/QUANTS.md`](moex/docs/QUANTS.md) | Which model files and quantization types each model runs |
+| [`moex/docs/TUNING.md`](moex/docs/TUNING.md) | Hardware tuning guide and wired `strata-x` CLI flag / `STRATA_*` switch reference |
 | `src/x/`, `include/strata/x/` | The engine, `strata-x` |
 | `serve/` | The server (upstream's), each model family's chat template, reply parser and request dialect (`families.py`, `family_templates/`, `family_parsers.py`), and the quantization check (`quant_check.py`) |
 | [`moex/configs/`](moex/configs/README.md) | The run-config templates |
@@ -292,3 +295,9 @@ and how far.
 
 Strata-X is open source under the [MIT License](LICENSE), as Strata is. Code, templates and text it takes from other
 projects are listed, with each project's license, in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Support
+
+If you enjoy my work or would like to support me for more:
+
+<a href="https://buymeacoffee.com/lowkeyloki"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="36"></a>

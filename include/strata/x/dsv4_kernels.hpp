@@ -230,10 +230,13 @@ void dsv41_strong_mark(const float* logits, const float* bias, int E, int k, int
                        uint8_t* mark, void* stream);
 /// moex (DSV41_BACKLOG #112): dsv4_route's ids and weights (the same bits) and doorbell_publish's hand-off of the ids and the
 /// n_x activations `x` (m_ids, m_x: mapped; the word m_seq from the counter d_cnt) in one launch.  False (nothing launched)
-/// past 16 tokens.
+/// past 16 tokens.  When m_strong != nullptr (opt-in STRATA_DSV41_STRONG_CACHE), for non-hash layers with pen != nullptr,
+/// m_strong[t * k + j] is set to 1 when the chosen expert is penalized (pen[id] > 0) or leads the best unchosen unpenalized
+/// expert by more than strong_margin (and 1 unconditionally for hash layers or when pen == nullptr).
 bool dsv4_route_publish(const float* logits, const float* bias, const int32_t* hash_ids, int E, int k, float scale, int32_t* ids,
                         float* weights, int T, void* stream, const float* pen, bool exact_softplus, const float* x, int n_x,
-                        int32_t* m_ids, float* m_x, volatile uint32_t* m_seq, uint32_t* d_cnt);
+                        int32_t* m_ids, float* m_x, volatile uint32_t* m_seq, uint32_t* d_cnt, uint8_t* m_strong = nullptr,
+                        float strong_margin = 0.0f);
 /// The hash layers' ids: ids[t][j] = tid2eid[tokens[t] * k + j] (ffn_gate_tid2eid [k, n_vocab] I32, get_rows by token).
 void dsv4_hash_ids(const int32_t* tid2eid, const int32_t* tokens, int k, int T, int32_t* ids, void* stream);
 

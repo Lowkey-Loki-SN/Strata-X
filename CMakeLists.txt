@@ -1412,6 +1412,8 @@ if(STRATA_NATIVE_EXPERTS)
     # moex (DSV41_PLAN §57): the parked conversations' rules, by hand (no GPU)
     add_executable(x_park_policy_test src/x/park_policy_test.cpp)
     add_test(NAME x_park_policy_test COMMAND x_park_policy_test)
+    add_executable(x_dsv41_policy_test src/x/dsv41_policy_test.cpp)
+    add_test(NAME x_dsv41_policy_test COMMAND x_dsv41_policy_test)
   endif()
   if(STRATA_BUILD_TESTS)
     # the Q5_1 block dequantizer (a Q5_1 PLE table) against ggml's, synthetic blocks: no model, no GPU

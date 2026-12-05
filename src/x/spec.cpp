@@ -62,6 +62,7 @@ double Engine::Impl::DflashGate::q(int depth, float p) const {
 
 double Engine::Impl::DflashGate::c(int T) const {
     T = std::clamp(T, 1, kTmax);
+    if (robust && sw > 0.0 && aff_a > 0.0) return aff_a + aff_b * (T - 1);
     if (cost_n[T] > 0) return cost[T];
     // an unseen row count: the first row's cost times the extra rows' measured slope (the prior: 0.6 of a row each)
     double c1 = cost_n[1] > 0 ? cost[1] : 0.0, slope = 0.6;
@@ -75,7 +76,7 @@ double Engine::Impl::DflashGate::c(int T) const {
     return c1 * (1.0 + slope * (T - 1));
 }
 
-int Engine::Impl::DflashGate::choose(const float* p, int nmax) {
+int Engine::Impl::DflashGate::choose(const float* p, int nmax, bool allow_explore) {
     // the long run's tokens per ms are what counts, not each window's: a window takes n* = argmax E(n) - lam cost(n), lam the
     // rate the rounds achieve (the renewal-reward optimum; maximising each window's own ratio cuts the confident windows short,
     // which measured 23.1 against a fixed gate's 25.5 T/s on prose)
@@ -94,7 +95,7 @@ int Engine::Impl::DflashGate::choose(const float* p, int nmax) {
     }
     // exploration: one window in eight verifies one draft more than the choice, so the cells the choice avoids (low
     // probabilities, deeper drafts) keep being measured - otherwise a cell's estimate could only ever be its prior
-    if (++windows % 8 == 0 && bn < nmax) {
+    if (allow_explore && ++windows % 8 == 0 && bn < nmax) {
         ++bn;
         ++explored;
     }
@@ -105,6 +106,7 @@ int Engine::Impl::DflashGate::choose(const float* p, int nmax) {
 void Engine::Impl::DflashGate::print() const {
     fprintf(stderr, "strata-x: DFlash window policy: verify ms by rows");
     for (int T = 1; T <= kTmax; ++T) fprintf(stderr, " %d:%.1f%s", T, c(T), cost_n[T] > 0 ? "" : "*");
+    if (robust && sw > 0.0) fprintf(stderr, " (affine %.1f+%.1f*(T-1))", aff_a, aff_b);
     fprintf(stderr, ", draft step %.2f ms, rate %.2f T/s; drafts chosen (n: windows)", draft_ms, lam * 1000.0);
     for (int n = 0; n < kTmax; ++n)
         if (hist[n]) fprintf(stderr, " %d:%lld", n, (long long) hist[n]);
@@ -143,6 +145,36 @@ void Engine::Impl::DflashGate::observe_rate(int tokens, double round_ms) {
 
 void Engine::Impl::DflashGate::observe_cost(int T, double verify_ms, double step_ms) {
     T = std::clamp(T, 1, kTmax);
+    if (robust) {
+        verify_ms = std::max(5.0, verify_ms);
+        const double pred = (sw >= 3.0 && aff_a > 0.0) ? (aff_a + aff_b * (T - 1)) : 0.0;
+        if (pred > 0.0) verify_ms = std::min(verify_ms, pred * 1.8);
+        if (step_ms > 0.0 && draft_n >= 3.0) step_ms = std::min(step_ms, draft_ms * 2.0);
+        // Online decayed affine fit c(T) = a + b*(T - 1) across all observed T: smooth, monotonic, immune to starved buckets
+        const double x = (double) (T - 1);
+        constexpr double dec = 0.97;
+        sw = sw * dec + 1.0;
+        sx = sx * dec + x;
+        sy = sy * dec + verify_ms;
+        sxx = sxx * dec + x * x;
+        sxy = sxy * dec + x * verify_ms;
+        const double det = sw * sxx - sx * sx;
+        if (sw >= 4.0 && det > 0.25) {
+            double b = (sw * sxy - sx * sy) / det;
+            double a = (sy - b * sx) / sw;
+            a = std::max(10.0, a);
+            const double b_lo = 0.15 * a, b_hi = 0.85 * a;
+            if (b < b_lo || b > b_hi) {
+                b = std::clamp(b, b_lo, b_hi);
+                a = std::max(10.0, (sy - b * sx) / sw);
+            }
+            aff_a = a;
+            aff_b = b;
+        } else {
+            aff_a = std::max(10.0, sy / (sw + 0.50 * sx));
+            aff_b = 0.50 * aff_a;
+        }
+    }
     cost[T] = cost_n[T] > 0 ? cost[T] + 0.1 * (verify_ms - cost[T]) : verify_ms;
     cost_n[T] += 1.0;
     if (step_ms > 0.0) {
@@ -257,7 +289,6 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
     static const float dsp_cum_min = [] { const char* e = std::getenv("STRATA_DSV41_DSPARK_CUM"); return e && *e ? (float) std::atof(e) : 0.0f; }();
     const float conf_min = sp.dspark_conf >= 0.0f ? sp.dspark_conf : dsp_conf_min;   // (a request's dspark_conf / dspark_cum keys)
     const float cum_min = sp.dspark_cum >= 0.0f ? sp.dspark_cum : dsp_cum_min;
-    const bool dsp_cut = dsp && dsp->v41 && (conf_min > 0.0f || cum_min > 0.0f);
     // (STRATA_DSV41_DSPARK_ROWS=-1 drafts what the window can verify: this request's cap, not only the engine's)
     req_cap = use_mtp ? cap_w : 0;
     struct ReqCapOff {
@@ -269,9 +300,26 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
     static const bool cd_env = [] { const char* e = std::getenv("STRATA_SPEC_COUPLED"); return e && *e && std::strcmp(e, "0") != 0; }();
     static const bool cd_env_off = [] { const char* e = std::getenv("STRATA_SPEC_COUPLED"); return e && std::strcmp(e, "0") == 0; }();
     lg.cd_on = false;
-    // moex: DFly2's drafts are coupled by default (they never change the output; STRATA_SPEC_COUPLED=0 keeps them argmax)
-    const bool cd_want = sp.spec_coupled >= 0 ? sp.spec_coupled != 0 : (opt.coupled_draft || cd_env || (dfy && !cd_env_off));
-    if (use_mtp && !dsp && lg.cd_params && cd_want && sp.temperature > 0.0f && !penalized(sp)) {
+    static const bool spec_opt_env = [] {
+        const char* e = std::getenv("STRATA_DSV41_SPEC_OPT");
+        return e && e[0] == '1';
+    }();
+    static const bool spec_filter_env = [] {
+        const char* e = std::getenv("STRATA_DSV41_SPEC_FILTER");
+        return e && e[0] == '1';
+    }();
+    const bool spec_opt = hp.v41 && spec_opt_env;
+    const bool spec_filter = hp.v41 && spec_filter_env;
+    static const bool dsp_gate_conf = [] {
+        const char* e = std::getenv("STRATA_DSV41_DSPARK_GATE_CONF");
+        return e && e[0] == '1';
+    }();
+    if (spec_opt) dgate.robust = true;
+    // moex: DFly2's (and opt-in V4.1 DSpark's) drafts are coupled by default (STRATA_SPEC_COUPLED=0 keeps argmax;
+    // preserves target sampling distribution when route bias is off; with route bias a multi-row window shares one penalty table)
+    const bool dsp_v41_opt = dsp && dsp->v41 && spec_opt;
+    const bool cd_want = sp.spec_coupled >= 0 ? sp.spec_coupled != 0 : (opt.coupled_draft || cd_env || ((dfy || dsp_v41_opt) && !cd_env_off));
+    if (use_mtp && (!dsp || dsp_v41_opt) && lg.cd_params && cd_want && sp.temperature > 0.0f && !penalized(sp)) {
         const kn::SamplerParams cp = chain_of(sp, samp_hist_cap, false);
         set_dev(lg.dev);
         lg.cd_on = cudaMemcpyAsync(lg.cd_params, &cp, sizeof cp, cudaMemcpyHostToDevice, lg.s) == cudaSuccess &&
@@ -284,9 +332,10 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
     // Strata's prompt lookup (EngineOptions::suffix_draft): the request's context into the suffix drafter, then every token
     // emitted; per window the policy may take the lookup's continuation instead of the MTP's drafts (generate.cpp's serial
     // loop: only where the MTP's own first draft agrees, never the request's first window)
-    const bool lk_on = lookup_S >= 2 && sfx && policy && !r.plain && !dsp;
-    // DFlash's window: the cost-aware choice (EngineOptions::spec_policy, a request's spec_policy) or the spec-min-p gate
-    const bool cost_gate = (dfl || dfy) && use_mtp && (sp.spec_policy >= 0 ? sp.spec_policy : opt.spec_policy) == 1;
+    const bool dsp_v41_lk = dsp && dsp->v41 && std::getenv("STRATA_DSV41_DSPARK_LOOKUP") && std::getenv("STRATA_DSV41_DSPARK_LOOKUP")[0] == '1';
+    const bool lk_on = lookup_S >= 2 && sfx && policy && !r.plain && (!dsp || dsp_v41_lk);
+    // DFlash/DFly2/opt-in V4.1 DSpark window: the cost-aware choice (EngineOptions::spec_policy, a request's spec_policy) or spec-min-p
+    const bool cost_gate = (dfl || dfy || dsp_v41_opt) && use_mtp && (sp.spec_policy >= 0 ? sp.spec_policy : opt.spec_policy) == 1;
     int32_t lk_buf[kTmax] = {0};
     if (lk_on) {
         sfx->reset();
@@ -297,7 +346,7 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
     int32_t x = r.x;
     bool have_draft = false;                                               // d_tok[0] is the draft for the token after x
     int32_t d_tok[kTmax] = {0}, win[kTmax] = {0}, y[kTmax] = {0};
-    float d_prob[kTmax] = {0};
+    float d_prob[kTmax] = {0}, gate_p[kTmax] = {0};
     while (r.produced < r.max_new) {
         if (r.stop && r.stop()) {
             r.cancelled = true;
@@ -307,24 +356,46 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
         const auto t_round = clk::now();                                   // the policy's round: verify + commit + draft
         const int room = r.max_new - (int) r.produced;                     // a window of T rows emits at most T tokens
         int nd = 0;
+        static const float slow_conf = [] {
+            const char* e = std::getenv("STRATA_DSV41_SPEC_SLOW_CONF");
+            return e && *e ? std::max(0.0f, (float) std::atof(e)) : 0.0f;
+        }();
+        static const float slow_cum = [] {
+            const char* e = std::getenv("STRATA_DSV41_SPEC_SLOW_CUM");
+            return e && *e ? std::max(0.0f, (float) std::atof(e)) : 0.0f;
+        }();
+        const bool drive_slow = dsp_v41_opt && dsv41::DriveGuard::get() && dsv41::DriveGuard::get()->engaged();
+        const float eff_conf = (drive_slow && slow_conf > 0.0f) ? std::max(conf_min, slow_conf) : conf_min;
+        const float eff_cum = (drive_slow && slow_cum > 0.0f) ? std::max(cum_min, slow_cum) : cum_min;
+        const bool eff_cut = dsp && dsp->v41 && (eff_conf > 0.0f || eff_cum > 0.0f);
         if (use_mtp && have_draft) {
-            const int cap = std::max(0, std::min({spec - 1, room - 1, hp.arch == Arch::glm5 || dmtp ? kTmax : lg.mtp_heads()}));
+            int cap = std::max(0, std::min({spec - 1, room - 1, hp.arch == Arch::glm5 || dmtp ? kTmax : lg.mtp_heads()}));
+            if (dfy) cap = std::min(cap, lg.dfy_n);
+            if (dsp) cap = std::min(cap, lg.dsp_n);
             const auto td = clk::now();
-            if (cost_gate) {   // DFlash: the whole block is in; its expected tokens per ms decide (a request's spec_min_p: a floor)
+            if (cost_gate) {   // DFlash / DFly2 / opt-in V4.1 DSpark: expected tokens per ms decide (request spec_min_p / conf_min: floors)
                 int avail = 0;
+                float cum = 1.0f;
                 while (avail < cap) {
                     if (avail > 0 && !lg.mtp_chain_step(avail, d_tok, pos, d_tok[avail], d_prob[avail], err)) return false;
                     if (sp.spec_min_p >= 0.0f && d_prob[avail] < sp.spec_min_p) break;
+                    if (eff_cut && avail < lg.dsp_n) {
+                        const float c = 1.0f / (1.0f + std::exp(-lg.dsp_conf[avail]));
+                        if (c < eff_conf || (cum *= c) < eff_cum) break;
+                    }
+                    gate_p[avail] = (dsp_v41_opt && dsp_gate_conf && avail < lg.dsp_n)
+                                        ? 1.0f / (1.0f + std::exp(-lg.dsp_conf[avail]))
+                                        : d_prob[avail];
                     ++avail;
                 }
-                nd = dgate.choose(d_prob, avail);
+                nd = dgate.choose(gate_p, avail, !(spec_filter && drive_slow));
             } else {
                 float cum = 1.0f;
                 while (nd < cap) {
                     if (d_prob[nd] < min_p) break;
-                    if (dsp_cut && nd < lg.dsp_n) {   // (the block's confidences came with its drafts: dspark_draft)
+                    if (eff_cut && nd < lg.dsp_n) {   // (the block's confidences came with its drafts: dspark_draft)
                         const float c = 1.0f / (1.0f + std::exp(-lg.dsp_conf[nd]));
-                        if (c < conf_min || (cum *= c) < cum_min) break;
+                        if (c < eff_conf || (cum *= c) < eff_cum) break;
                     }
                     ++nd;
                     if (nd < cap && !lg.mtp_chain_step(nd, d_tok, pos, d_tok[nd], d_prob[nd], err)) return false;
@@ -362,8 +433,26 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
         win[0] = x;
         for (int j = 0; j < nd; ++j) win[1 + j] = from_sfx ? lk_buf[j] : d_tok[j];
         // keep: the KDA snapshots a rollback needs (GLM-5.3 only; MiMo / DeepSeek-V4 rewrite rejected rows in place)
+        const double ssd0 = spec_opt ? ssd_st.ms_ssd_wait : 0.0;
         const auto tv = clk::now();
-        if (!run_window(win, T, pos, T > 1 && hp.arch == Arch::glm5, err)) return false;
+        const bool want_filter_tier = spec_filter && T > 1;
+        const bool want_filter_ssd = spec_filter && T > 1 && rio && strong_prob_pct() > 0;
+        spec_picks.clear();
+        spec_ssd_new.clear();
+        spec_filter_tier = want_filter_tier;
+        spec_filter_ssd = want_filter_ssd;
+        struct SpecFilterGuard {
+            Engine::Impl& m;
+            bool need_upkeep = false;
+            ~SpecFilterGuard() {
+                if (m.spec_filter_tier || m.spec_filter_ssd) {
+                    std::string ignore;
+                    m.finish_spec_window(0, need_upkeep, ignore);
+                }
+            }
+        } sf_guard{*this, false};
+        if (!run_window(win, T, pos, T > 1 && hp.arch == Arch::glm5, err, want_filter_tier)) return false;
+        sf_guard.need_upkeep = want_filter_tier;
         ++r.windows;
         r.offered += nd;
         // 2. the trunk's own token after every row
@@ -377,12 +466,16 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
         }
         int a = 0;
         while (a < T - 1 && y[a] == win[a + 1]) ++a;
+        sf_guard.need_upkeep = false;
+        if ((want_filter_tier || want_filter_ssd) && !finish_spec_window(a + 1, want_filter_tier, err)) return false;
         r.accepted += a;
-        if ((dfl || dfy) && use_mtp) {   // DFlash's (DFly2's) window policy learns this machine's verify costs and acceptance
-            const double vms = ms_since(tv), sms = have_draft ? (dfl ? lg.df_last_ms : lg.dfy_last_ms) : 0.0;
+        if ((dfl || dfy || dsp_v41_opt) && use_mtp) {   // DFlash/DFly2/opt-in V4.1 DSpark window policy
+            double vms = ms_since(tv);
+            if (spec_opt) vms = std::max(5.0, vms - std::max(0.0, ssd_st.ms_ssd_wait - ssd0));
+            const double sms = have_draft ? (dfl ? lg.df_last_ms : dfy ? lg.dfy_last_ms : lg.dsp_last_ms) : 0.0;
             dgate.observe_cost(T, vms, sms);
-            dgate.observe_rate(a + 1, vms + sms);
-            if (have_draft && !from_sfx) dgate.observe(d_prob, nd, a);
+            if (!spec_opt || !from_sfx) dgate.observe_rate(a + 1, vms + sms);
+            if (have_draft && !from_sfx) dgate.observe(cost_gate ? gate_p : d_prob, nd, a);
         }
         if (from_sfx) {
             ++r.lookup_windows;

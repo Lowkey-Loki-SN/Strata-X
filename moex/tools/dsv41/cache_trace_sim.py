@@ -2,9 +2,10 @@
 replacement policies.
 
 The trace is the engine's own sequence: every decode demand lookup (h hit / m miss), decode read-ahead (a; at the start also
-STRATA_DSV41_CACHE_REFILL's reads), prompt lookup (q hit / Q read kept / b read not kept), prompt read-ahead (g), the inserts every
-policy takes as they come (W the warm fill - read at the start, the same for every policy -, V a swap's victim, T a lent VRAM
-record), removals to VRAM (X) and failed reads (x), requests (R). A prompt read issued before its layer's routing
+STRATA_DSV41_CACHE_REFILL's reads), prompt lookup (q hit / Q read kept / b read not kept), prompt read-ahead (g), prompt hits
+served from the lend buffer (L, skipped by cache replay), the inserts every policy takes as they come (W the warm fill - read at
+the start, the same for every policy -, V a swap's victim, T a lent VRAM record), removals to VRAM (X), elastic Tier-2b evictions
+(E, from watchdog or pre-alloc), failed reads (x), requests (R). A prompt read issued before its layer's routing
 (STRATA_DSV41_FIRST_AHEAD / GATE_AHEAD) is a Q as a routed one is: the replay counts it as a use. Phase byte: 0 start, 1 prompt, 2 rest of a request, 3 between.
 
 Each policy sees the same lookups and the same inserts; it decides what it keeps. A lookup of a key the policy does not
@@ -68,7 +69,7 @@ last = {}
 for i in range(len(nxt) - 1, -1, -1):
     k = int(keys[i])
     c = kind[i]
-    if c == "R":
+    if c in "RL":
         continue
     nxt[i] = last.get(k, INF)
     if c in LOOK:
@@ -467,11 +468,11 @@ def run(name):
     pmiss = collections.Counter()   # by pool (POOLS=1 prints it)
     for i in range(N):
         c = kind[i]
-        if c == "R":
+        if c in "RL":   # R: request marker; L: prompt hit served from lend_buf (does not touch SSD cache)
             continue
         k = int(keys[i])
         p = pool_of(k)
-        if c in "Xx":
+        if c in "XxE":   # X: VRAM/refill removal; x: failed read; E: elastic Tier-2b watchdog eviction
             P.remove(p, k)
             continue
         if c in "WVTt":   # inserts with no drive read (t: as T - the record comes from VRAM where the policy lacks it)

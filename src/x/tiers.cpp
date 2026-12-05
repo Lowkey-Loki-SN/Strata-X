@@ -618,6 +618,9 @@ bool Engine::Impl::init_cache(std::string& err) {
     }
 
     // ---- 3. the RAM plan (pin_cache_complement): the complement, then the lend region, within the budget
+    if (hp.v41 && rio)
+        if (const char* xe = std::getenv("STRATA_DSV41_XBLOBS"); xe && xe[0])
+            opt.exchange_blobs = std::max(0, std::atoi(xe));
     const uint64_t xblob = ((uint64_t) blob_max + 4095) & ~(uint64_t) 4095;
     const uint64_t xbytes = opt.experts_in_ram == 0 ? 0 : (uint64_t) std::max(0, opt.exchange_blobs) * xblob;
     uint64_t comp = 0;
@@ -730,6 +733,9 @@ bool Engine::Impl::init_cache(std::string& err) {
         }
     }
 
+    // Opt-in Elastic Tier-2b (STRATA_DSV41_ELASTIC_FLOOR_GIB): pageable unpinned cache blocks sized after PinnedArena and before
+    // ssd_warm so the warm fill populates both Tier-2a (hottest) and Tier-2b (warm) right at startup
+    if (rio && hp.v41 && !elastic_cache_init(plan_slot, err)) return false;
     // moex (DSV41_PLAN §69, §73): the SSD cache's warm fill - the profile's hottest experts that neither the VRAM plan nor the RAM
     // copy holds - its reads started now, beside the pass below (rank's first entries are the profile's lines, hottest first)
     if (rio && hp.v41) ssd_warm(rank, (size_t) std::count(ranked.begin(), ranked.end(), (char) 1), &plan_slot);
@@ -954,6 +960,7 @@ bool Engine::Impl::init_cache(std::string& err) {
     // fault-in and registration joined (before READY: a GPU copies from these slots from now on)
     if (rio && hp.v41) ssd_warm_finish();
     if (rio && rio->pin_thr.joinable()) rio->pin_thr.join();
+    if (rio && hp.v41) elastic_watchdog_start();
     return true;
 }
 
@@ -1074,10 +1081,40 @@ bool Engine::Impl::fill_slot(int32_t slot, int64_t il, int64_t e, std::string& e
                                         // incoming expert usually missed just now), else with O_DIRECT - then one copy
         if (cudaStreamSynchronize(g.s) != cudaSuccess) return fail(err, "stream failed before a slot fill");
         const uint8_t* rec = nullptr;
-        if (auto it = rio->where.find(il * NE + e); it != rio->where.end()) {   // between windows: no layer uses the cache
-            RecordIo::Slot& c = rio->cs[(size_t) it->second];
-            if (c.h) rio->io->wait(c.h);
-            if (!c.h || !c.h->error.load()) rec = c.p;
+        int held_slot = -1;
+        if (lend_buf_copy(il * NE + e, staging, l.fmt.bytes)) {
+            rec = staging;
+        } else {
+            dsv41::ExpertIo::Handle wait_h;
+            const uint8_t* slot_p = nullptr;
+            bool slot_unpinned = false;
+            {
+                std::lock_guard<std::mutex> lk(rio->mu);
+                if (auto it = rio->where.find(il * NE + e); it != rio->where.end()) {
+                    held_slot = it->second;
+                    RecordIo::Slot& c = rio->cs[(size_t) held_slot];
+                    ++rio->hold[(size_t) held_slot];
+                    wait_h = c.h;
+                    slot_p = c.p;
+                    slot_unpinned = c.unpinned;
+                }
+            }
+            if (held_slot >= 0) {
+                if (wait_h) rio->io->wait(wait_h);
+                if (!wait_h || !wait_h->error.load()) {
+                    if (slot_unpinned) {
+                        std::memcpy(staging, slot_p, l.fmt.bytes);
+                        rec = staging;
+                        ssd_release(held_slot);
+                        held_slot = -1;
+                    } else {
+                        rec = slot_p;
+                    }
+                } else {
+                    ssd_release(held_slot);
+                    held_slot = -1;
+                }
+            }
         }
         if (rec) {
             ++rio->fill_cached;
@@ -1090,9 +1127,10 @@ bool Engine::Impl::fill_slot(int32_t slot, int64_t il, int64_t e, std::string& e
             record_hashes(*this, rec, l, &khash[(size_t) (il * NE + e) * 3]);
             khash_ok[(size_t) (il * NE + e)] = 1;
         }
-        if (cudaMemcpyAsync(slot_ptr(slot), rec, l.fmt.bytes, cudaMemcpyHostToDevice, g.s) != cudaSuccess ||
-            cudaStreamSynchronize(g.s) != cudaSuccess)
-            return fail(err, "slot fill failed");
+        const bool copy_ok = cudaMemcpyAsync(slot_ptr(slot), rec, l.fmt.bytes, cudaMemcpyHostToDevice, g.s) == cudaSuccess &&
+                             cudaStreamSynchronize(g.s) == cudaSuccess;
+        if (held_slot >= 0) ssd_release(held_slot);
+        if (!copy_ok) return fail(err, "slot fill failed");
     } else {
         if (cudaStreamSynchronize(g.s) != cudaSuccess) return fail(err, "stream failed before a slot fill");
         memcpy(staging, sr.g, l.sg);
@@ -1113,7 +1151,7 @@ bool Engine::Impl::fill_slot(int32_t slot, int64_t il, int64_t e, std::string& e
 
 /// THE ADAPTIVE TIER (Strata's rule, see EngineOptions): between windows, finished copies become resident, empty slots
 /// take this window's misses (a first-use fill, when no profile seeded them), and every `adapt_every` tokens a swap round.
-void Engine::Impl::maintain_cache() {
+void Engine::Impl::maintain_cache(int n_tokens) {
     struct PenUpdate {   // the opt-in route bias's table, once this window's fills and swaps are in the tables
         Engine::Impl& m;
         ~PenUpdate() {
@@ -1173,8 +1211,9 @@ void Engine::Impl::maintain_cache() {
     // a round every `adapt_every` TOKENS fed (a plain decode's windows; a verify window of T rows counts T), so speculation's
     // fewer, wider windows keep the tier adapting at the same pace per token
     if (opt.adapt_every > 0) {
-        windows_seen += std::max(1, last_T);
-        if (windows_seen >= opt.adapt_every) {
+        const int tok_step = n_tokens >= 0 ? n_tokens : std::max(1, last_T);
+        windows_seen += tok_step;
+        if (tok_step > 0 && windows_seen >= opt.adapt_every) {
             windows_seen = 0;
             swap_round();
         }
@@ -1327,8 +1366,9 @@ static int issue_incoming(Engine::Impl& m, Engine::Impl::PendingSwap& ps) {
     const Layer& l = m.L[(size_t) il];
     m.set_dev(g.dev);
     const Engine::Impl::Src sr = m.src(ps.key);
-    if (!sr.pinned && ps.cslot >= 0) {   // DeepSeek-V4.1: from its SSD cache slot (pinned, held), queued like a RAM copy's
-        const uint8_t* rec = m.rio->cs[(size_t) ps.cslot].p;
+    if (!sr.pinned && ps.cslot >= 0) {   // DeepSeek-V4.1: from its SSD cache slot (held), queued like a RAM copy's
+        const auto& slc = m.rio->cs[(size_t) ps.cslot];
+        const uint8_t* rec = slc.p;
         if (!m.khash_ok[(size_t) ps.key]) {   // its first fill: the hashes the slot check compares with from now on
             const auto tk = clk::now();
             record_hashes(m, rec, l, &m.khash[(size_t) ps.key * 3]);
@@ -1338,7 +1378,16 @@ static int issue_incoming(Engine::Impl& m, Engine::Impl::PendingSwap& ps) {
         }
         cudaEventRecord(g.swap_ev, g.s);
         cudaStreamWaitEvent(g.cs, g.swap_ev, 0);
-        cudaMemcpyAsync(m.slot_ptr(ps.slot), rec, l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
+        if (slc.unpinned && !g.ubounce.empty()) {
+            const int b = g.ubounce_next;
+            g.ubounce_next = (b + 1) % (int) g.ubounce.size();
+            cudaEventSynchronize(g.ubounce_ev[b]);
+            std::memcpy(g.ubounce[b], rec, l.fmt.bytes);
+            cudaMemcpyAsync(m.slot_ptr(ps.slot), g.ubounce[b], l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
+            cudaEventRecord(g.ubounce_ev[b], g.cs);
+        } else {
+            cudaMemcpyAsync(m.slot_ptr(ps.slot), rec, l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
+        }
         queue_slot_check(m, ps, g, l);   // (moex, #143: behind the copy, before its event)
         cudaEventRecord(ps.ev, g.cs);
         ++m.rio->fill_cached;

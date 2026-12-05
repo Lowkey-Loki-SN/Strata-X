@@ -62,4 +62,9 @@ void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate, const uint8_t
 void native_down_rows_at(const NativeFmt& f, const uint8_t* down, const void* const* hq, int nt, float* const* out,
                          int r0, int r1);
 
+/// Per-thread batch generation set by ExpertPool during run_split_multi_native so row kernels can reuse repacked
+/// activations across the batch's row-slice tasks (0 outside a pool batch = always rebuild).
+void native_act_pack_gen_set(uint64_t gen) noexcept;
+uint64_t native_act_pack_gen() noexcept;
+
 }  // namespace strata::kernels::cpu

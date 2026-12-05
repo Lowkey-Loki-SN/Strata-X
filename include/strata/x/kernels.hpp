@@ -236,6 +236,11 @@ void gemv_f32_split(const float* W, const float* x, float* y, float* part, int n
 void gemv_f32_split_part(const float* W, const float* x, float* part, int n_in, int n_out, int T, void* stream);
 /// DSpark's Markov head step: li[v] += w2[v, :] . w1[*d_prev, :] for v < V (w2 [V, rank], w1 [vocab, rank]), d_prev on the device
 void markov_step(const float* w2, const float* w1, const int32_t* d_prev, int rank, int V, float* li, void* stream);
+/// BF16 variant of markov_step (w2 & w1 stored as BF16 [V, rank], half VRAM & bandwidth; STRATA_DSV41_DSPARK_BF16_MARKOV=1)
+void markov_step_bf16(const uint16_t* w2, const uint16_t* w1, const int32_t* d_prev, int rank, int V, float* li, void* stream);
+/// Gather DSpark confidence-head inputs cin[i] = [out[i, 0..n-1] | w1[dprev[i], 0..rank-1]] for i in 0..T-1 on device
+void dspark_conf_gather(const float* out, const float* w1, const int32_t* dprev, float* cin, int n, int rank, int T, void* stream);
+void dspark_conf_gather_bf16(const float* out, const uint16_t* w1, const int32_t* dprev, float* cin, int n, int rank, int T, void* stream);
 /// Per row: the arg-max of x (T, n) into out (T).
 void argmax_w(const float* x, int n, int32_t* out, int T, void* stream);
 /// Per row: the arg-max of x (T, n) into out (T) and the probability softmax(x) gives it into out_p (T): the drafter's

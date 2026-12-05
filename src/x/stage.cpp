@@ -64,7 +64,15 @@ Stage::~Stage() {
     for (cudaEvent_t e : copied) cudaEventDestroy(e);
     for (cudaEvent_t e : used) cudaEventDestroy(e);
     for (cudaEvent_t e : sh_ev)
-        if (e) cudaEventDestroy(e);
+        if (e) {
+            cudaEventSynchronize(e);
+            cudaEventDestroy(e);
+        }
+    for (cudaEvent_t e : ssd_sh_ev)
+        if (e) {
+            cudaEventSynchronize(e);
+            cudaEventDestroy(e);
+        }
     for (void* p : {(void*) h_ids, (void*) h_grp, (void*) h_hand[0], (void*) h_hand[1], (void*) h_embd}) host_free(p);
     if (tok_buf) cudaFree(tok_buf);
     if (in_tok_h) cudaFreeHost(in_tok_h);
@@ -78,17 +86,26 @@ Stage::~Stage() {
         if (gs_hb[i]) cudaFreeHost(gs_hb[i]);
         if (gs_ev[i]) cudaEventDestroy(gs_ev[i]);
     }
-    for (void* p : {(void*) eg_win_h, (void*) eg_pr_h})   // DeepSeek-V4.1's engram rows (mapped)
+    for (void* p : {(void*) eg_win_h, (void*) eg_pr_h,
+                    (void*) dsp_emb_h, (void*) dsp_tok_h, (void*) dsp_prob_h, (void*) dsp_conf_h, (void*) dsp_cell_h,
+                    (void*) dsp_pos_h})
         if (p) cudaFreeHost(p);
     for (size_t i = 0; i < rbounce.size(); ++i) {   // DeepSeek-V4.1's SSD tier: the stream's bounce slots
         if (rbounce[i]) cudaFreeHost(rbounce[i]);
         if (rbounce_ev[i]) cudaEventDestroy(rbounce_ev[i]);
+    }
+    for (size_t i = 0; i < ubounce.size(); ++i) {   // opt-in elastic Tier-2b / lend-buf staging ring
+        if (ubounce[i]) free_pinned(ubounce[i]);
+        if (ubounce_ev[i]) cudaEventDestroy(ubounce_ev[i]);
     }
     for (void* p : {(void*) h_cx, (void*) h_cdm}) host_free(p);
     if (h_smark) cudaFreeHost(h_smark);   // (moex: the strong-need learner's marks)
     mq.reset();
     for (auto& kv : gx) cudaGraphExecDestroy(kv.second);
     for (auto& kv : df_gx) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : dsp_inj_gx) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : dsp_gx1) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : dsp_gx2) cudaGraphExecDestroy(kv.second);
     if (db_block) cudaFreeHost(db_block);
     if (h_pos) cudaFreeHost(h_pos);
     if (blas) cublasDestroy((cublasHandle_t) blas);
@@ -688,7 +705,11 @@ void Stage::mhc_half(int il, int T, const float* Rr, float* cur_r, float* coef_r
         probe(attn ? "attn_norm" : "ffn_norm", il, cur_r, n);
         return;
     }
-    if (mix_side && hp.v41 && fn.type == 0 && hc_split && hc_part && T == 1 && n <= 5 * 1024 && !m.rec && il < hp.n_layer &&
+    static const bool mix_side_w = [] {
+        const char* e = std::getenv("STRATA_DSV41_SPEC_OPT");
+        return e && e[0] == '1';
+    }();
+    if (mix_side && hp.v41 && fn.type == 0 && hc_split && hc_part && (T == 1 || (mix_side_w && T <= kTmax)) && n <= 5 * 1024 && !m.rec && il < hp.n_layer &&
         cpre_b && cpre == win.cpre && s3) {
         const int half = 2 * il + (attn ? 0 : 1);
         const size_t off = (size_t) (coef_r - coef);
@@ -1029,16 +1050,20 @@ bool Stage::moe_window(int il, int T, std::string& err) {
             const int e = m.h_ids[t * k + j];
             if (e < 0 || e >= E) return m.fail(err, "router produced expert " + std::to_string(e));
             const size_t key = (size_t) il * E + e;
-            m.heat[key] += 1.0f;
-            m.routed[key]++;
+            if (!m.spec_filter_tier) {
+                m.heat[key] += 1.0f;
+                m.routed[key]++;
+            }
             const int32_t slot = m.n_slots ? m.resident[key] : -1;
             if (slot >= 0) {
                 gpu_expert(il, t, m.slot_ptr(slot), parts + ((size_t) t * k + j) * nx);
                 st.hits++;
+                if (m.spec_filter_tier || m.spec_filter_ssd) m.spec_picks.push_back({(int32_t) key, (uint8_t) t, 0u, 1u});
                 continue;
             }
             st.misses++;
-            m.token_misses.push_back((int32_t) key);
+            if (!m.spec_filter_tier) m.token_misses.push_back((int32_t) key);
+            if (m.spec_filter_tier || m.spec_filter_ssd) m.spec_picks.push_back({(int32_t) key, (uint8_t) t, 1u, 1u});
             m.miss_rows.push_back(t * k + j);
             auto it = std::find_if(misses.begin(), misses.end(), [&](const Miss& x) { return x.e == e && x.nt < kc::MAXT; });
             if (it == misses.end()) {
@@ -1209,6 +1234,69 @@ void Stage::head(int T, bool last_only) {
     // ERNIE-5.5: MultiMax, the head's piece-wise temperature on the F32 logits
     if (hp.arch == Arch::ernie) ernie_multimax_w(logits, hp.n_vocab, m.logit_rows, hp.n_vocab, m.mmax, s);
     probe("result_output", -1, logits, hp.n_vocab);
+}
+
+void Stage::lm_head_draft(const float* hx, float* out_logits, int T) {
+    const int n = (int) hp.n_embd, V = (int) hp.n_vocab;
+    if (m.draft_q4_on) {
+        if (m.head_lo > 0) {
+            const int V0 = (int) m.head_lo, V1 = V - V0;
+            Stage& g0 = *m.stages[0];
+            store_mapped(hx, m.hs_x_d, (size_t) T * n, s);
+            cudaEventRecord(hs_ev, s);
+            m.set_dev(g0.dev);
+            cudaStreamWaitEvent(g0.s, hs_ev, 0);
+            store_mapped(m.hs_x_d, g0.hs_h, (size_t) T * n, g0.s);
+            g0.quant(g0.hs_h, g0.hs_xq, n, T);
+            kn::native_mmvq(GGML_TYPE_Q4_0, m.draft_q4_lo.d, g0.hs_xq, g0.hs_lo, n, V0, T, g0.s);
+            store_mapped(g0.hs_lo, m.hs_lo_d, (size_t) T * V0, g0.s);
+            cudaEventRecord(g0.hs_ev, g0.s);
+            m.set_dev(dev);
+            quant(hx, xq, n, T);
+            float* hi = T == 1 ? out_logits + V0 : hs_hi;
+            kn::native_mmvq(GGML_TYPE_Q4_0, m.draft_q4_hi.d, xq, hi, n, V1, T, s);
+            cudaStreamWaitEvent(s, g0.hs_ev, 0);
+            if (T == 1) {
+                store_mapped(m.hs_lo_d, out_logits, (size_t) V0, s);
+            } else {
+                rows_copy_ld(m.hs_lo_d, V0, out_logits, V, V0, T, s);
+                rows_copy_ld(hs_hi, V1, out_logits + V0, V, V1, T, s);
+            }
+            return;
+        }
+        quant(hx, xq, n, T);
+        kn::native_mmvq(GGML_TYPE_Q4_0, m.draft_q4_hi.d, xq, out_logits, n, V, T, s);
+        return;
+    }
+    if (m.head_lo > 0) {
+        const int V0 = (int) m.head_lo, V1 = V - V0;
+        Stage& g0 = *m.stages[0];
+        store_mapped(hx, m.hs_x_d, (size_t) T * n, s);
+        cudaEventRecord(hs_ev, s);
+        m.set_dev(g0.dev);
+        cudaStreamWaitEvent(g0.s, hs_ev, 0);
+        store_mapped(m.hs_x_d, g0.hs_h, (size_t) T * n, g0.s);
+        gemv_bf16_w(static_cast<const uint16_t*>(m.output_lo.d), g0.hs_h, g0.hs_lo, n, V0, T, g0.s);
+        store_mapped(g0.hs_lo, m.hs_lo_d, (size_t) T * V0, g0.s);
+        cudaEventRecord(g0.hs_ev, g0.s);
+        m.set_dev(dev);
+        float* hi = T == 1 ? out_logits + V0 : hs_hi;
+        gemv_bf16_w(static_cast<const uint16_t*>(m.output_hi.d), hx, hi, n, V1, T, s);
+        cudaStreamWaitEvent(s, g0.hs_ev, 0);
+        if (T == 1) {
+            store_mapped(m.hs_lo_d, out_logits, (size_t) V0, s);
+        } else {
+            rows_copy_ld(m.hs_lo_d, V0, out_logits, V, V0, T, s);
+            rows_copy_ld(hs_hi, V1, out_logits + V0, V, V1, T, s);
+        }
+        return;
+    }
+    if (m.output.type == GGML_TYPE_BF16) {
+        gemv_dt(m.output, hx, out_logits, n, V, T);
+    } else {
+        quant(hx, xq, n, T);
+        mm_t(m.output, xq, out_logits, T);
+    }
 }
 
 bool Stage::embd_rows(const int32_t* toks, int T, float* dst, int64_t pos0) const {

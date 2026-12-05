@@ -28,6 +28,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 
+#include "dsv41_policy.hpp"
 #include "recorder.hpp"
 #include "expert_io.hpp"   // moex/tools/dsv41: priority O_DIRECT reads (DeepSeek-V4.1's SSD tier)
 
@@ -382,6 +383,7 @@ public:
     float *db_x = nullptr, *dd_x = nullptr;             // the layer's activations (published by the GPU)
     float *db_rows = nullptr, *dd_rows = nullptr;       // the CPU's expert rows (written by the host)
     uint8_t *db_mask = nullptr, *dd_mask = nullptr;     // which (token, expert) pairs the rows hold
+    uint8_t *db_strong = nullptr, *dd_strong = nullptr; // STRATA_DSV41_STRONG_CACHE=1: strong-need flags per (token, k)
     void* db_block = nullptr;
     uint32_t *d_pub_cnt = nullptr, *d_wait_cnt = nullptr;   // device counters the doorbell kernels increment
     uint32_t host_seq = 0, host_flag = 0;                   // publishes the host has consumed / flags it has released
@@ -420,7 +422,10 @@ public:
     const int64_t* gpos = nullptr;                          // set while a graph is captured: dsa() reads positions from d_pos
     std::map<int, cudaGraphExec_t> gx;                      // window variants, key T * 2 + keep
     std::map<int, int> gx_uses;
+    std::map<int, std::vector<char>> gx_hit_ok;             // captured hit_ok per graph variant (restored on replay)
+    std::map<int, std::vector<char>> gx_strong_pub_ok;      // captured strong_pub_ok per graph variant (restored on replay)
     std::vector<char> hit_ok;                               // per layer: the graph computes its VRAM hits (grouped launches)
+    std::vector<char> strong_pub_ok;                        // per layer: route_publish wrote db_strong for this layer
     bool graph_ok = true;
     bool alloc_decode(std::string& err);
     bool graph_ready(int T, bool keep, std::string& err);   // captured on the second use of a variant
@@ -605,6 +610,19 @@ public:
     int dsp_rows = 0;
     int32_t* dsp_dprev = nullptr;    ///< the Markov head on the device: [0] the anchor, [i + 1] draft i (kTmax + 1)
     float* dsp_dprob = nullptr;      ///< ... draft i's probability (kTmax)
+    float *dsp_emb_h = nullptr, *dsp_emb_d = nullptr;     ///< mapped (kTmax, n): DSpark block embeddings (ARENA_MAPPED)
+    int32_t *dsp_tok_h = nullptr, *dsp_tok_d = nullptr;   ///< mapped (kTmax + 1): anchor + drafted tokens
+    float *dsp_prob_h = nullptr, *dsp_prob_d = nullptr;   ///< mapped (kTmax): draft probabilities
+    float *dsp_conf_h = nullptr, *dsp_conf_d = nullptr;   ///< mapped (kTmax): confidence head logits
+    int32_t *dsp_cell_h = nullptr, *dsp_cell_d = nullptr; ///< mapped (kTmax): coupled-draft cells
+    int64_t *dsp_pos_h = nullptr, *dsp_pos_d = nullptr;   ///< mapped (2): [0] inject pos0, [1] draft pos (DSPARK_GRAPH)
+    int dsp_mask_cached = 0;                              ///< rows [1, dsp_mask_cached) of dsp_emb_h hold d.mask
+    bool dsp_graphs_off = false;                          ///< DSpark CUDA graphs disabled after a capture failure
+    std::unordered_map<int, cudaGraphExec_t> dsp_inj_gx;  ///< DSpark inject graphs, keyed by rows
+    std::unordered_map<int, cudaGraphExec_t> dsp_gx1;     ///< DSpark blocks+head-norm graphs, keyed by T
+    std::unordered_map<int, cudaGraphExec_t> dsp_gx2;     ///< DSpark Markov+sample+conf graphs, keyed by T*2+cd_on
+    std::unordered_map<int, int> dsp_inj_uses, dsp_gx1_uses, dsp_gx2_uses;
+    double dsp_last_ms = 0;                               ///< last DSpark draft step wall time (DflashGate)
     int32_t dsp_tok[kTmax] = {0};    ///< the last draft block's tokens and their probabilities (catch-up -> chain steps)
     float dsp_prob[kTmax] = {0};
     int dsp_n = 0;
@@ -612,7 +630,7 @@ public:
     /// trunk's output) into dsp_feat rows [0, rows); nothing when il is not a target layer.
     void dspark_capture(int il, int r0, int rows);
     /// The captured features' first `rows` rows (positions pos0..) into every drafter block's ring.
-    bool dspark_inject(int rows, int64_t pos0, std::string& err);
+    bool dspark_inject(int rows, int64_t pos0, std::string& err, bool use_graph = false);
     /// A block of n drafts after `anchor` at position pos (dsp_tok / dsp_prob).
     bool dspark_draft(int32_t anchor, int64_t pos, int n, std::string& err);
     bool dspark_moe(int il, int T, std::string& err);
@@ -693,6 +711,9 @@ public:
     /// The catch-up after a window: the query block [bonus, mask x (block - 1)] at pos0 + rows, from the kept row before it -
     /// dfy_tok / dfy_prob for block positions 1 .. block - 1 (each the argmax of the head over the corrected row)
     bool dfly_step(int rows, int32_t bonus, int64_t pos0, std::string& err);
+    /// Trunk LM head for speculative drafters (hx [T, n] -> out_logits [T, V]), supporting Split Q4_0 draft head
+    /// (STRATA_DSV41_DRAFT_Q4_HEAD=1), BF16 HEAD_SPLIT (m.head_lo > 0), and single-GPU output.weight
+    void lm_head_draft(const float* hx, float* out_logits, int T);
     /// The last stage's chunk-tail buffers (df_feat_pr, df_g_pr, df_k_pr) for a chunk of `rows`, carved in its loan
     static size_t dflash_tail_bytes(const Engine::Impl& m, int rows);
 
@@ -779,6 +800,12 @@ public:
     std::vector<uint8_t*> rbounce;
     std::vector<cudaEvent_t> rbounce_ev;
     int rbounce_next = 0;
+    /// Dedicated 8-slot pinned staging ring for unpinned Tier-2b and lend-buffer H2D/D2H transfers (opt-in elastic / lend_buf;
+    /// never shared with rbounce/Prefetch so zero aliasing)
+    static constexpr int kUBounce = 8;
+    std::vector<uint8_t*> ubounce;
+    std::vector<cudaEvent_t> ubounce_ev;
+    int ubounce_next = 0;
     /// moex (DSV41_BACKLOG #47): 1 + the key of a record whose read failed twice in this chunk (issue_entry, the issuer's
     /// thread); prompt_layer ends the chunk with an error instead of computing that expert as zeros.  0: none
     std::atomic<int64_t> read_failed{0};
@@ -788,6 +815,7 @@ public:
     /// moex (§76, the head over two GPUs): the first stage's copy of a window's normed rows and its rows of logits; the last
     /// stage's rows of logits before they are joined (windows of more than one row); each stage's event for the other
     float *hs_h = nullptr, *hs_lo = nullptr, *hs_hi = nullptr;
+    void* hs_xq = nullptr;   ///< GPU 0 Q8_1 activations for split Q4_0 draft LM head (STRATA_DSV41_DRAFT_Q4_HEAD=1)
     cudaEvent_t hs_ev = nullptr;
     void engram(int il, int r0, int T, const uint8_t* buf_d, int cap, const float* kv_pre = nullptr);
     /// ... its half that reads the rows alone (the dequant into `att`, the wkv projection into `kv`): engram() runs it into
@@ -909,6 +937,12 @@ public:
     /// a shared layer's events: [0] before its first copy, [1] after its last (this GPU's link), [2] its FFN inputs on the host
     cudaEvent_t sh_ev[3] = {nullptr, nullptr, nullptr};
     double sh_pend_bytes = 0.0;      ///< the last shared layer's streamed bytes, its events not read yet (0: none)
+    bool sh_cdm_pend = false;        ///< h_cdm upload on sh_ev[1] in flight (PROMPT_CPU_SHARE)
+    cudaEvent_t ssd_sh_ev[2] = {nullptr, nullptr};   ///< CUDA timing events on cs for PROMPT_CPU_SHARE copy throughput
+    double ssd_share_link = 0.0;     ///< EMA of GPU H2D bytes/ms on SSD-tier prompt path (separate from share_link)
+    double ssd_sh_pend_bytes = 0.0;  ///< pending streamed bytes between ssd_sh_ev[0] and ssd_sh_ev[1]
+    int ssd_sh_pend_n_ssd = 0;       ///< SSD-read experts in the pending layer (0 => RAM/PCIe link sample)
+    int ssd_sh_pend_n_gpu = 0;       ///< GPU-streamed experts in the pending layer
     /// STRATA_X_SYNC_CHECK=1: sync this stage's stream and fail with `what` and the layer on a CUDA error (debugging)
     bool sync_check(const char* what, int il, std::string& err);
     /// ... and with STRATA_X_SYNC_CHECK=2 also scan `n` floats at d for NaN / Inf
@@ -940,6 +974,7 @@ public:
         float* cpre = nullptr;
         int32_t* dsel = nullptr;
         uint8_t* dcand = nullptr;
+        float* dsp_feat = nullptr;   ///< DSpark: per-piece target features when tail_batch runs with --draft-dspark
         RunSnap* snap = nullptr;     ///< the chunk ends at its cut: the running state there, completed layer by layer
         int T = 0;
         int64_t pos = 0, cut = 0;
@@ -955,6 +990,7 @@ public:
     std::vector<TailRows> tails;     ///< the pieces deferred so far, in position order
     std::vector<RunSnap> tail_snaps; ///< their cuts' state copies (in the loan)
     static size_t tail_rows_bytes(const Engine::Impl& m, int rows);
+    size_t tail_dsp_bytes() const;
     bool tail_keep(int T, int64_t pos, int64_t cut, bool at_cut, std::string& err);
     bool prompt_tails(std::string& err, bool past_stop = false);   ///< past_stop: a stopped call's, run to the end
     /// moex (DSV41_PLAN §33), opt-in STRATA_DSV41_RING_KEEP=1: with the tails deferred, every chunk of a call streams only
@@ -1051,6 +1087,18 @@ struct Engine::Impl {
     int64_t head_lo = 0;
     DT output_lo, output_hi;
     float *hs_x_h = nullptr, *hs_x_d = nullptr, *hs_lo_h = nullptr, *hs_lo_d = nullptr;
+    /// Opt-in Split/Single Q4_0 draft LM head (STRATA_DSV41_DRAFT_Q4_HEAD=1): quantized from output.weight at load
+    /// for V4.1 DSpark drafting; trunk verification always keeps exact BF16 output.weight
+    bool draft_q4_on = false;
+    DT draft_q4_lo, draft_q4_hi;
+    void *draft_q4_lo_buf = nullptr, *draft_q4_hi_buf = nullptr;
+    bool init_draft_q4_head(std::string& err);
+    /// Opt-in copy-engine-free mapped host buffers for arena_moe (STRATA_DSV41_ARENA_MAPPED=1): avoids PCIe DMA
+    /// copy-engine stalls behind background VRAM swap transfers during drafter MoE steps
+    bool am_mapped = false;
+    float *am_x_h = nullptr, *am_x_d = nullptr, *am_parts_h = nullptr, *am_parts_d = nullptr;
+    int32_t *am_ids_h = nullptr, *am_ids_d = nullptr;
+    bool init_arena_mapped(std::string& err);
     const uint8_t* embd = nullptr;
     int embd_type = -1;
     size_t embd_row = 0;
@@ -1218,9 +1266,9 @@ struct Engine::Impl {
     /// moex (STRATA_DSV41_CACHE_TRACE=FILE, a diagnosis): the SSD cache's events, 8 bytes each (int32 key, its kind, read_phase,
     /// two zero bytes) - h / m: a decode's demand hit / miss, a: a decode read-ahead (or the start's STRATA_DSV41_CACHE_REFILL
     /// read), q / Q / b: a prompt's hit / read kept / read
-    /// into a bounce slot (not kept; once a read), g: a prompt read-ahead or guess, t / T: a lent VRAM record
-    /// cached already / copied in, W: the warm fill, V: a swap's victim, X: a record gone to VRAM or its slot lent (or freed after
-    /// its refill), x: a failed read dropped, R: a
+    /// into a bounce slot (not kept; once a read), g: a prompt read-ahead or guess, L: a prompt's hit served from the lend
+    /// buffer, t / T: a lent VRAM record cached already / copied in, W: the warm fill, V: a swap's victim, X: a record gone
+    /// to VRAM or its slot lent (or freed after its refill), E: an elastic Tier-2b eviction (watchdog or pre-alloc), x: a failed read dropped, R: a
     /// request (key = its number); FILE.pools the pools ("v2" on its first line). Not traced: VRAM fills and refills
     /// (fill_slot, ssd_hold) - from the cache, or for a record it lacks the drive's read into staging - and a prompt's copy from
     /// a cached record while the engram holds the drive (EG_FIRST / EG_URGENT), and a decode read's second try after a failed
@@ -1249,6 +1297,12 @@ struct Engine::Impl {
     size_t nx_bytes = 0;
     int64_t nx_count = 0;
     std::vector<int32_t> token_misses;
+    using SpecPick = dsv41_policy::SpecPick;
+    using SpecSsdMark = dsv41_policy::SpecSsdMark;
+    bool spec_filter_tier = false;      ///< STRATA_DSV41_SPEC_FILTER=1: apply heat/routed/token_misses/upkeep only for accepted rows
+    bool spec_filter_ssd = false;       ///< STRATA_DSV41_SPEC_FILTER=1 + STRATA_DSV41_STRONG_CACHE: demote rejected-only draft SSD admissions to probation
+    std::vector<SpecPick> spec_picks;
+    std::vector<SpecSsdMark> spec_ssd_new;
     uint8_t* staging = nullptr;         ///< pinned, one blob (slot fills when the experts are not in the arena)
     std::vector<int> miss_rows;
     uint8_t* slot_ptr(int32_t slot) const;
@@ -1271,6 +1325,7 @@ struct Engine::Impl {
     /// weighing 1 + 0.2 (nt - 1)), a shared read's cost per token, the running request's read_share; share_limit() is where a
     /// shared read of n tokens costs a streamed chunk (both measured, MiMo's priors on this box until then)
     std::atomic<double> share_cpu_rate{0.0};   ///< written under pool_mu (both stages' threads may share)
+    std::atomic<double> share_ssd_rate{0.0};   ///< EMA of SSD streaming throughput (bytes/ms) for PROMPT_CPU_SHARE cost model
     int64_t share_req = -1;
     int64_t ring_req = -1;              ///< the running request's read_ring (< 0: ring_slots_for's own rule)
     /// the shared reads' cost as a + b n (ms): exponentially weighted sums (w, w n, w n^2, w ms, w n ms) of this process's
@@ -1419,6 +1474,7 @@ struct Engine::Impl {
         std::vector<int> fd;                         ///< per layer: its record file opened O_DIRECT (-1: no records)
         std::vector<int> xfd;                        ///< moex: per file of the expert GGUF set, opened O_DIRECT (-1: absent)
         std::unique_ptr<dsv41::ExpertIo> io;         ///< the readers (4 MiB pieces in flight together)
+        int n_readers = 12;                          ///< STRATA_DSV41_IO_READERS (default 12)
         uint64_t slot = 0;                           ///< a cache slot: the largest record stride (a 4 KiB multiple)
         /// THE SSD CACHE (the decode's): pinned record slots, least recently used first - a demand read lands in one and stays
         /// for the next windows; a read-ahead (DSV41_PLAN 5 C.3: the next layer's experts predicted on the GPU from this
@@ -1429,9 +1485,13 @@ struct Engine::Impl {
             uint8_t* p = nullptr;
             dsv41::ExpertIo::Handle h;
             uint64_t tick = 0;
-            bool spec = false;   ///< read ahead, not asked for yet
+            uint64_t strong_tick = 0;  ///< STRATA_DSV41_STRONG_CACHE: updated on strong hits, misses, warm/swap/lend inserts, hot/promoted prompt hits
+            bool spec = false;         ///< read ahead, not asked for yet
+            bool unpinned = false;     ///< Tier-2b elastic pageable mmap slot (never cudaHostRegister'd)
+            uint8_t kept_share = 0;    ///< 1: counted in r.kept[pool], 2: also counted in r.kept_layer[il] (for elastic park accounting)
+            int eblock = -1;           ///< index into elastic_blocks (-1 for Tier-2a pinned slots)
             uint64_t pin = 0;
-            int pool = 0;        ///< the size class it belongs to (pool_stride)
+            int pool = 0;              ///< the size class it belongs to (pool_stride)
         };
         std::vector<Slot> cs;
         /// --ssd-cache-gib: one pool of slots per record size (a mixed pack's Q3_K and Q2_K layers), each its share of the
@@ -1440,6 +1500,7 @@ struct Engine::Impl {
         std::vector<uint64_t> pool_stride;
         std::vector<std::vector<int>> pool_slots;   ///< [pool]: its slots, in cs
         std::vector<int> layer_pool;                ///< [layer]: the pool its records go to
+        std::vector<int> kept_cold;                 ///< [pool]: PROMPT_ADMIT_COLD evictions this request
         std::vector<uint8_t> cached;                ///< [key]: a slot holds its record (or its read is in flight)
         std::vector<uint8_t*> blocks;                ///< the slots' pinned memory, kGroup slots an allocation
         std::vector<uint64_t> block_reg;             ///< [block]: its bytes when registered (STRATA_DSV41_FAST_PIN), 0: cudaHostAlloc'ed
@@ -1449,10 +1510,23 @@ struct Engine::Impl {
         std::vector<int> block_first, block_n;
         std::vector<uint8_t> lent;
         std::vector<int> lent_blocks;
+        /// Elastic Tier-2b (opt-in STRATA_DSV41_ELASTIC_FLOOR_GIB): pageable unpinned mmap blocks (never cudaHostRegister'd);
+        /// watchdog polls every 250 ms and releases cold free blocks via MADV_DONTNEED when MemAvailable drops below floor or memory PSI spikes
+        bool elastic_on = false;
+        double elastic_floor_gib = 0.0;
+        std::vector<uint8_t*> elastic_blocks;
+        std::vector<uint64_t> elastic_bytes;
+        std::vector<int> elastic_first, elastic_n;
+        std::vector<uint8_t> elastic_parked;       ///< under mu: 1 when unmapped/parked (skipped by ssd_victim)
+        std::vector<uint8_t> elastic_reclaiming;   ///< under mu: 1 while madvise(MADV_DONTNEED) runs outside mu
+        std::vector<uint8_t> elastic_touched;      ///< under mu: 1 once any slot in the block has been written since last park
+        std::thread elastic_thr;
+        std::atomic<bool> elastic_stop{false};
+        std::vector<size_t> pool_non_vram;         ///< [pool]: non-VRAM/non-RAM experts in this pool (set by elastic_cache_init)
         std::unordered_map<int64_t, int> where;
-        uint64_t clock = 0, epoch = 1;
+        uint64_t clock = 0, strong_clock = 0, prompt_start_clock = 0, epoch = 1;
         int64_t reads = 0, hits = 0, ahead_issued = 0, ahead_used = 0, ahead_wasted = 0;
-        int64_t fill_cached = 0, fill_reads = 0;     ///< the VRAM tier's fills of SSD experts: from a cache slot / read again
+        std::atomic<int64_t> fill_cached{0}, fill_reads{0};     ///< the VRAM tier's fills of SSD experts: from a cache slot / read again
         std::atomic<int64_t> rec_reads{0};           ///< records read by rec_read (the prompt stream's, the fills'): the stages' threads
         std::atomic<int64_t> rec_cached{0};          ///< ... and the prompt stream's records taken from the cache instead
         bool ahead_on = false;                       ///< STRATA_DSV41_AHEAD=1: read-ahead on (it lost both A/Bs)
@@ -1510,13 +1584,51 @@ struct Engine::Impl {
     /// A layer's CPU expert jobs (blobs from src(); keys[i] = jobs[i]'s expert) with the SSD tier: the SSD experts' records
     /// are read into the staging slots while the pool computes the RAM-resident ones, then the pool computes those
     bool run_cpu_jobs(int64_t il, std::vector<kc::ExpertJobMulti>& jobs, const std::vector<int64_t>& keys, std::string& err,
-                      const std::vector<int32_t>* ahead = nullptr, int64_t ahead_layer = -1);
+                      const std::vector<int32_t>* ahead = nullptr, int64_t ahead_layer = -1,
+                      const std::vector<uint8_t>* strong = nullptr);
     /// The SSD cache's slot for `key`, its read submitted when absent (demand or read-ahead); -1: every slot pinned or in flight
-    int ssd_slot(int64_t key, bool demand);
+    int ssd_slot(int64_t key, bool demand, bool strong = true);
     /// The cache's victim for key's record: the least recently used slot of its pool (that pool full: a larger one) not pinned
     /// by this layer's call, not used by the running prompt, with no read in flight; -1 if none.  Under rio->mu.  below >= 0
-    /// (moex, KEEP_DONE): only an empty slot (taken first) or one holding an expert of a layer below it
-    int ssd_victim(int64_t key, int64_t below = -1);
+    /// (moex, KEEP_DONE): only an empty slot (taken first) or one holding an expert of a layer below it.  pinned_only: Tier-2a
+    /// pinned slots only (D2H swap/lend copies).  own_pool_only: restrict search to key's own pool.
+    int ssd_victim(int64_t key, int64_t below = -1, bool pinned_only = false, bool own_pool_only = false, int64_t long_below = -1);
+    /// Opt-in Elastic Tier-2b cache (STRATA_DSV41_ELASTIC_FLOOR_GIB): pageable unpinned mmap slots + 250 ms RAM/PSI watchdog
+    bool elastic_cache_init(const std::vector<int32_t>& plan_slot, std::string& err);
+    void elastic_watchdog_start();
+    void elastic_watchdog_stop();
+    void elastic_ensure_room(uint64_t need_bytes, bool allow_lend_reclaim = true);
+    bool init_ubounce(std::string& err);
+    /// Opt-in Dedicated Lend Buffer (STRATA_DSV41_LEND_BUF=1): pageable buffer holding lent VRAM experts during a prompt
+    /// (kept faulted between turns for fast lending; MADV_DONTNEED'd by watchdog first if OS needs RAM)
+    static bool lend_buf_on();
+    static bool lend_persist_on();
+    static bool strong_cache_on();
+    static int strong_prob_pct();   ///< STRATA_DSV41_STRONG_CACHE=2..50: Strong-SLRU probation % (2->10%; 0/1: off)
+    mutable std::mutex lend_mu;
+    std::condition_variable lend_cv;
+    std::mutex fill_slot_mu;
+    uint8_t* lend_buf = nullptr;
+    size_t lend_buf_cap = 0, lend_buf_used = 0, lend_buf_peak = 0;
+    uint64_t lend_avail_cached = 0;
+    size_t lend_avail_bytes = 0;
+    std::chrono::steady_clock::time_point lend_avail_ts{};
+    bool lend_active = false;
+    bool lend_reclaiming = false;
+    int lend_readers = 0;   ///< active decode run_cpu_jobs readers of persistent lend_buf (drained before idle reclaim)
+    std::atomic<bool> lend_nonempty{false};   ///< fast-path skip of lend_mu when lend_where is empty
+    std::unordered_map<int64_t, uint8_t*> lend_where;
+    std::vector<uint8_t> lend_in_buf;
+    std::atomic<uint64_t> lend_active_bytes{0};
+    uint64_t lend_buf_max_bytes() const;
+    void lend_buf_begin_prompt();
+    uint8_t* lend_buf_acquire(int64_t key, size_t bytes, bool& need_copy);
+    void lend_buf_erase(const std::vector<int64_t>& keys);
+    const uint8_t* lend_buf_ptr(int64_t key) const;
+    bool lend_buf_copy(int64_t key, void* dst, size_t bytes);
+    void lend_buf_release();
+    uint64_t lend_buf_reclaim_idle(bool* waited = nullptr);
+    bool prompt_keep_has_pinned(int64_t key);
     /// moex: STRATA_DSV41_PROMPT_KEEP_DONE's victim for key's read at layer il - ssd_victim(key, il) while the
     /// victim's pool has had under a quarter of its slots evicted that way this request; -1: none.  Under rio->mu
     int keep_done_victim(int64_t key, int64_t il);
@@ -1534,7 +1646,8 @@ struct Engine::Impl {
     /// read's is finished for this call - a call of one piece, the read issued after its layer's routing (the gate's own look) -
     /// STRATA_DSV41_PROMPT_KEEP_DONE keeps only such reads; ahead (moex): a guess read ahead of its routing (the cache trace's
     /// g, and no q event when the cache holds it)
-    int prompt_keep_slot(int64_t key, int cnt = 0, int rows = 0, int hot = -1, bool below_done = false, bool ahead = false);
+    int prompt_keep_slot(int64_t key, int cnt = 0, int rows = 0, int hot = -1, bool below_done = false, bool ahead = false,
+                         bool no_evict = false, bool no_long = false);
     /// moex: a request starts - KEEP_DONE's evictions (a quarter of each pool) are counted from here
     void prompt_keep_request();
     void prompt_keep_drop(int slot);   ///< a failed read leaves the cache
@@ -1549,7 +1662,7 @@ struct Engine::Impl {
     int prompt_keep_pin(int64_t key);       ///< key's record pinned for the prompt if the cache holds it (its slot), else -1
     int prompt_keep_ahead(int64_t key);     ///< ... else read into a free slot at the read-ahead's class: -2 held, -1 no slot
     void prompt_keep_release(int64_t il);   ///< layer il's slots kept for the prompt unpinned (the lent experts' stay: the refill)
-    void tail_ahead_start(int64_t l0, int64_t l1);
+    void tail_ahead_start(int64_t l0, int64_t l1, bool pin_only = false);
     void tail_ahead_stop();
     std::thread tail_pf;
     std::atomic<bool> tail_pf_stop{false};
@@ -1571,7 +1684,7 @@ struct Engine::Impl {
     std::vector<uint8_t> lent_key;     ///< [key]: an expert the running prompt lent from VRAM (its refill reads it again)
     /// The prompt stream's look into the SSD cache: key's record when a slot holds it (a read still in flight is waited for),
     /// else nullptr.  Read-only - the stages' issuers call it together, and no decode runs meanwhile to evict a slot.
-    const uint8_t* ssd_cached(int64_t key, bool use = true);   ///< use: false - no trace event (the lookup's other effects stay)
+    const uint8_t* ssd_cached(int64_t key, bool use = true, bool* unpinned_out = nullptr, int* hold_slot_out = nullptr);   ///< use: false - no trace event (the lookup's other effects stay)
     /// The prompt stream's gate on the SSD tier: a chunk of at most this many tokens streams only its routed experts, each
     /// layer's after its routing (STRATA_DSV41_STREAM_GATE=N; 0: every chunk streams every non-resident expert ahead).  Every
     /// chunk by default since 2026-10-18: a 2,000-token chunk routes ~11,200 of the ~13,800 experts it streamed ahead, and
@@ -1589,11 +1702,13 @@ struct Engine::Impl {
     /// output is never read.  Its experts leave the streams and the tails' read-ahead.  Off with a drafter (DSpark, DFlash,
     /// NextN read the trunk's last layers' rows).  Exact: every value read later is the one the full layer computes.
     bool last_ring_only(int64_t il) const {
-        static const bool on = [] {
+        static const int on = [] {
             const char* e = std::getenv("STRATA_DSV41_LAST_RING");
-            return e && e[0] == '1';
+            return e ? std::atoi(e) : 0;
         }();
-        return on && hp.v41 && il == hp.n_layer - 1 && !dsp && !dfl && !mtp_on;
+        if (on <= 0 || !hp.v41 || il != hp.n_layer - 1 || dfl) return false;
+        if (on >= 2 && dsp && !dmtp && dsp_k(hp.n_layer) < 0) return true;
+        return !dsp && !mtp_on;
     }
     /// The VRAM tier's swaps copy an SSD-tier expert from its SSD cache slot asynchronously (like a RAM copy's) instead of
     /// filling the slot synchronously between windows; one the cache does not hold waits for a later round.  On by default
@@ -1833,6 +1948,7 @@ struct Engine::Impl {
         std::map<std::string, DT> t;
         bool v41 = false;                           ///< DeepSeek-V4.1's drafter (dsv41.cpp): from the trunk's GGUF and pack
         DT conf;                                    ///< V4.1: the confidence head, F32 [n_embd + rank] on the last GPU
+        uint16_t *w1_bf16 = nullptr, *w2_bf16 = nullptr;   ///< opt-in BF16 copies of Markov embed/head (STRATA_DSV41_DSPARK_BF16_MARKOV=1)
     };
     std::unique_ptr<Dspark> dsp;
     bool load_dspark_v41(std::string& err);   ///< dsv41.cpp: the deepseek41 GGUF's dspark.* tensors, the pack's M<j>.bin
@@ -1911,8 +2027,8 @@ struct Engine::Impl {
         std::map<std::string, DT> t;
     };
     std::unique_ptr<Hy4Dfly> dfy;
-    bool open_dfly(std::string& err);   ///< the GGUF's settings (before the split: its VRAM rides on the last GPU)
-    bool load_dfly(std::string& err);   ///< its weights and the last stage's buffers (after alloc_state)
+    bool open_dfly(std::string& err);         ///< the GGUF's settings (before the split: its VRAM rides on the last GPU)
+    bool load_dfly(std::string& err);         ///< Hy4 DFly2 weights & buffers (after alloc_state)
     /// DFlash's cost-aware window (spec.cpp; EngineOptions::spec_policy): how many of the block's drafts a window verifies.
     /// The block's drafts arrive together with their probabilities; a window of n drafts commits E(n) = 1 + q_0 + q_0 q_1 + ...
     /// tokens in expectation (q_j: the measured acceptance of a draft at that depth and probability, its earlier ones accepted -
@@ -1927,15 +2043,26 @@ struct Engine::Impl {
         double draft_ms = 0, draft_n = 0;
         double lam = 0.0, tok_ema = 0.0, ms_ema = 0.0;         ///< the long-run rate (tokens per ms): their EMAs' ratio
         int64_t windows = 0, explored = 0, hist[kTmax] = {};   ///< windows chosen, exploration windows, n* histogram
+        bool robust = false;   ///< STRATA_DSV41_SPEC_OPT=1: online affine c(T) = a + b*(T-1) cost model
+        double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;   ///< decayed sufficient stats for affine verify cost
+        double aff_a = 0, aff_b = 0;                       ///< current affine cost estimate (ms)
         static int pbin(float p);
         void print() const;   ///< STRATA_X_DFLASH_GATE=1: what it has learned (after each request)
         double q(int depth, float p) const;
         double c(int T) const;
-        int choose(const float* p, int nmax);
+        int choose(const float* p, int nmax, bool allow_explore = true);
         void observe(const float* p, int nd, int accepted);
         void observe_cost(int T, double verify_ms, double step_ms);
         void observe_rate(int tokens, double round_ms);   ///< a drafting round: its committed tokens and its time
     };
+    /// Shared drafter expert requantization helpers (STRATA_DSV41_DRAFT_EXPS_QTYPE=q2_K|iq2_xxs|...,
+    /// optional binary cache STRATA_DSV41_DRAFT_EXPS_CACHE=FILE so subsequent loads skip requantization)
+    static bool parse_draft_exps_qtype(int& gu_type, int& d_type, std::string& err);
+    static bool requant_expert_part(int src_type, const uint8_t* src, int dst_type, uint8_t* dst, int64_t rows, int64_t cols);
+    static bool load_draft_exps_cache(const char* path, uint64_t src_hash, int64_t nb, int64_t E, int64_t n_embd, int64_t n_ff,
+                                      int gu_type, int d_type, uint64_t blob, uint8_t* dst, uint64_t bytes);
+    static void save_draft_exps_cache(const char* path, uint64_t src_hash, int64_t nb, int64_t E, int64_t n_embd, int64_t n_ff,
+                                      int gu_type, int d_type, uint64_t blob, const uint8_t* src, uint64_t bytes);
     DflashGate dgate;
     bool open_dflash(std::string& err);      ///< before the split: its file, geometry and VRAM (choose_split counts it)
     bool load_dflash(std::string& err);      ///< after bind_layers, before load_experts: its weights, rings and buffers
@@ -1956,7 +2083,7 @@ struct Engine::Impl {
     bool alloc_state_mimo(std::string& err);
     bool init_cache(std::string& err);
     bool fill_slot(int32_t slot, int64_t il, int64_t e, std::string& err);
-    void maintain_cache();
+    void maintain_cache(int n_tokens = -1);
     /// DeepSeek-V4.1's OPT-IN ROUTE BIAS (STRATA_DSV41_ROUTE_BIAS=M, off by default: it changes the output): the decode's
     /// top-k selection score of an expert the SSD would have to read (in no VRAM slot, no RAM copy, no SSD cache slot) is
     /// lowered by M, so such an expert is chosen only when it leads the best resident alternative by more than M.  The
@@ -1972,6 +2099,7 @@ struct Engine::Impl {
     std::vector<float*> route_pen_dev;
     bool route_bias_init(std::string& err);
     void route_pen_update();
+    void route_pen_update_range(int64_t l0, int64_t l1);
     const float* route_pen_for(int64_t il) const { return route_pen ? route_pen + il * hp.n_expert : nullptr; }
     /// ... a decode graph's: the stage's VRAM copy where there is one
     const float* route_pen_win(int64_t il) const {
@@ -2172,10 +2300,11 @@ struct Engine::Impl {
     std::unique_ptr<strata::spec::SuffixDrafter> sfx;
     std::unique_ptr<strata::spec::DraftPolicy> policy;
     int lookup_S = 0;                   ///< the longest lookup window (0: no lookup)
-    bool run_window(const int32_t* tokens, int T, int64_t pos0, bool keep, std::string& err);   ///< forward + the tier's upkeep
+    bool run_window(const int32_t* tokens, int T, int64_t pos0, bool keep, std::string& err, bool defer_upkeep = false);   ///< forward + the tier's upkeep
+    bool finish_spec_window(int accepted_rows, bool run_upkeep, std::string& err);
     void rollback_to(int n_keep);
     void warm_decode();                                                                          ///< capture the graphs at load
-    bool res_dirty = true;              ///< the residency table changed since the stages' device copies were made
+    std::atomic<bool> res_dirty{true};  ///< the residency table changed since the stages' device copies were made
     bool graphs_on = true;              ///< decode windows through captured graphs (STRATA_X_NO_GRAPHS=1 / --no-graphs: eager)
     void sync_residency();
     void push_static_res();             ///< the NextN layer's slice of the device table, once (its experts are pinned)

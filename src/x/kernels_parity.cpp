@@ -19,6 +19,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace g = strata::x;
@@ -1703,6 +1704,73 @@ void test_split3() {
     }
 }
 
+/// DSpark BF16-head helpers: markov_step_bf16 matches markov_step on host-widened BF16 weights bitwise, and
+/// dspark_conf_gather / dspark_conf_gather_bf16 match the host gather bitwise.
+void test_dspark_bf16_kernels() {
+    auto f_to_bf16 = [](float v, float& wide) {
+        uint32_t b;
+        std::memcpy(&b, &v, 4);
+        const uint16_t h = (uint16_t) (b >> 16);
+        const uint32_t up = (uint32_t) h << 16;
+        std::memcpy(&wide, &up, 4);
+        return h;
+    };
+    for (const auto& cfg : std::vector<std::pair<int, int>>{{256, 4096}, {197, 8195}}) {
+        const int rank = cfg.first, V = cfg.second;
+        const auto w1r = randn((size_t) V * rank, 0.5f), w2r = randn((size_t) V * rank, 0.5f);
+        std::vector<uint16_t> w1b(w1r.size()), w2b(w2r.size());
+        std::vector<float> w1f(w1r.size()), w2f(w2r.size());
+        for (size_t i = 0; i < w1r.size(); ++i) {
+            w1b[i] = f_to_bf16(w1r[i], w1f[i]);
+            w2b[i] = f_to_bf16(w2r[i], w2f[i]);
+        }
+        const auto li0 = randn((size_t) V, 1.0f);
+        const int32_t prev = V / 3 + 7;
+        Dev<float> dw1f(w1f), dw2f(w2f), dli_f(li0), dli_b(li0);
+        Dev<uint16_t> dw1b(w1b), dw2b(w2b);
+        Dev<int32_t> dprev(std::vector<int32_t>{prev}), dprev_bad(std::vector<int32_t>{(prev + 1) % V});
+        g::markov_step(dw2f.p, dw1f.p, dprev.p, rank, V, dli_f.p, nullptr);
+        g::markov_step_bf16(dw2b.p, dw1b.p, dprev.p, rank, V, dli_b.p, nullptr);
+        const auto got_f = dli_f.down(), got_b = dli_b.down();
+        char name[128];
+        snprintf(name, sizeof name, "markov_step_bf16 == markov_step bitwise (rank %d, V %d)", rank, V);
+        report_bool(name, std::memcmp(got_f.data(), got_b.data(), got_f.size() * 4) == 0);
+        Dev<float> dli_bad(li0);
+        g::markov_step(dw2f.p, dw1f.p, dprev_bad.p, rank, V, dli_bad.p, nullptr);
+        const auto got_bad = dli_bad.down();
+        snprintf(name, sizeof name, "markov_step_bf16 vs wrong prev (rank %d, V %d)", rank, V);
+        report_bool(name, std::memcmp(got_b.data(), got_bad.data(), got_b.size() * 4) != 0);
+    }
+    for (const auto& cfg : std::vector<std::tuple<int, int, int>>{{5120, 256, 5}, {333, 99, 13}}) {
+        const int n = std::get<0>(cfg), rank = std::get<1>(cfg), T = std::get<2>(cfg), V = 2048;
+        const int R2 = n + rank;
+        const auto out = randn((size_t) T * n, 1.0f);
+        const auto w1r = randn((size_t) V * rank, 0.5f);
+        std::vector<uint16_t> w1b(w1r.size());
+        std::vector<float> w1f(w1r.size());
+        for (size_t i = 0; i < w1r.size(); ++i) w1b[i] = f_to_bf16(w1r[i], w1f[i]);
+        std::vector<int32_t> prev((size_t) T);
+        for (int i = 0; i < T; ++i) prev[(size_t) i] = (i * 137 + 19) % V;
+        std::vector<float> ref((size_t) T * R2);
+        for (int i = 0; i < T; ++i) {
+            std::memcpy(ref.data() + (size_t) i * R2, out.data() + (size_t) i * n, (size_t) n * 4);
+            std::memcpy(ref.data() + (size_t) i * R2 + n, w1f.data() + (size_t) prev[(size_t) i] * rank, (size_t) rank * 4);
+        }
+        Dev<float> dout(out), dw1f(w1f), dc_f((size_t) T * R2), dc_b((size_t) T * R2);
+        Dev<uint16_t> dw1b(w1b);
+        Dev<int32_t> dprev(prev);
+        CK(cudaMemset(dc_f.p, 0x7f, dc_f.n * 4));
+        CK(cudaMemset(dc_b.p, 0x7f, dc_b.n * 4));
+        g::dspark_conf_gather(dout.p, dw1f.p, dprev.p, dc_f.p, n, rank, T, nullptr);
+        g::dspark_conf_gather_bf16(dout.p, dw1b.p, dprev.p, dc_b.p, n, rank, T, nullptr);
+        const auto gf = dc_f.down(), gb = dc_b.down();
+        char name[128];
+        snprintf(name, sizeof name, "dspark_conf_gather (F32 & BF16) bitwise (n %d, rank %d, T %d)", n, rank, T);
+        report_bool(name, std::memcmp(gf.data(), ref.data(), ref.size() * 4) == 0 &&
+                              std::memcmp(gb.data(), ref.data(), ref.size() * 4) == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1757,6 +1825,11 @@ int main() {
         printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (const char* only = std::getenv("STRATA_X_PARITY_ONLY"); only && std::string(only) == "dspark_bf16") {
+        test_dspark_bf16_kernels();
+        printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
+        return g_fail ? 1 : 0;
+    }
     test_generic();
     test_mhc();
     test_kda();
@@ -1773,6 +1846,7 @@ int main() {
     test_q8_mma();
     test_gqa_shared();
     test_split3();
+    test_dspark_bf16_kernels();
     printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

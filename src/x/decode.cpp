@@ -29,7 +29,7 @@ bool Stage::alloc_decode(std::string& err) {
     const int64_t n = hp.n_embd, k = hp.n_used, nf = hp.n_ff_exp, E = hp.n_expert;
     auto up = [](size_t v) { return (v + 255) & ~(size_t) 255; };
     const size_t off_ids = 256, off_x = off_ids + up((size_t) kTmax * k * 4), off_rows = off_x + up((size_t) kTmax * n * 4),
-                 off_mask = off_rows + up((size_t) kTmax * k * n * 4), total = off_mask + 256;
+                 off_mask = off_rows + up((size_t) kTmax * k * n * 4), off_strong = off_mask + 256, total = off_strong + 256;
     if (cudaHostAlloc(&db_block, total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
         return m.fail(err, "the doorbell's mapped host block");
     std::memset(db_block, 0, total);
@@ -53,6 +53,9 @@ bool Stage::alloc_decode(std::string& err) {
     dd_rows = reinterpret_cast<float*>(dv(off_rows));
     db_mask = hv(off_mask);
     dd_mask = dv(off_mask);
+    db_strong = hv(off_strong);
+    dd_strong = dv(off_strong);
+    std::memset(db_strong, 1, 256);   // fallback: treat hits as strong if route_publish does not write them
     if (!(d_pub_cnt = dalloc<uint32_t>(1, err)) || !(d_wait_cnt = dalloc<uint32_t>(1, err)) || !(d_eg_cnt = dalloc<uint32_t>(1, err)) ||
         !(d_pos = dalloc<int64_t>(1, err)) ||
         !(d_res = dalloc<int32_t>((size_t) m.n_load * E, err)) || !(d_hslot = dalloc<int32_t>((size_t) kTmax * k, err)) ||
@@ -105,6 +108,7 @@ bool Stage::alloc_decode(std::string& err) {
          !mapped(sizeof(int32_t), (void**) &cd_cell_h, (void**) &cd_cell_d)))
         return m.fail(err, "the drafter's mapped blocks");
     hit_ok.assign((size_t) m.n_load, 0);
+    strong_pub_ok.assign((size_t) m.n_load, 0);
     if (last) {   // the sampler's buffers (session.cpp)
         if (!(m.samp_hist = dalloc<int32_t>((size_t) kTmax * m.samp_hist_cap, err)) || !(m.samp_out = dalloc<int32_t>(kTmax, err))) return false;
         if (cudaMallocHost(&m.h_hist, (size_t) kTmax * m.samp_hist_cap * sizeof(int32_t)) != cudaSuccess)
@@ -181,8 +185,11 @@ void Stage::layer_graph_body(int il, int T, bool keep) {
             gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: 2 E logits)
             if (lat) hy4_moe_in(il, T);
         }
-        if (!route_publish(il, T, in_tok_d, m.route_pen_win(il))) {   // (moex, #112: one launch, STRATA_DSV41_ROUTE_PUBLISH)
-            route(il, T, in_tok_d, m.route_pen_win(il));   // DeepSeek-V4's hash layers read the window's tokens from mapped memory (the first stage's)
+        const float* win_pen = m.route_pen_win(il);
+        const bool rp_ok = route_publish(il, T, in_tok_d, win_pen);
+        strong_pub_ok[(size_t) il] = (rp_ok && m.strong_cache_on() && !l.tid2eid.d && win_pen != nullptr && dd_strong != nullptr) ? 1 : 0;
+        if (!rp_ok) {   // (moex, #112: one launch, STRATA_DSV41_ROUTE_PUBLISH)
+            route(il, T, in_tok_d, win_pen);   // DeepSeek-V4's hash layers read the window's tokens from mapped memory (the first stage's)
             doorbell_publish(ids, T * k, lat ? hxl : cur, T * nx, dd_ids, dd_x, dd_seq, d_pub_cnt, s);
         }
         if (m.ahead_from(il)) {   // DeepSeek-V4.1: the experts d layers on guessed after the doorbell (moex, §32), published so
@@ -280,7 +287,10 @@ bool Stage::capture_window(int T, bool keep, std::string& err) {
         cudaGetLastError();
         return m.fail(err, std::string("graph instantiation failed: ") + cudaGetErrorString(ie));
     }
-    gx[T * 2 + (keep ? 1 : 0)] = ex;
+    const int key = T * 2 + (keep ? 1 : 0);
+    gx[key] = ex;
+    gx_hit_ok[key] = hit_ok;
+    gx_strong_pub_ok[key] = strong_pub_ok;
     if (m.opt.verbose)
         fprintf(stderr, "strata-x: GPU %d: captured the decode graph for windows of %d%s (layers %lld-%lld)\n", dev, T,
                 keep ? " + MTP snapshots" : "", (long long) lb, (long long) le - 1);
@@ -315,9 +325,11 @@ bool Stage::service_moe(int il, int T, std::string& err) {
     m.trace_route(il, T, k, db_ids);
     struct Miss {
         int e, nt;
+        uint8_t strong;
         int t[kc::MAXT], j[kc::MAXT];
     };
     std::vector<Miss> misses;
+    const bool strong_on = m.strong_cache_on() && db_strong != nullptr && strong_pub_ok[(size_t) il] != 0;
     const bool hits_on = hit_ok[(size_t) il] != 0;
     // DeepSeek-V4.1's read-ahead: the next layer's guessed experts (published with this layer's routing) - their reads queue
     // behind this layer's demand reads, which run_cpu_jobs submits below
@@ -341,21 +353,27 @@ bool Stage::service_moe(int il, int T, std::string& err) {
                 return m.fail(err, "router produced expert " + std::to_string(e));
             }
             const size_t key = (size_t) il * E + (size_t) e;
-            m.heat[key] += 1.0f;
-            m.routed[key]++;
+            const uint8_t is_str = (!strong_on || db_strong[t * k + j]) ? 1u : 0u;
+            if (!m.spec_filter_tier) {
+                m.heat[key] += 1.0f;
+                m.routed[key]++;
+            }
             if (hits_on && m.n_slots && m.resident[key] >= 0) {
                 db_mask[t * k + j] = 0;
                 st.hits++;
+                if (m.spec_filter_tier || m.spec_filter_ssd) m.spec_picks.push_back({(int32_t) key, (uint8_t) t, 0u, is_str});
                 continue;
             }
             db_mask[t * k + j] = 1;
             st.misses++;
-            m.token_misses.push_back((int32_t) key);
+            if (!m.spec_filter_tier) m.token_misses.push_back((int32_t) key);
+            if (m.spec_filter_tier || m.spec_filter_ssd) m.spec_picks.push_back({(int32_t) key, (uint8_t) t, 1u, is_str});
             auto it = std::find_if(misses.begin(), misses.end(), [&](const Miss& x) { return x.e == e && x.nt < kc::MAXT; });
             if (it == misses.end()) {
-                misses.push_back(Miss{e, 0, {}, {}});
+                misses.push_back(Miss{e, 0, 0, {}, {}});
                 it = misses.end() - 1;
             }
+            if (is_str) it->strong = 1;
             it->t[it->nt] = t;
             it->j[it->nt] = j;
             it->nt++;
@@ -366,10 +384,13 @@ bool Stage::service_moe(int il, int T, std::string& err) {
             kc::native_quant_act(l.fmt, db_x + (size_t) t * n, m.act_q.data() + (size_t) t * kc::kNativeActBytes);
         std::vector<kc::ExpertJobMulti> jobs(misses.size());
         std::vector<int64_t> keys(misses.size());
+        std::vector<uint8_t> strong_flags;
+        if (strong_on) strong_flags.resize(misses.size());
         for (size_t mi = 0; mi < misses.size(); ++mi) {
             kc::ExpertJobMulti& jb = jobs[mi];
             const int e = misses[mi].e;
             keys[mi] = (int64_t) il * E + e;
+            if (strong_on) strong_flags[mi] = misses[mi].strong;
             const Engine::Impl::Src sr = m.src((int64_t) il * E + e);
             jb.blob = sr.g;
             // one [g | u | d] blob (the RAM arena's): the pool's blob form, whose multi-token kernels decode each row once
@@ -385,7 +406,9 @@ bool Stage::service_moe(int il, int T, std::string& err) {
         }
         // this layer's demand reads first, then the next layer's guesses queued behind them (run_cpu_jobs)
         take_pred();
-        if (!m.run_cpu_jobs(il, jobs, keys, err, pred.empty() ? nullptr : &pred, il + m.ahead_d)) return false;
+        if (!m.run_cpu_jobs(il, jobs, keys, err, pred.empty() ? nullptr : &pred, il + m.ahead_d,
+                            strong_on ? &strong_flags : nullptr))
+            return false;
         pred.clear();
     } else {
         take_pred();

@@ -159,6 +159,19 @@ static constexpr ScaleVecs scale_vecs{};
 static_assert(scale_vecs.s32[15][0] == 31 && scale_vecs.s16[0x2F][7] == 31 && scale_vecs.s16[0x2F][8] == 5,
               "scale_vecs: 2s+1, low nibble in lanes 0-7");
 
+// 32-bit packed (2s+1, 2s+1) table in one 64 B cache line for direct memory vpbroadcastd without shuffle uops.
+struct OddScale32 {
+    alignas(64) uint32_t v[16];
+    constexpr OddScale32() : v{} {
+        for (int s = 0; s < 16; ++s) {
+            const uint32_t o = (uint32_t) (2 * s + 1);
+            v[s] = o | (o << 16);
+        }
+    }
+};
+static constexpr OddScale32 odd_scale32{};
+static_assert(odd_scale32.v[0] == 0x00010001u && odd_scale32.v[15] == 0x001F001Fu, "odd_scale32");
+
 inline __m256i scale_vec(const int16_t* lanes) { return _mm256_loadu_si256((const __m256i*) lanes); }
 
 // The low index bytes q[0..7] interleaved with the spread high bits: eight 16-bit grid indices in sp[].
@@ -372,28 +385,33 @@ template <> struct Fmt32<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 
 // gather into a 512-bit register (the entries Fmt32 reads, into the same lanes: half 0 in the low 256 bits), and the 64 signs
 // as a mask in a general register - no sign table loads and no shuffles; the row kernel negates the activation under the mask
 // (vpsubb with a k register), which is vpsignb's result for a sign vector of +-1.  The same int32 lane sums and the same float
-// tail as Fmt32: the same bits (iq_avx2_parity runs every variant against the scalar one).  The CPU keeps its AVX2 clock: no
-// 512-bit multiply.
+// tail as Fmt32: the same bits (iq_avx2_parity runs every variant against the scalar one).  The wide path keeps 256-bit
+// multiplies; the opt-in wide512 path below (STRATA_IQ512_ZMM=1) uses 512-bit multiplies too.
 #if defined(__GNUC__) || defined(__clang__)
 #define STRATA_AVX512BW_FN __attribute__((target("avx512f,avx512bw,avx512vl,bmi2,avx2,fma")))
+#define STRATA_ALWAYS_INLINE __attribute__((always_inline)) inline
 #else
 #define STRATA_AVX512BW_FN
+#define STRATA_ALWAYS_INLINE __forceinline
 #endif
 
 // The even-parity sign bytes of two u32 words' four 7-bit indices each (bits 0-27): byte k = ksigns_iq2xs[index k], the 64
-// signs of a group as mask bits (bit set: negative).  pdep spreads the 56 bits over 8 bytes; a byte's parity folds to bit 0.
-STRATA_AVX512BW_FN inline uint64_t even_mask64(uint32_t w0, uint32_t w1) {
-    const uint64_t x = _pdep_u64((uint64_t) (w0 & 0x0FFFFFFFu) | (uint64_t) (w1 & 0x0FFFFFFFu) << 28, 0x7F7F7F7F7F7F7F7Full);
-    uint64_t p = x ^ (x >> 4);
-    p ^= p >> 2;
-    p ^= p >> 1;
-    return x | (p & 0x0101010101010101ull) << 7;
+// signs of a group as mask bits (bit set: negative).  pdep spreads the 56 bits over 8 bytes (bits 56-63 of its source are
+// ignored because the mask has 56 set bits, so w1 needs no mask); left-shift parity folds bits 0-6 of each byte directly
+// into bit 7 (bit 7 starts 0, so no cross-byte carry affects bit 7).
+STRATA_AVX512BW_FN STRATA_ALWAYS_INLINE uint64_t even_mask64(uint32_t w0, uint32_t w1) {
+    const uint64_t x = _pdep_u64((uint64_t) (w0 & 0x0FFFFFFFu) | ((uint64_t) w1 << 28), 0x7F7F7F7F7F7F7F7Full);
+    uint64_t p = x ^ (x << 4);
+    p ^= p << 2;
+    p ^= p << 1;
+    return x | (p & 0x8080808080808080ull);
 }
 
-template <int TY> struct Fmt64 { static constexpr bool ok = false; };
+template <int TY> struct Fmt64 { static constexpr bool ok = false; static constexpr bool ok512 = false; };
 
 template <> struct Fmt64<16> {   // IQ2_XXS (Fmt32<16>)
     static constexpr bool ok = true;
+    static constexpr bool ok512 = true;
     static constexpr int bytes = 66;
     static constexpr float K = 0.125f;
     STRATA_AVX512BW_FN static inline void decode(const uint8_t* b, int j, __m512i& g, uint64_t& neg, __m256i& sc0, __m256i& sc1) {
@@ -407,10 +425,42 @@ template <> struct Fmt64<16> {   // IQ2_XXS (Fmt32<16>)
         sc0 = sc32(2 * (int) (w0 >> 28) + 1);
         sc1 = sc32(2 * (int) (w1 >> 28) + 1);
     }
+    STRATA_AVX512BW_FN static inline void decode512(const uint8_t* b, int j, __m512i& g, uint64_t& neg, __m512i& sc) {
+        const uint8_t* q = b + 2 + 16 * j;
+        const __m128i v = _mm_loadu_si128((const __m128i*) q);
+        const __m256i idx = _mm256_cvtepu8_epi32(
+            _mm_shuffle_epi8(v, _mm_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1)));
+        g = _mm512_i32gather_epi64(idx, (const long long*) iq2xxs_grid, 8);
+        const uint32_t w0 = u32(q + 4), w1 = u32(q + 12);
+        neg = even_mask64(w0, w1);
+        sc = _mm512_mask_set1_epi32(_mm512_set1_epi32((int) odd_scale32.v[w0 >> 28]), 0xFF00u,
+                                    (int) odd_scale32.v[w1 >> 28]);
+    }
+};
+
+template <> struct Fmt64<17> {   // IQ2_XS (Fmt32<17>)
+    static constexpr bool ok = false;   // kept off in kIq256Wide (default path byte-identical)
+    static constexpr bool ok512 = true;
+    static constexpr int bytes = 74;
+    static constexpr float K = 0.125f;
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode512(const uint8_t* b, int j, __m512i& g, uint64_t& neg, __m512i& sc) {
+        const __m128i v = _mm_loadu_si128((const __m128i*) (b + 2 + 16 * j));
+        const __m256i idx = _mm256_and_si256(_mm256_cvtepu16_epi32(v), _mm256_set1_epi32(511));
+        g = _mm512_i32gather_epi64(idx, (const long long*) iq2xs_grid, 8);
+        const __m128i s7 = _mm_srli_epi16(v, 9);
+        const uint64_t x = (uint64_t) _mm_cvtsi128_si64(_mm_packus_epi16(s7, s7));
+        uint64_t p = x ^ (x << 4);
+        p ^= p << 2;
+        p ^= p << 1;
+        neg = x | (p & 0x8080808080808080ull);
+        const uint8_t s0 = b[66 + 2 * j], s1 = b[66 + 2 * j + 1];
+        sc = _mm512_inserti64x4(_mm512_castsi256_si512(scale_vec(scale_vecs.s16[s0])), scale_vec(scale_vecs.s16[s1]), 1);
+    }
 };
 
 template <> struct Fmt64<18> {   // IQ3_XXS (Fmt32<18> / <118>)
     static constexpr bool ok = true;
+    static constexpr bool ok512 = true;
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
     STRATA_AVX512BW_FN static inline void decode(const uint8_t* b, int j, __m512i& g, uint64_t& neg, __m256i& sc0, __m256i& sc1) {
@@ -421,10 +471,19 @@ template <> struct Fmt64<18> {   // IQ3_XXS (Fmt32<18> / <118>)
         sc0 = sc32(2 * (int) (w0 >> 28) + 1);
         sc1 = sc32(2 * (int) (w1 >> 28) + 1);
     }
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode512(const uint8_t* b, int j, __m512i& g, uint64_t& neg, __m512i& sc) {
+        g = _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) (b + 2 + 16 * j))),
+                                   (const int*) iq3xxs_grid, 4);
+        const uint32_t w0 = u32(b + 66 + 8 * j), w1 = u32(b + 66 + 8 * j + 4);
+        neg = even_mask64(w0, w1);
+        sc = _mm512_mask_set1_epi32(_mm512_set1_epi32((int) odd_scale32.v[w0 >> 28]), 0xFF00u,
+                                    (int) odd_scale32.v[w1 >> 28]);
+    }
 };
 
 template <> struct Fmt64<21> {   // IQ3_S (Fmt32<21> / <121>)
     static constexpr bool ok = true;
+    static constexpr bool ok512 = true;
     static constexpr int bytes = 110;
     static constexpr float K = 1.0f;
     STRATA_AVX512BW_FN static inline void decode(const uint8_t* b, int j, __m512i& g, uint64_t& neg, __m256i& sc0, __m256i& sc1) {
@@ -436,10 +495,20 @@ template <> struct Fmt64<21> {   // IQ3_S (Fmt32<21> / <121>)
         sc0 = sc32(2 * (s & 15) + 1);
         sc1 = sc32(2 * (s >> 4) + 1);
     }
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode512(const uint8_t* b, int j, __m512i& g, uint64_t& neg, __m512i& sc) {
+        const __m512i lo = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) (b + 2 + 16 * j)));
+        const __mmask16 hb = (__mmask16) u16(b + 66 + 2 * j);
+        g = _mm512_i32gather_epi32(_mm512_mask_or_epi32(lo, hb, lo, _mm512_set1_epi32(0x100)), (const int*) iq3s_grid, 4);
+        neg = u64(b + 74 + 8 * j);
+        const uint8_t s = b[106 + j];
+        sc = _mm512_mask_set1_epi32(_mm512_set1_epi32((int) odd_scale32.v[s & 15]), 0xFF00u,
+                                    (int) odd_scale32.v[s >> 4]);
+    }
 };
 
 template <> struct Fmt64<22> {   // IQ2_S (Fmt32<22> / <122>)
     static constexpr bool ok = true;
+    static constexpr bool ok512 = true;
     static constexpr int bytes = 82;
     static constexpr float K = 0.125f;
     STRATA_AVX512BW_FN static inline void decode(const uint8_t* b, int j, __m512i& g, uint64_t& neg, __m256i& sc0, __m256i& sc1) {
@@ -454,12 +523,23 @@ template <> struct Fmt64<22> {   // IQ2_S (Fmt32<22> / <122>)
         sc0 = sc16(2 * (s0 & 15) + 1, 2 * (s0 >> 4) + 1);
         sc1 = sc16(2 * (s1 & 15) + 1, 2 * (s1 >> 4) + 1);
     }
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode512(const uint8_t* b, int j, __m512i& g, uint64_t& neg, __m512i& sc) {
+        const __m256i lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (b + 2 + 8 * j)));
+        const __m256i hb = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int) ((uint32_t) u16(b + 66 + 2 * j) << 8)),
+                                                              _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14)),
+                                            _mm256_set1_epi32(0x300));
+        g = _mm512_i32gather_epi64(_mm256_or_si256(lo, hb), (const long long*) iq2s_grid, 8);
+        neg = u64(b + 34 + 8 * j);
+        const uint8_t s0 = b[74 + 2 * j], s1 = b[74 + 2 * j + 1];
+        sc = _mm512_inserti64x4(_mm512_castsi256_si512(scale_vec(scale_vecs.s16[s0])), scale_vec(scale_vecs.s16[s1]), 1);
+    }
 };
 
-// ---- the row kernels, three times: the AVX2 forms, the AVX-VNNI ones and the 64-value decode's (iq_avx2_rows.inl)
+// ---- the row kernels, four times: AVX2, AVX-VNNI, 64-value decode (wide), and opt-in full 512-bit ZMM (wide512)
 namespace plain {
 #define STRATA_ROWS_VNNI 0
 #define STRATA_ROWS_WIDE 0
+#define STRATA_ROWS_ZMM 0
 #define STRATA_ROWS_FN
 #include "iq_avx2_rows.inl"
 }  // namespace plain
@@ -467,6 +547,7 @@ namespace plain {
 namespace vnni {
 #define STRATA_ROWS_VNNI 1
 #define STRATA_ROWS_WIDE 0
+#define STRATA_ROWS_ZMM 0
 #define STRATA_ROWS_FN STRATA_AVXVNNI_FN
 #include "iq_avx2_rows.inl"
 }  // namespace vnni
@@ -474,9 +555,18 @@ namespace vnni {
 namespace wide {   // moex (#142): Fmt64's decode where a format has one, the plain forms for the others
 #define STRATA_ROWS_VNNI 0
 #define STRATA_ROWS_WIDE 1
+#define STRATA_ROWS_ZMM 0
 #define STRATA_ROWS_FN STRATA_AVX512BW_FN
 #include "iq_avx2_rows.inl"
 }  // namespace wide
+
+namespace wide512 {   // opt-in STRATA_IQ512_ZMM=1: full 512-bit AVX-512BW arithmetic + batched gu_rows + single-pass NT=5..8 (bit-exact)
+#define STRATA_ROWS_VNNI 0
+#define STRATA_ROWS_WIDE 0
+#define STRATA_ROWS_ZMM 1
+#define STRATA_ROWS_FN STRATA_AVX512BW_FN
+#include "iq_avx2_rows.inl"
+}  // namespace wide512
 #endif
 
 bool vnni_on() { return STRATA_AVXVNNI && cpu_avxvnni_ok(); }
@@ -486,7 +576,7 @@ bool vnni_on() { return STRATA_AVXVNNI && cpu_avxvnni_ok(); }
 bool wide_on() {
     static const bool on = [] {
         if (const char* e = std::getenv("STRATA_IQ256_WIDE"); e != nullptr && e[0] == '0') return false;
-        if (vnni_on() || !cpu_avx512bw_ok()) return false;
+        if (!STRATA_AVXVNNI || vnni_on() || !cpu_avx512bw_ok()) return false;
 #if defined(_MSC_VER)
         int x[4];
         __cpuidex(x, 7, 0);
@@ -494,6 +584,28 @@ bool wide_on() {
 #else
         return __builtin_cpu_supports("bmi2") != 0;
 #endif
+    }();
+    return on;
+}
+
+bool zmm_cap() {
+    static const bool ok = [] {
+        if (!STRATA_AVXVNNI || vnni_on() || !cpu_avx512bw_ok()) return false;
+#if defined(_MSC_VER)
+        int x[4];
+        __cpuidex(x, 7, 0);
+        return ((x[1] >> 8) & 1) != 0;
+#else
+        return __builtin_cpu_supports("bmi2") != 0;
+#endif
+    }();
+    return ok;
+}
+
+bool zmm_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_IQ512_ZMM");
+        return e != nullptr && e[0] == '1' && zmm_cap();
     }();
     return on;
 }
@@ -574,19 +686,25 @@ int iq256_variant() noexcept {
     // hybrid CPU's pool runs on P- and E-cores).  AVX-VNNI where cpu_avxvnni_ok().  The same bits either way.
     const int s = iq256_gather_setting();
     return ((s >= 0 ? s == 1 : cpu_gather_fast_here()) ? kIq256Gather : 0) | (vnni_on() ? kIq256Vnni : 0) |
-           (wide_on() ? kIq256Wide : 0);
+           (wide_on() ? kIq256Wide : 0) | (zmm_on() ? kIq256Zmm : 0);
 }
 
-int iq256_variants() noexcept { return kIq256Gather | (vnni_on() ? kIq256Vnni : 0) | (wide_on() ? kIq256Wide : 0); }
+int iq256_variants() noexcept {
+    return kIq256Gather | (vnni_on() ? kIq256Vnni : 0) | (wide_on() ? kIq256Wide : 0) | (zmm_cap() ? kIq256Zmm : 0);
+}
 
 void iq256_gu_rows_v_lim(int variant, int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                          const void* const* act, int nt, float* const* ff, int r0, int r1, float lim) {
     const bool g = (variant & kIq256Gather) != 0;
+#if STRATA_AVXVNNI
+    if (variant & kIq256Zmm) {
+        wide512::gu_type<true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
+        return;
+    }
     if (variant & kIq256Wide) {   // moex (#142): the 64-value decode (its grid reads are gathers either way)
         wide::gu_type<true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
         return;
     }
-#if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {
         if (g) vnni::gu_type<true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
         else vnni::gu_type<false>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
@@ -605,11 +723,15 @@ void iq256_gu_rows_v(int variant, int type, const uint8_t* blob, size_t gu_row, 
 void iq256_rows_v(int variant, int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                   float* const* out, int r0, int r1) {
     const bool g = (variant & kIq256Gather) != 0;
+#if STRATA_AVXVNNI
+    if (variant & kIq256Zmm) {
+        wide512::dot_type<true>(type, nt, w, row_bytes, n, act, out, r0, r1);
+        return;
+    }
     if (variant & kIq256Wide) {
         wide::dot_type<true>(type, nt, w, row_bytes, n, act, out, r0, r1);
         return;
     }
-#if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {
         if (g) vnni::dot_type<true>(type, nt, w, row_bytes, n, act, out, r0, r1);
         else vnni::dot_type<false>(type, nt, w, row_bytes, n, act, out, r0, r1);

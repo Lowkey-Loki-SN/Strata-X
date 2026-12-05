@@ -102,6 +102,7 @@ std::string variant_name(int v) {
     if (v & cpu::kIq256Gather) s += "gather";
     if (v & cpu::kIq256Vnni) s += s.empty() ? "vnni" : "+vnni";
     if (v & cpu::kIq256Wide) s += s.empty() ? "wide" : "+wide";
+    if (v & cpu::kIq256Zmm) s += s.empty() ? "zmm" : "+zmm";
     return s;
 }
 #endif
@@ -260,6 +261,14 @@ int check_gate_up(int type) {
             gu_rows_v(v, type, blob.data(), f.gu_row, f.up_off, a.gup, nt, fp);
             for (int t = 0; t < nt; ++t)
                 differ += rows_differ(gp[t], &one_g[t * R], R) + rows_differ(fp[t], &one_ff[t * R], R);
+#if !defined(STRATA_IQ_PARITY_DISPATCH_ONLY)
+            // Also verify odd row-range tail (r1 = R - 1) for dual-row ZMM/wide paths
+            std::vector<float> go(kMaxT * R, 0.f);
+            float* gop[kMaxT];
+            for (int t = 0; t < nt; ++t) gop[t] = &go[t * R];
+            cpu::iq256_rows_v(v, type, blob.data(), f.gu_row, (int) kH, a.gup, nt, gop, 0, (int) R - 1);
+            for (int t = 0; t < nt; ++t) differ += rows_differ(gop[t], &one_g[t * R], R - 1);
+#endif
         }
         std::printf("  %-8s %-12s 1..8 tokens: %zu gate / gate+up rows differ from the %s one-token rows\n",
                     type_name(type), variant_name(v).c_str(), differ, variant_name(0).c_str());

@@ -89,7 +89,23 @@ void Stage::state_regions_layer(int64_t il, std::vector<std::pair<void*, size_t>
 
 size_t Stage::state_layer_offset(int64_t il) const {
     std::vector<std::pair<void*, size_t>> reg;
-    for (int64_t j = lb; j < il; ++j) state_regions_layer(j, reg);
+    bool found = false;
+    auto add = [&](int64_t j) {
+        if (found) return;
+        if (j == il) {
+            found = true;
+            return;
+        }
+        state_regions_layer(j, reg);
+    };
+    for (int64_t j = lb; j < le; ++j) add(j);
+    if (!found && last) {
+        if (m.mtp_on)
+            for (int64_t j = hp.n_layer; j < m.n_load; ++j) add(j);
+        if (m.dsp)
+            for (int64_t j = m.dsp->base; j < m.dsp->base + m.dsp->n; ++j) add(j);
+        if (m.dmtp) add(hp.n_layer);
+    }
     size_t off = 0;
     for (const auto& r : reg) off += r.second;
     return off;
@@ -764,7 +780,8 @@ bool Engine::run_request(const std::vector<int32_t>& prompt, int max_new, const 
         const int64_t short_lim = req_short >= 0 ? req_short : m.short_read_limit();
         const bool ictl_on = m.hp.v41;
         static const bool pic_merge_env = std::getenv("STRATA_DSV41_PIC_MERGE") && std::getenv("STRATA_DSV41_PIC_MERGE")[0] == '1';
-        const bool pic_merge = pic_merge_env && m.hp.v41 && !m.mtp_on && !m.dsp && !m.dfl && m.opt.prefill_chunk != -1 &&
+        const bool nextn_on = m.mtp_on && !m.dsp && !m.dfl && !m.dfy;
+        const bool pic_merge = pic_merge_env && m.hp.v41 && !nextn_on && !m.dmtp && !m.dfl && !m.dfy && m.opt.prefill_chunk != -1 &&
                                m.gub_max > 0 && m.mmq_all && mmq::built();
         cuts_off_pics = pic_merge;
         PromptCtl ictl;
@@ -811,7 +828,7 @@ bool Engine::run_request(const std::vector<int32_t>& prompt, int max_new, const 
         // moex (DSV41_BACKLOG #113), opt-in STRATA_DSV41_PIC_MERGE=1: the text and the pictures as one read - each row routes
         // and takes the engram by its position (a picture's: exp_probs_b_vl, no hash, no engram), so the experts they share
         // stream once and the short text around a picture reads in its chunk, not through windows.  Rounding only: the
-        // chunks' shapes change.  Off with a drafter (its blocks route a picture's rows as text)
+        // chunks' shapes change.  Off with NextN / MTP / DFlash (DSpark only projects trunk residual features into its rings)
         struct MixOff {
             Engine::Impl& m;
             ~MixOff() {

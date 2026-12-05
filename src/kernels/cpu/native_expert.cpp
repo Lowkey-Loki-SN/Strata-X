@@ -38,17 +38,13 @@ void init_once() {
 bool mx256_on(int type, int nt) {
     static const bool on = cpu_avx2_ok() && std::getenv("STRATA_NO_MX256") == nullptr;
     static const int mt_min = [] { const char* v = std::getenv("STRATA_MX256_MIN"); return v ? std::max(1, std::atoi(v)) : 4; }();
-    static const bool on512 = cpu_avx512bw_ok() && std::getenv("STRATA_NO_MX512") == nullptr;
-    static const int mt_min512 = [] { const char* v = std::getenv("STRATA_MX512_MIN"); return v ? std::max(1, std::atoi(v)) : 2; }();
-    return type == 39 && nt <= MAXT && ((on && nt >= mt_min) || (on512 && nt >= mt_min512));
+    return type == 39 && nt <= MAXT && ((on && nt >= mt_min) || (mx512_enabled() && nt >= mx512_min_tokens()));
 }
 
 // moex: the MXFP4 rows' kernel for a group of nt tokens (mx256_on said one applies): the AVX-512BW one from
 // STRATA_MX512_MIN (2) tokens - an expert shared by a window's tokens is compute-bound on this Skylake-SP - else AVX-2
 void mx_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
-    static const bool on512 = cpu_avx512bw_ok() && std::getenv("STRATA_NO_MX512") == nullptr;
-    static const int mt_min512 = [] { const char* v = std::getenv("STRATA_MX512_MIN"); return v ? std::max(1, std::atoi(v)) : 2; }();
-    if (on512 && nt >= mt_min512) mx512_rows(w, row_bytes, n, act, nt, out, r0, r1);
+    if (mx512_enabled() && nt >= mx512_min_tokens()) mx512_rows(w, row_bytes, n, act, nt, out, r0, r1);
     else mx256_rows(w, row_bytes, n, act, nt, out, r0, r1);
 }
 
@@ -56,6 +52,10 @@ void mx_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, 
 // the ggml-cpu path in native_gu_rows (the same expressions, the same clamp)
 void mx_gu_rows(const NativeFmt& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                 float* const* ff, int r0, int r1) {
+    if (mx512_enabled() && mx512_version() == 2 && nt >= mx512_min_tokens()) {
+        mx512_gu_rows(gate, up, f.gu_row, (int) f.n_embd, act, nt, ff, r0, r1, f.swiglu_limit);
+        return;
+    }
     constexpr int R = 32;
     float gb[MAXT][R], ub[MAXT][R];
     float* gp[MAXT];
@@ -243,6 +243,15 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // independent of the drafting: iq_avx1_parity checks every width bit for bit).
     static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr;
     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
+    // Opt-in AVX-512BW multi-token Q2_K (type 10, bit-exact against ggml_vec_dot_q2_K_q8_K for any nt >= 1)
+    static const bool q2k_mt = [] {
+        const char* v = std::getenv("STRATA_Q2K_MT");
+        return cpu_avx512bw_ok() && v != nullptr && v[0] == '1';
+    }();
+    if (q2k_mt && f.gu_type == 10) {
+        q2k512_gu_rows(blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, f.swiglu_limit);
+        return;
+    }
     // Unsloth UD-Q4_K_XL's Q4_K gate/up: the multi-token kernel is bit-exact against ggml's per-token dot (any group
     // size, no #152 rule).  Opt-in, STRATA_KQ256=1: measured no faster in the engine (a window's expert groups hold
     // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
@@ -302,6 +311,15 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     static const char* mt_env = std::getenv("STRATA_IQ_MT_MIN");
     static const int mt_min_all = mt_env ? std::atoi(mt_env) : 2;
     const int mt_min = mt_env == nullptr && iq_one_token(f.d_type) ? 1 : mt_min_all;   // moex: as the gate/up rows'
+    // Opt-in AVX-512BW multi-token Q2_K (type 10, bit-exact against ggml_vec_dot_q2_K_q8_K for any nt >= 1)
+    static const bool q2k_mt = [] {
+        const char* v = std::getenv("STRATA_Q2K_MT");
+        return cpu_avx512bw_ok() && v != nullptr && v[0] == '1';
+    }();
+    if (q2k_mt && f.d_type == 10) {
+        q2k512_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
     // Both multi-token kernels below are /arch:AVX2 translation units (kq_avx2.cpp and iq_avx2.cpp),
     // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead - same reasoning as the gate/up
@@ -393,6 +411,28 @@ void native_down_rows_at(const NativeFmt& f, const uint8_t* down, const void* co
             out[t][r] = s;
         }
     }
+}
+
+namespace {
+thread_local uint64_t tl_act_pack_gen = 0;
+}  // namespace
+
+void native_act_pack_gen_set(uint64_t gen) noexcept { tl_act_pack_gen = gen; }
+uint64_t native_act_pack_gen() noexcept { return tl_act_pack_gen; }
+
+bool mx512_enabled() noexcept {
+    static const bool on = cpu_avx512bw_ok() && std::getenv("STRATA_NO_MX512") == nullptr;
+    return on;
+}
+
+int mx512_min_tokens() noexcept {
+    static const int v = [] { const char* e = std::getenv("STRATA_MX512_MIN"); return e ? std::max(1, std::atoi(e)) : 2; }();
+    return v;
+}
+
+int mx512_version() noexcept {
+    static const int v = [] { const char* e = std::getenv("STRATA_MX512_V"); return e ? std::atoi(e) : 1; }();
+    return v;
 }
 
 }  // namespace strata::kernels::cpu

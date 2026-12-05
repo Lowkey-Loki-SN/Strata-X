@@ -75,13 +75,31 @@ Two ways to give it the model:
      Unsloth's UD-IQ3_XXS set as Q6_K: those need another file's table (`STRATA_DSV41_ENGRAM_GGUF=FILE`) or a pack;
    - a drive with 512-byte logical sectors (the experts are read with O_DIRECT; a 4Kn drive is refused).
 2. **This repo's dense GGUF and an expert pack** (`moex/tools/dsv41/`: `write_dense_gguf.py`, then `gguf_pack.py` from a
-   GGUF set's experts or `convert_pack.py` from the release): the daily config's way (`moex/configs/strata-dsv41.json`).
+   GGUF set's experts or `convert_pack.py` from the release): the layout in `moex/configs/strata-dsv41.json`. Note that
+   `convert_pack.py` writes `experts/L00..L39.bin` and DSpark `M0..M2.bin` without `experts.tsv` (relying on
+   `write_dense_gguf.py`'s `deepseek41.expert_record.*` metadata), whereas `gguf_pack.py` writes `L00..L39.bin` and
+   `experts.tsv` without `M0..M2.bin`. In `strata-dsv41-native.json`, when `-m` is a complete mainline MXFP4 GGUF set
+   containing routed experts, `strata-x` streams them from `-m` automatically and uses `--pack` only for DSpark's
+   `M0..M2.bin` (a dense-only `-m` lacking `deepseek41.expert_record.*` needs `experts.tsv` beside `L00..L39.bin`); removing
+   `--draft-dspark`, `--spec`, `--spec-policy`, `--spec-min-p`, and `--pack` runs GGUF-only — see
+   [`moex/configs/README.md`](../configs/README.md).
 
 - **Dense weights**: F32, BF16 or a GPU type; BF16 matrices that hold exact FP8 values run as FP8. **Experts**: no F16 or BF16.
 - **Run here**: the release's own MXFP4 experts, as a pack and as a GGUF set; Unsloth's UD-Q2_K_XL and UD-IQ1_M experts with
   the MXFP4 set's dense part and MXFP8 Engram table; Unsloth's UD-IQ3_XXS experts as a pack (KLD 0.0658 against the release,
   `moex/docs/DSV41_PLAN.md` §67). Not run here: an Unsloth set's own dense part.
-- **Also**: images through the release's own encoder (`moex/docs/VISION.md`); DSpark drafting.
+- **Also**: images through the release's own encoder (`moex/docs/VISION.md`); DSpark drafting (`--draft-dspark` needs the
+  repo's dense GGUF from `moex/tools/dsv41/write_dense_gguf.py` containing `dspark.*` tensors plus `--pack DIR` containing
+  `experts/M0.bin..M2.bin` from `moex/tools/dsv41/convert_pack.py`, because mainline llama.cpp's GGUF conversion omits DSpark;
+  `serve/server.py`'s preflight `serve/quant_check.py` checks `-m` only — treating `--experts-gguf` or `--pack` only as
+  permission for `-m` to omit routed experts, without validating the files at `--experts-gguf`, `--draft-dspark`, `--pack`,
+  or `STRATA_DSV41_ENGRAM_GGUF`; `serve/quant_check.py` has no `--experts-only` mode (running it directly on an
+  `--experts-gguf` set still enforces `-m` rules such as all split shards on disk and dense/Engram checks, exiting 1 and
+  skipping slow-path notes on partial sets or non-MXFP8/IQ4_NL Engrams even while printing the `routed experts:` summary);
+  remove `--draft-dspark`, `--spec`, `--spec-policy`, `--spec-min-p`, and `--pack` for GGUF-only runs);
+  strong-need expert profiles (`moex/tools/dsv41/strong_profile.py`, built from a learned profile + `STRATA_DSV41_LEAD_TRACE`
+  with `STRATA_DSV41_ROUTE_BIAS_PROMPT` unset; fresh setups should add `"expert_profile_save"` as in `strata-dsv41.json` —
+  see [`moex/configs/README.md`](../configs/README.md)).
 - **Every public release up to and including 520cc8f0** (the builds since 2026-11-18) did not start DeepSeek-V4.1 from a
   set whose own Engram table is any type but 43 or Q8_0 - MXFP8 as ggml type 67 (the sets here), IQ4_NL, Q5_K, Q6_K or
   BF16 (the last ones with another file's table, as above) - nor from a pack; a later build does - run here on the

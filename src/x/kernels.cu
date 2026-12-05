@@ -1944,6 +1944,96 @@ __global__ void __launch_bounds__(256) gemv_bf16_wn_pre_kernel(const uint16_t* _
     }
 }
 
+/// Opt-in (STRATA_DSV41_SPEC_OPT=1): chunk-10 preloaded BF16 multi-column GEMV for n_in <= 256*20 (5120) and narrow
+/// matrices (routers, compressors, indexers: n_out < 1024), bit-exact with gemv_bf16_w_kernel.
+template <int NC>
+__global__ void __launch_bounds__(256) gemv_bf16_wn_c10_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x,
+                                                               float* __restrict__ y, int n_in, int n_out) {
+    __shared__ float red[8][8];
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint16_t* wr = W + (size_t) row * n_in;
+    float acc[NC];
+#pragma unroll
+    for (int t = 0; t < NC; ++t) acc[t] = 0.0f;
+    for (int base = 0; base < n_in; base += 256 * 10) {
+        float wv[10];
+#pragma unroll
+        for (int j = 0; j < 10; ++j) {
+            const int i = base + threadIdx.x + 256 * j;
+            wv[j] = i < n_in ? bf16_up(wr[i]) : 0.0f;
+        }
+#pragma unroll
+        for (int t = 0; t < NC; ++t) {
+            const float* xt = x + (size_t) t * n_in + base;
+#pragma unroll
+            for (int j = 0; j < 10; ++j) {
+                const int i = threadIdx.x + 256 * j;
+                if (base + i < n_in) acc[t] += wv[j] * xt[i];
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) red[t][warp] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < NC) {
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) v += red[threadIdx.x][w];
+        y[(size_t) threadIdx.x * n_out + row] = v;
+    }
+}
+
+/// Opt-in (STRATA_DSV41_SPEC_OPT=1): warp-per-row 128-bit uint4 BF16 multi-column GEMV (same butterfly reduction order
+/// as gemv_fp8_warp_t_kernel, bit-exact with gemv_bf16_w_kernel) for tall matrices (split LM head) at T=4..5.
+template <int TT>
+__global__ void __launch_bounds__(256) gemv_bf16_warp_t_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x,
+                                                               float* __restrict__ y, int n_in, int n_out) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const uint16_t* __restrict__ wr = W + (size_t) row * n_in;
+    float acc[TT][8];
+#pragma unroll
+    for (int t = 0; t < TT; ++t)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[t][j] = 0.0f;
+    for (int i0 = 8 * lane; i0 < n_in; i0 += 256) {
+        const uint4 p = __ldg(reinterpret_cast<const uint4*>(wr + i0));
+        const float wv[8] = {
+            __uint_as_float((p.x & 0xffffu) << 16), __uint_as_float(p.x & 0xffff0000u),
+            __uint_as_float((p.y & 0xffffu) << 16), __uint_as_float(p.y & 0xffff0000u),
+            __uint_as_float((p.z & 0xffffu) << 16), __uint_as_float(p.z & 0xffff0000u),
+            __uint_as_float((p.w & 0xffffu) << 16), __uint_as_float(p.w & 0xffff0000u),
+        };
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            const float4 xa = __ldg(reinterpret_cast<const float4*>(x + (size_t) t * n_in + i0));
+            const float4 xb = __ldg(reinterpret_cast<const float4*>(x + (size_t) t * n_in + i0 + 4));
+            const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[t][j] += wv[j] * xv[j];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TT; ++t) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[t][j] += __shfl_xor_sync(0xffffffffu, acc[t][j], 2);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[t][j] += __shfl_xor_sync(0xffffffffu, acc[t][j], 1);
+        const float s4a = acc[t][0] + acc[t][4], s4b = acc[t][2] + acc[t][6],
+                    s4c = acc[t][1] + acc[t][5], s4d = acc[t][3] + acc[t][7];
+        const float wt = (s4a + s4b) + (s4c + s4d);
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) v += __shfl_sync(0xffffffffu, wt, 4 * w);
+        if (lane == 0) y[(size_t) t * n_out + row] = v;
+    }
+}
+
 /// gemv_bf16_w_kernel with FP8 weights: the same multiply-adds, in the same order, on the same F32 values - the same bits -
 /// but the row read in tiles of 4,096 values with one 16-byte load a thread into shared memory (gemv_bf16_w reads one value
 /// a thread a step, so half the bytes would take the same number of loads); thread t then takes values t, t + 256, ... from
@@ -3472,6 +3562,35 @@ void gemv_bf16_w(const uint16_t* W, const float* x, float* y, int n_in, int n_ou
         check_launch("gemv_bf16_w (preload, columns)");
         return;
     }
+    static const bool spec_opt = [] {
+        const char* e = std::getenv("STRATA_DSV41_SPEC_OPT");
+        return e && e[0] == '1';
+    }();
+    if (pre && spec_opt && T >= 2 && T <= 8 && n_in <= 256 * 20) {
+        const bool aligned = (n_in & 255) == 0 && ((reinterpret_cast<uintptr_t>(W) & 15u) == 0) &&
+                             ((reinterpret_cast<uintptr_t>(x) & 15u) == 0);
+        if (n_out >= 1024) {
+            if (aligned && T == 4) {
+                gemv_bf16_warp_t_kernel<4><<<(n_out + 7) / 8, 256, 0, st(stream)>>>(W, x, y, n_in, n_out);
+            } else if (aligned && T == 5) {
+                gemv_bf16_warp_t_kernel<5><<<(n_out + 7) / 8, 256, 0, st(stream)>>>(W, x, y, n_in, n_out);
+            } else {
+                switch (T) {
+#define STRATA_BF16_WN20(NC) case NC: gemv_bf16_wn_pre_kernel<20, NC><<<n_out, 256, 0, st(stream)>>>(W, x, y, n_in, n_out); break;
+                    STRATA_BF16_WN20(2) STRATA_BF16_WN20(3) STRATA_BF16_WN20(4) STRATA_BF16_WN20(5) STRATA_BF16_WN20(6) STRATA_BF16_WN20(7) STRATA_BF16_WN20(8)
+#undef STRATA_BF16_WN20
+                }
+            }
+        } else {
+            switch (T) {
+#define STRATA_BF16_WNC10(NC) case NC: gemv_bf16_wn_c10_kernel<NC><<<n_out, 256, 0, st(stream)>>>(W, x, y, n_in, n_out); break;
+                STRATA_BF16_WNC10(2) STRATA_BF16_WNC10(3) STRATA_BF16_WNC10(4) STRATA_BF16_WNC10(5) STRATA_BF16_WNC10(6) STRATA_BF16_WNC10(7) STRATA_BF16_WNC10(8)
+#undef STRATA_BF16_WNC10
+            }
+        }
+        check_launch("gemv_bf16_w (spec_opt, columns)");
+        return;
+    }
     for (int c0 = 0; c0 < T; c0 += 8)
         gemv_bf16_w_kernel<<<n_out, 256, 0, st(stream)>>>(W, x + (size_t) c0 * n_in, y + (size_t) c0 * n_out, n_in, n_out,
                                                           std::min(8, T - c0));
@@ -3850,11 +3969,60 @@ __global__ void markov_step_kernel(const float* __restrict__ w2, const float* __
     acc = warp_sum(acc);
     if (lane == 0) li[v] += acc;
 }
+__global__ void markov_step_bf16_kernel(const uint16_t* __restrict__ w2, const uint16_t* __restrict__ w1,
+                                        const int32_t* __restrict__ d_prev, int rank, int V, float* __restrict__ li) {
+    const int64_t v = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (v >= V) return;   // warp-uniform
+    const uint16_t* a = w2 + v * rank;
+    const uint16_t* b = w1 + (int64_t) (*d_prev) * rank;
+    float acc = 0.0f;
+    for (int i = lane; i < rank; i += 32) acc += bf16_up(a[i]) * bf16_up(b[i]);
+    acc = warp_sum(acc);
+    if (lane == 0) li[v] += acc;
+}
+
+template <bool BF16_W1>
+__global__ void dspark_conf_gather_kernel(const float* __restrict__ out, const void* __restrict__ w1,
+                                          const int32_t* __restrict__ dprev, float* __restrict__ cin, int n, int rank, int T) {
+    const int i = (int) blockIdx.y;
+    if (i >= T) return;
+    const int idx = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    const int R2 = n + rank;
+    if (idx >= R2) return;
+    float* dst = cin + (size_t) i * R2;
+    if (idx < n) {
+        dst[idx] = out[(size_t) i * n + idx];
+    } else {
+        const int32_t pv = dprev[i];
+        const size_t o = (size_t) pv * rank + (idx - n);
+        dst[idx] = BF16_W1 ? bf16_up(static_cast<const uint16_t*>(w1)[o]) : static_cast<const float*>(w1)[o];
+    }
+}
 }  // namespace
 
 void markov_step(const float* w2, const float* w1, const int32_t* d_prev, int rank, int V, float* li, void* stream) {
     markov_step_kernel<<<(V + 7) / 8, 256, 0, st(stream)>>>(w2, w1, d_prev, rank, V, li);
     check_launch("markov_step");
+}
+
+void markov_step_bf16(const uint16_t* w2, const uint16_t* w1, const int32_t* d_prev, int rank, int V, float* li, void* stream) {
+    markov_step_bf16_kernel<<<(V + 7) / 8, 256, 0, st(stream)>>>(w2, w1, d_prev, rank, V, li);
+    check_launch("markov_step_bf16");
+}
+
+void dspark_conf_gather(const float* out, const float* w1, const int32_t* dprev, float* cin, int n, int rank, int T, void* stream) {
+    if (T <= 0) return;
+    const int R2 = n + rank;
+    dspark_conf_gather_kernel<false><<<dim3(blocks(R2, 256), (unsigned) T), 256, 0, st(stream)>>>(out, w1, dprev, cin, n, rank, T);
+    check_launch("dspark_conf_gather");
+}
+
+void dspark_conf_gather_bf16(const float* out, const uint16_t* w1, const int32_t* dprev, float* cin, int n, int rank, int T, void* stream) {
+    if (T <= 0) return;
+    const int R2 = n + rank;
+    dspark_conf_gather_kernel<true><<<dim3(blocks(R2, 256), (unsigned) T), 256, 0, st(stream)>>>(out, w1, dprev, cin, n, rank, T);
+    check_launch("dspark_conf_gather_bf16");
 }
 
 void argmax_prob_w(const float* x, int n, int32_t* out, float* out_p, int T, void* stream) {

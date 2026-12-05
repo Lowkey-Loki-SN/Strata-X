@@ -626,6 +626,11 @@ void ExpertPool::wait_done(int n) {
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     (void) id;
+    struct PackGenGuard {
+        bool active;
+        explicit PackGenGuard(uint64_t g, bool on) : active(on) { if (active) native_act_pack_gen_set(g); }
+        ~PackGenGuard() { if (active) native_act_pack_gen_set(0); }
+    } pack_guard(pack_gen_.load(std::memory_order_acquire), mode_ == 5 || mode_ == 6 || mode_ == 8);
     for (;;) {
         const int ci = claim(epoch);
         if (ci < 0) break;
@@ -857,10 +862,12 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     }
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
+    static std::atomic<uint64_t> g_pack_gen{0};
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
         nfmt_ = &f;
+        pack_gen_.store(g_pack_gen.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_release);
         if (pipeline_) {   // moex (DSV41_BACKLOG #94): the two phases as one batch (mode 8), each expert's down rows when it is ready
             const int threads = n_ + (host_works_ ? 1 : 0);
             auto stride = [&](int tasks) {

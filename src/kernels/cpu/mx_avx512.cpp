@@ -17,10 +17,17 @@
 //   * the end: low + high (= accum1 + accum2), ggml's hsum_float_8, ggml's scalar tail for an odd block count.
 // Compiled with -mavx512f -mavx512bw -mavx512vl -mavx512dq -mfma -mf16c; callers gate on cpu_avx512bw_ok().
 #include "strata/kernels/cpu/mx_avx2.hpp"
+#include "strata/kernels/cpu/kq_avx2.hpp"
+#include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/glu_act.hpp"
 
 #include <immintrin.h>
 
+#include <array>
+#include <bit>
+#include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 
@@ -39,12 +46,31 @@ struct BlockQ8 {
 static_assert(sizeof(BlockMx) == 17 && sizeof(BlockQ8) == 34, "ggml block layouts");
 
 alignas(16) constexpr int8_t kFp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+alignas(16) constexpr uint8_t kFp4Plus12[16] = {12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0};
 
-inline float e8m0_half(uint8_t x) {
+constexpr float e8m0_half(uint8_t x) {
     const uint32_t bits = x < 2 ? 0x00200000u << x : (uint32_t) (x - 1) << 23;
-    float r;
-    std::memcpy(&r, &bits, sizeof r);
-    return r;
+    return std::bit_cast<float>(bits);
+}
+
+constexpr std::array<float, 256> make_e8m0_half_tab() {
+    std::array<float, 256> v{};
+    for (int i = 0; i < 256; ++i) v[(size_t) i] = e8m0_half((uint8_t) i);
+    return v;
+}
+
+alignas(64) constexpr std::array<float, 256> kE8m0HalfTab = make_e8m0_half_tab();
+
+inline const float* e8m0_half_tab() { return kE8m0HalfTab.data(); }
+
+inline float apply_glu(float g, float u, float lim) {
+    if (lim < 0.0f) return strata::kernels::situ_glu(g, u);   // moex (ERNIE-5.5): SiTU-GLU
+    if (lim > 0.0f) {
+        if (g > lim) g = lim;
+        if (u < -lim) u = -lim;
+        else if (u > lim) u = lim;
+    }
+    return (g / (1.f + std::exp(-g))) * u;
 }
 
 inline float fp16(uint16_t h) { return _cvtsh_ss(h); }
@@ -222,13 +248,451 @@ void rows_nt512n(const uint8_t* w, size_t row_bytes, int n, const BlockQ8* const
     }
 }
 
+/// Opt-in STRATA_MX512_V=2: AoS activation pack, pre-offset kFp4Plus12 table (drops vpaddb per block pair),
+/// branchless kE8m0Half table + masked load-broadcast for ev (drops vpermps), bit-exact with ggml-cpu.
+struct alignas(64) PairN2 {
+    __m512i q;
+    __m512i corr;
+    __m512 d;
+};
+
+struct ActPackN2 {
+    ZBuf<PairN2> p;
+    void build(const BlockQ8* y, int nb) {
+        const int np = nb / 2;
+        p.resize((size_t) np);
+        const __m512i twelve = _mm512_set1_epi8(12), ones16 = _mm512_set1_epi16(1);
+        for (int i = 0; i < np; ++i) {
+            const __m128i a0 = _mm_loadu_si128((const __m128i*) y[2 * i].qs);
+            const __m128i a1 = _mm_loadu_si128((const __m128i*) (y[2 * i].qs + 16));
+            const __m128i b0 = _mm_loadu_si128((const __m128i*) y[2 * i + 1].qs);
+            const __m128i b1 = _mm_loadu_si128((const __m128i*) (y[2 * i + 1].qs + 16));
+            __m512i v = _mm512_castsi128_si512(a0);
+            v = _mm512_inserti32x4(v, b0, 1);
+            v = _mm512_inserti32x4(v, a1, 2);
+            v = _mm512_inserti32x4(v, b1, 3);
+            p[(size_t) i].q = v;
+            p[(size_t) i].corr = _mm512_madd_epi16(_mm512_maddubs_epi16(twelve, v), ones16);
+            const float d0 = fp16(y[2 * i].d), d1 = fp16(y[2 * i + 1].d);
+            p[(size_t) i].d = _mm512_setr_ps(d0, d0, d0, d0, d1, d1, d1, d1, d0, d0, d0, d0, d1, d1, d1, d1);
+        }
+    }
+};
+
+template <class Pack, class Block, int CAP = 32>
+struct PackCache {
+    struct Entry {
+        uint64_t gen = 0;
+        const void* ptr = nullptr;
+        int nb = 0;
+        Pack pack;
+    };
+    Entry e[CAP];
+    int rr = 0;
+    void acquire(const void* const* act, int nt, int nb, const Pack** out) {
+        const uint64_t gen = native_act_pack_gen();
+        if (gen == 0) {
+            for (int t = 0; t < nt; ++t) {
+                e[t].gen = 0;
+                e[t].pack.build((const Block*) act[t], nb);
+                out[t] = &e[t].pack;
+            }
+            return;
+        }
+        int used[8];
+        for (int t = 0; t < nt; ++t) {
+            int hit = -1;
+            for (int i = 0; i < CAP; ++i)
+                if (e[i].gen == gen && e[i].ptr == act[t] && e[i].nb == nb) {
+                    hit = i;
+                    break;
+                }
+            if (hit < 0) {
+                for (int i = 0; i < CAP; ++i) {
+                    const int s = (rr + i) & (CAP - 1);
+                    if (e[s].gen != gen) {
+                        hit = s;
+                        break;
+                    }
+                }
+                if (hit < 0) {
+                    for (int i = 0; i < CAP; ++i) {
+                        const int s = (rr + i) & (CAP - 1);
+                        bool busy = false;
+                        for (int prev = 0; prev < t; ++prev)
+                            if (used[prev] == s) {
+                                busy = true;
+                                break;
+                            }
+                        if (!busy) {
+                            hit = s;
+                            break;
+                        }
+                    }
+                }
+                rr = (hit + 1) & (CAP - 1);
+                e[hit].pack.build((const Block*) act[t], nb);
+                e[hit].gen = gen;
+                e[hit].ptr = act[t];
+                e[hit].nb = nb;
+            }
+            used[t] = hit;
+            out[t] = &e[hit].pack;
+        }
+    }
+};
+
+template <int NT>
+inline void dot_slice_512n2(const BlockMx* x, int p0, int p1, const ActPackN2* const* ap, const float* etab,
+                            const __m512i table, const __m512i m4b, const __m512i ones16, __m512* acc) {
+    __m512 a_loc[NT];
+    for (int t = 0; t < NT; ++t) a_loc[t] = acc[t];
+    for (int p = p0; p < p1; ++p) {
+        const __m256i a = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*) x[2 * p].qs)),
+                                                  _mm_loadu_si128((const __m128i*) x[2 * p + 1].qs), 1);
+        const __m512i nib = _mm512_inserti64x4(_mm512_castsi256_si512(a), _mm256_srli_epi16(a, 4), 1);
+        const __m512i wu = _mm512_shuffle_epi8(table, _mm512_and_si512(nib, m4b));   // already +12 (0..24)
+        const __m512 ev = _mm512_mask_broadcastss_ps(_mm512_set1_ps(etab[x[2 * p].e]), (__mmask16) 0xF0F0u,
+                                                     _mm_load_ss(etab + x[2 * p + 1].e));
+        for (int t = 0; t < NT; ++t) {
+            const PairN2& pt = ap[t]->p[(size_t) p];
+            const __m512i s = _mm512_sub_epi32(_mm512_madd_epi16(_mm512_maddubs_epi16(wu, pt.q), ones16), pt.corr);
+            a_loc[t] = _mm512_fmadd_ps(_mm512_mul_ps(pt.d, ev), _mm512_cvtepi32_ps(s), a_loc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) acc[t] = a_loc[t];
+}
+
+template <int NT>
+inline void finish_row_512n2(const BlockMx* x, int nb, int np, const BlockQ8* const* y, const float* etab,
+                             const __m512* acc, float* res) {
+    for (int t = 0; t < NT; ++t) {
+        const __m256 lo = _mm512_castps512_ps256(acc[t]), hi = _mm512_extractf32x8_ps(acc[t], 1);
+        const __m256 c = _mm256_permute2f128_ps(lo, hi, 0x20), d = _mm256_permute2f128_ps(lo, hi, 0x31);
+        float sumf = hsum_float_8(_mm256_add_ps(c, d));
+        for (int jb = 2 * np; jb < nb; ++jb) {
+            const float dd = fp16(y[t][jb].d) * etab[x[jb].e];
+            int sumi1 = 0, sumi2 = 0;
+            for (int j = 0; j < 16; ++j) {
+                sumi1 += y[t][jb].qs[j + 0] * kFp4[x[jb].qs[j] & 0xf];
+                sumi2 += y[t][jb].qs[j + 16] * kFp4[x[jb].qs[j] >> 4];
+            }
+            sumf += dd * (sumi1 + sumi2);
+        }
+        res[t] = sumf;
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define STRATA_MX512_INLINE __attribute__((always_inline)) inline
+#else
+#define STRATA_MX512_INLINE inline
+#endif
+
+static int mx512_pf_rows() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_MX512_PF");
+        return e ? std::max(0, std::atoi(e)) : 0;
+    }();
+    return v;
+}
+
+template <int NT>
+STRATA_MX512_INLINE void dot_row_512n2(const BlockMx* x, int nb, int np, const BlockQ8* const* y, const ActPackN2* const* ap,
+                                       const float* etab, const __m512i table, const __m512i m4b, const __m512i ones16, float* res) {
+    __m512 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_ps();
+    dot_slice_512n2<NT>(x, 0, np, ap, etab, table, m4b, ones16, acc);
+    finish_row_512n2<NT>(x, nb, np, y, etab, acc, res);
+}
+
+template <int NT>
+STRATA_MX512_INLINE void dot_row2_512n2(const BlockMx* x0, const BlockMx* x1, int nb, int np, const BlockQ8* const* y,
+                                        const ActPackN2* const* ap, const float* etab, const __m512i table, const __m512i m4b,
+                                        const __m512i ones16, float* res0, float* res1) {
+    __m512 a0[NT], a1[NT];
+    for (int t = 0; t < NT; ++t) { a0[t] = _mm512_setzero_ps(); a1[t] = _mm512_setzero_ps(); }
+    for (int p = 0; p < np; ++p) {
+        const __m256i b0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*) x0[2 * p].qs)),
+                                                   _mm_loadu_si128((const __m128i*) x0[2 * p + 1].qs), 1);
+        const __m512i wu0 = _mm512_shuffle_epi8(table, _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(b0), _mm256_srli_epi16(b0, 4), 1), m4b));
+        const __m512 ev0 = _mm512_mask_broadcastss_ps(_mm512_set1_ps(etab[x0[2 * p].e]), (__mmask16) 0xF0F0u, _mm_load_ss(etab + x0[2 * p + 1].e));
+        const __m256i b1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*) x1[2 * p].qs)),
+                                                   _mm_loadu_si128((const __m128i*) x1[2 * p + 1].qs), 1);
+        const __m512i wu1 = _mm512_shuffle_epi8(table, _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(b1), _mm256_srli_epi16(b1, 4), 1), m4b));
+        const __m512 ev1 = _mm512_mask_broadcastss_ps(_mm512_set1_ps(etab[x1[2 * p].e]), (__mmask16) 0xF0F0u, _mm_load_ss(etab + x1[2 * p + 1].e));
+        for (int t = 0; t < NT; ++t) {
+            const PairN2& pt = ap[t]->p[(size_t) p];
+            const __m512i s0 = _mm512_sub_epi32(_mm512_madd_epi16(_mm512_maddubs_epi16(wu0, pt.q), ones16), pt.corr);
+            const __m512i s1 = _mm512_sub_epi32(_mm512_madd_epi16(_mm512_maddubs_epi16(wu1, pt.q), ones16), pt.corr);
+            a0[t] = _mm512_fmadd_ps(_mm512_mul_ps(pt.d, ev0), _mm512_cvtepi32_ps(s0), a0[t]);
+            a1[t] = _mm512_fmadd_ps(_mm512_mul_ps(pt.d, ev1), _mm512_cvtepi32_ps(s1), a1[t]);
+        }
+    }
+    finish_row_512n2<NT>(x0, nb, np, y, etab, a0, res0);
+    finish_row_512n2<NT>(x1, nb, np, y, etab, a1, res1);
+}
+
+STRATA_MX512_INLINE void pf_mx_rows(const uint8_t* w, size_t row_bytes, int r_pf, int r_end, int count) {
+    for (int k = 0; k < count && r_pf + k < r_end; ++k) {
+        const char* p = (const char*) (w + (size_t) (r_pf + k) * row_bytes);
+        for (size_t o = 0; o < row_bytes; o += 128) _mm_prefetch(p + o, _MM_HINT_T0);
+    }
+}
+
+template <int NT>
+STRATA_MX512_INLINE void mx512n2_block_rows(const uint8_t* w, size_t row_bytes, int nb, int np, const BlockQ8* const* y,
+                                            const ActPackN2* const* ap, const float* etab, const __m512i table,
+                                            const __m512i m4b, const __m512i ones16, int pf, int r_base, int m, int r_lim,
+                                            float (*dst)[NT]) {
+    if constexpr (NT == 3) {
+        int i = 0;
+        for (; i + 1 < m; i += 2) {
+            if (pf > 0) pf_mx_rows(w, row_bytes, r_base + i + 2 * pf, r_lim, 2);
+            dot_row2_512n2<3>((const BlockMx*) (w + (size_t) (r_base + i) * row_bytes),
+                              (const BlockMx*) (w + (size_t) (r_base + i + 1) * row_bytes),
+                              nb, np, y, ap, etab, table, m4b, ones16, dst[i], dst[i + 1]);
+        }
+        for (; i < m; ++i)
+            dot_row_512n2<3>((const BlockMx*) (w + (size_t) (r_base + i) * row_bytes), nb, np, y, ap, etab, table, m4b, ones16, dst[i]);
+        return;
+    }
+    if constexpr (NT >= 4) {
+        constexpr int RB = 8;
+        constexpr int PT = 16;
+        if (np > PT) {
+            alignas(64) __m512 acc[RB][NT];
+            for (int r = 0; r < m; r += RB) {
+                const int mb = (m - r < RB) ? (m - r) : RB;
+                for (int i = 0; i < mb; ++i)
+                    for (int t = 0; t < NT; ++t) acc[i][t] = _mm512_setzero_ps();
+                for (int p0 = 0; p0 < np; p0 += PT) {
+                    const int p1 = (p0 + PT < np) ? (p0 + PT) : np;
+                    for (int i = 0; i < mb; ++i)
+                        dot_slice_512n2<NT>((const BlockMx*) (w + (size_t) (r_base + r + i) * row_bytes), p0, p1, ap, etab,
+                                            table, m4b, ones16, acc[i]);
+                }
+                for (int i = 0; i < mb; ++i)
+                    finish_row_512n2<NT>((const BlockMx*) (w + (size_t) (r_base + r + i) * row_bytes), nb, np, y, etab, acc[i], dst[r + i]);
+            }
+            return;
+        }
+    }
+    for (int i = 0; i < m; ++i) {
+        if (pf > 0) pf_mx_rows(w, row_bytes, r_base + i + pf, r_lim, 1);
+        dot_row_512n2<NT>((const BlockMx*) (w + (size_t) (r_base + i) * row_bytes), nb, np, y, ap, etab, table, m4b, ones16, dst[i]);
+    }
+}
+
+template <int NT>
+void rows_nt512n2(const uint8_t* w, size_t row_bytes, int n, const BlockQ8* const* y, const ActPackN2* const* ap,
+                  float* const* out, int r0, int r1) {
+    const int nb = n / 32, np = nb / 2;
+    const int pf = mx512_pf_rows();
+    const float* etab = e8m0_half_tab();
+    const __m512i table = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kFp4Plus12));
+    const __m512i m4b = _mm512_set1_epi8(0x0f), ones16 = _mm512_set1_epi16(1);
+    constexpr int kChunk = 32;
+    float res[kChunk][NT];
+    for (int rc = r0; rc < r1; rc += kChunk) {
+        const int m = (r1 - rc < kChunk) ? (r1 - rc) : kChunk;
+        mx512n2_block_rows<NT>(w, row_bytes, nb, np, y, ap, etab, table, m4b, ones16, pf, rc, m, r1, res);
+        for (int i = 0; i < m; ++i)
+            for (int t = 0; t < NT; ++t) out[t][rc + i] = res[i][t];
+    }
+}
+
+template <int NT>
+void gu_nt512n2(const uint8_t* gate, const uint8_t* up, size_t gu_row, int n, const BlockQ8* const* y,
+                const ActPackN2* const* ap, float* const* ff, int r0, int r1, float lim) {
+    const int nb = n / 32, np = nb / 2;
+    const int pf = mx512_pf_rows();
+    const float* etab = e8m0_half_tab();
+    const __m512i table = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kFp4Plus12));
+    const __m512i m4b = _mm512_set1_epi8(0x0f), ones16 = _mm512_set1_epi16(1);
+    constexpr int kChunk = 32;
+    float gb[kChunk][NT], ub[kChunk][NT];
+    for (int rc = r0; rc < r1; rc += kChunk) {
+        const int m = (r1 - rc < kChunk) ? (r1 - rc) : kChunk;
+        mx512n2_block_rows<NT>(gate, gu_row, nb, np, y, ap, etab, table, m4b, ones16, pf, rc, m, r1, gb);
+        mx512n2_block_rows<NT>(up, gu_row, nb, np, y, ap, etab, table, m4b, ones16, pf, rc, m, r1, ub);
+        for (int i = 0; i < m; ++i)
+            for (int t = 0; t < NT; ++t) ff[t][rc + i] = apply_glu(gb[i][t], ub[i][t], lim);
+    }
+}
+
+// ---- AVX-512BW multi-token Q2_K x Q8_K (bit-exact against ggml_vec_dot_q2_K_q8_K for every token, nt >= 1)
+struct BlockQ2K {
+    uint8_t scales[16];
+    uint8_t qs[64];
+    uint16_t d;
+    uint16_t dmin;
+};
+struct BlockQ8K {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+static_assert(sizeof(BlockQ2K) == 84 && sizeof(BlockQ8K) == 292, "ggml Q2_K / Q8_K block layouts");
+
+struct alignas(64) Q8KBlk {
+    __m512i q[4];
+    __m256i bsums;
+    float d;
+};
+
+struct Q8KPack {
+    ZBuf<Q8KBlk> b;
+    void build(const BlockQ8K* y, int nb) {
+        b.resize((size_t) nb);
+        for (int i = 0; i < nb; ++i) {
+            const int8_t* qs = y[i].qs;
+            for (int k = 0; k < 4; ++k) {
+                const __m256i lo = _mm256_loadu_si256((const __m256i*) (qs + 32 * k));
+                const __m256i hi = _mm256_loadu_si256((const __m256i*) (qs + 128 + 32 * k));
+                b[(size_t) i].q[k] = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+            }
+            b[(size_t) i].bsums = _mm256_loadu_si256((const __m256i*) y[i].bsums);
+            b[(size_t) i].d = y[i].d;
+        }
+    }
+};
+
+alignas(64) constexpr uint8_t kQ2KShuf[4][64] = {
+    { 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,  2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+      0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,  2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3},
+    { 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,  6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
+      4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,  6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7},
+    { 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,
+      8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11},
+    {12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13, 14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,
+     12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13, 14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15},
+};
+
+template <int NT>
+STRATA_MX512_INLINE void q2k_dot_slice(const BlockQ2K* x, int i0, int i1, const Q8KPack* const* ap, const __m512i m3,
+                                       const __m128i m4, const __m512i sh0, const __m512i sh1, const __m512i sh2,
+                                       const __m512i sh3, __m256* acc) {
+    __m256 a_loc[NT];
+    for (int t = 0; t < NT; ++t) a_loc[t] = acc[t];
+    for (int i = i0; i < i1; ++i) {
+        const float xd = fp16(x[i].d), xdmin = fp16(x[i].dmin);
+        const __m128i ms = _mm_loadu_si128((const __m128i*) x[i].scales);
+        const __m128i sc8 = _mm_and_si128(ms, m4);
+        const __m128i mn8 = _mm_and_si128(_mm_srli_epi16(ms, 4), m4);
+        const __m256i mins = _mm256_cvtepi8_epi16(mn8);
+        const __m256i all_sc = _mm256_cvtepi8_epi16(sc8);
+        const __m256i slo = _mm256_broadcastsi128_si256(_mm256_castsi256_si128(all_sc));
+        const __m256i shi = _mm256_broadcastsi128_si256(_mm256_extracti128_si256(all_sc, 1));
+        const __m512i sc512 = _mm512_inserti64x4(_mm512_castsi256_si512(slo), shi, 1);
+        const __m512i sc0 = _mm512_shuffle_epi8(sc512, sh0);
+        const __m512i sc1 = _mm512_shuffle_epi8(sc512, sh1);
+        const __m512i sc2 = _mm512_shuffle_epi8(sc512, sh2);
+        const __m512i sc3 = _mm512_shuffle_epi8(sc512, sh3);
+        const __m512i qb = _mm512_loadu_si512((const void*) x[i].qs);
+        const __m512i q0 = _mm512_and_si512(qb, m3);
+        const __m512i q1 = _mm512_and_si512(_mm512_srli_epi16(qb, 2), m3);
+        const __m512i q2 = _mm512_and_si512(_mm512_srli_epi16(qb, 4), m3);
+        const __m512i q3 = _mm512_and_si512(_mm512_srli_epi16(qb, 6), m3);
+        for (int t = 0; t < NT; ++t) {
+            const Q8KBlk& yb = ap[t]->b[(size_t) i];
+            const float d = yb.d * xd;
+            const float dmin = -yb.d * xdmin;
+            const __m256i prod = _mm256_madd_epi16(mins, yb.bsums);
+            a_loc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dmin), _mm256_cvtepi32_ps(prod), a_loc[t]);
+            const __m512i p0 = _mm512_madd_epi16(sc0, _mm512_maddubs_epi16(q0, yb.q[0]));
+            const __m512i p1 = _mm512_madd_epi16(sc1, _mm512_maddubs_epi16(q1, yb.q[1]));
+            const __m512i p2 = _mm512_madd_epi16(sc2, _mm512_maddubs_epi16(q2, yb.q[2]));
+            const __m512i p3 = _mm512_madd_epi16(sc3, _mm512_maddubs_epi16(q3, yb.q[3]));
+            const __m512i s512 = _mm512_add_epi32(_mm512_add_epi32(p0, p1), _mm512_add_epi32(p2, p3));
+            const __m256i sumi = _mm256_add_epi32(_mm512_castsi512_si256(s512), _mm512_extracti64x4_epi64(s512, 1));
+            a_loc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), a_loc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) acc[t] = a_loc[t];
+}
+
+template <int NT>
+STRATA_MX512_INLINE void q2k_dot_row(const BlockQ2K* x, int nb, const Q8KPack* const* ap, const __m512i m3, const __m128i m4,
+                                     const __m512i sh0, const __m512i sh1, const __m512i sh2, const __m512i sh3, float* res) {
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    q2k_dot_slice<NT>(x, 0, nb, ap, m3, m4, sh0, sh1, sh2, sh3, acc);
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
+}
+
+template <int NT>
+STRATA_MX512_INLINE void q2k_block_rows(const uint8_t* w, size_t row_bytes, int nb, const Q8KPack* const* ap,
+                                        const __m512i m3, const __m128i m4, const __m512i sh0, const __m512i sh1,
+                                        const __m512i sh2, const __m512i sh3, int r_base, int m, float (*dst)[NT]) {
+    for (int i = 0; i < m; ++i)
+        q2k_dot_row<NT>((const BlockQ2K*) (w + (size_t) (r_base + i) * row_bytes), nb, ap, m3, m4, sh0, sh1, sh2, sh3, dst[i]);
+}
+
+template <int NT>
+void q2k_rows_nt(const uint8_t* w, size_t row_bytes, int n, const Q8KPack* const* ap, float* const* out, int r0, int r1) {
+    const int nb = n / 256;
+    const __m512i m3 = _mm512_set1_epi8(3);
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    const __m512i sh0 = _mm512_load_si512((const void*) kQ2KShuf[0]);
+    const __m512i sh1 = _mm512_load_si512((const void*) kQ2KShuf[1]);
+    const __m512i sh2 = _mm512_load_si512((const void*) kQ2KShuf[2]);
+    const __m512i sh3 = _mm512_load_si512((const void*) kQ2KShuf[3]);
+    constexpr int kChunk = 32;
+    float res[kChunk][NT];
+    for (int rc = r0; rc < r1; rc += kChunk) {
+        const int m = (r1 - rc < kChunk) ? (r1 - rc) : kChunk;
+        q2k_block_rows<NT>(w, row_bytes, nb, ap, m3, m4, sh0, sh1, sh2, sh3, rc, m, res);
+        for (int i = 0; i < m; ++i)
+            for (int t = 0; t < NT; ++t) out[t][rc + i] = res[i][t];
+    }
+}
+
+template <int NT>
+void q2k_gu_nt(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const Q8KPack* const* ap, float* const* ff,
+               int r0, int r1, float lim) {
+    const int nb = n / 256;
+    const __m512i m3 = _mm512_set1_epi8(3);
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    const __m512i sh0 = _mm512_load_si512((const void*) kQ2KShuf[0]);
+    const __m512i sh1 = _mm512_load_si512((const void*) kQ2KShuf[1]);
+    const __m512i sh2 = _mm512_load_si512((const void*) kQ2KShuf[2]);
+    const __m512i sh3 = _mm512_load_si512((const void*) kQ2KShuf[3]);
+    constexpr int kChunk = 32;
+    float gb[kChunk][NT], ub[kChunk][NT];
+    for (int rc = r0; rc < r1; rc += kChunk) {
+        const int m = (r1 - rc < kChunk) ? (r1 - rc) : kChunk;
+        q2k_block_rows<NT>(blob, gu_row, nb, ap, m3, m4, sh0, sh1, sh2, sh3, rc, m, gb);
+        q2k_block_rows<NT>(blob + up_off, gu_row, nb, ap, m3, m4, sh0, sh1, sh2, sh3, rc, m, ub);
+        for (int i = 0; i < m; ++i)
+            for (int t = 0; t < NT; ++t) ff[t][rc + i] = apply_glu(gb[i][t], ub[i][t], lim);
+    }
+}
+
 }  // namespace
 
 void mx512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0,
                 int r1) {
-    static const int ver = [] { const char* v = std::getenv("STRATA_MX512_V"); return v ? std::atoi(v) : 1; }();
+    const int ver = mx512_version();
     const BlockQ8* y[8];
     const int nb = n / 32;
+    if (ver == 2) {
+        thread_local PackCache<ActPackN2, BlockQ8, 32> cache;
+        const ActPackN2* pn2[8];
+        for (int t = 0; t < nt; ++t) y[t] = (const BlockQ8*) act[t];
+        cache.acquire(act, nt, nb, pn2);
+        switch (nt) {
+            case 1: rows_nt512n2<1>(w, row_bytes, n, y, pn2, out, r0, r1); break;
+            case 2: rows_nt512n2<2>(w, row_bytes, n, y, pn2, out, r0, r1); break;
+            case 3: rows_nt512n2<3>(w, row_bytes, n, y, pn2, out, r0, r1); break;
+            case 4: rows_nt512n2<4>(w, row_bytes, n, y, pn2, out, r0, r1); break;
+            case 5: rows_nt512n2<5>(w, row_bytes, n, y, pn2, out, r0, r1); break;
+            case 6: rows_nt512n2<6>(w, row_bytes, n, y, pn2, out, r0, r1); break;
+            case 7: rows_nt512n2<7>(w, row_bytes, n, y, pn2, out, r0, r1); break;
+            default: rows_nt512n2<8>(w, row_bytes, n, y, pn2, out, r0, r1); break;
+        }
+        return;
+    }
     if (ver == 1) {   // the activations in the weights' unpack order (fewer shuffles a block pair)
         thread_local ActPackN pn[8];
         for (int t = 0; t < nt; ++t) {
@@ -261,6 +725,68 @@ void mx512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* ac
         case 6: rows_nt512<6>(w, row_bytes, n, y, packs, out, r0, r1); break;
         case 7: rows_nt512<7>(w, row_bytes, n, y, packs, out, r0, r1); break;
         default: rows_nt512<8>(w, row_bytes, n, y, packs, out, r0, r1); break;
+    }
+}
+
+void mx512_gu_rows(const uint8_t* gate, const uint8_t* up, size_t gu_row, int n, const void* const* act, int nt,
+                   float* const* ff, int r0, int r1, float swiglu_limit) {
+    const BlockQ8* y[8];
+    const int nb = n / 32;
+    thread_local PackCache<ActPackN2, BlockQ8, 32> cache;
+    const ActPackN2* pn2[8];
+    for (int t = 0; t < nt; ++t) y[t] = (const BlockQ8*) act[t];
+    cache.acquire(act, nt, nb, pn2);
+    switch (nt) {
+        case 1: gu_nt512n2<1>(gate, up, gu_row, n, y, pn2, ff, r0, r1, swiglu_limit); break;
+        case 2: gu_nt512n2<2>(gate, up, gu_row, n, y, pn2, ff, r0, r1, swiglu_limit); break;
+        case 3: gu_nt512n2<3>(gate, up, gu_row, n, y, pn2, ff, r0, r1, swiglu_limit); break;
+        case 4: gu_nt512n2<4>(gate, up, gu_row, n, y, pn2, ff, r0, r1, swiglu_limit); break;
+        case 5: gu_nt512n2<5>(gate, up, gu_row, n, y, pn2, ff, r0, r1, swiglu_limit); break;
+        case 6: gu_nt512n2<6>(gate, up, gu_row, n, y, pn2, ff, r0, r1, swiglu_limit); break;
+        case 7: gu_nt512n2<7>(gate, up, gu_row, n, y, pn2, ff, r0, r1, swiglu_limit); break;
+        default: gu_nt512n2<8>(gate, up, gu_row, n, y, pn2, ff, r0, r1, swiglu_limit); break;
+    }
+}
+
+void q2k512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                 int r0, int r1) {
+    const int nb = n / 256;
+    thread_local PackCache<Q8KPack, BlockQ8K, 32> cache;
+    const Q8KPack* packs[8];
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int m = nt - t0 < 8 ? nt - t0 : 8;
+        cache.acquire(act + t0, m, nb, packs);
+        switch (m) {
+            case 1: q2k_rows_nt<1>(w, row_bytes, n, packs, out + t0, r0, r1); break;
+            case 2: q2k_rows_nt<2>(w, row_bytes, n, packs, out + t0, r0, r1); break;
+            case 3: q2k_rows_nt<3>(w, row_bytes, n, packs, out + t0, r0, r1); break;
+            case 4: q2k_rows_nt<4>(w, row_bytes, n, packs, out + t0, r0, r1); break;
+            case 5: q2k_rows_nt<5>(w, row_bytes, n, packs, out + t0, r0, r1); break;
+            case 6: q2k_rows_nt<6>(w, row_bytes, n, packs, out + t0, r0, r1); break;
+            case 7: q2k_rows_nt<7>(w, row_bytes, n, packs, out + t0, r0, r1); break;
+            default: q2k_rows_nt<8>(w, row_bytes, n, packs, out + t0, r0, r1); break;
+        }
+    }
+}
+
+void q2k512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                    float* const* ff, int r0, int r1, float swiglu_limit) {
+    const int nb = n / 256;
+    thread_local PackCache<Q8KPack, BlockQ8K, 32> cache;
+    const Q8KPack* packs[8];
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int m = nt - t0 < 8 ? nt - t0 : 8;
+        cache.acquire(act + t0, m, nb, packs);
+        switch (m) {
+            case 1: q2k_gu_nt<1>(blob, gu_row, up_off, n, packs, ff + t0, r0, r1, swiglu_limit); break;
+            case 2: q2k_gu_nt<2>(blob, gu_row, up_off, n, packs, ff + t0, r0, r1, swiglu_limit); break;
+            case 3: q2k_gu_nt<3>(blob, gu_row, up_off, n, packs, ff + t0, r0, r1, swiglu_limit); break;
+            case 4: q2k_gu_nt<4>(blob, gu_row, up_off, n, packs, ff + t0, r0, r1, swiglu_limit); break;
+            case 5: q2k_gu_nt<5>(blob, gu_row, up_off, n, packs, ff + t0, r0, r1, swiglu_limit); break;
+            case 6: q2k_gu_nt<6>(blob, gu_row, up_off, n, packs, ff + t0, r0, r1, swiglu_limit); break;
+            case 7: q2k_gu_nt<7>(blob, gu_row, up_off, n, packs, ff + t0, r0, r1, swiglu_limit); break;
+            default: q2k_gu_nt<8>(blob, gu_row, up_off, n, packs, ff + t0, r0, r1, swiglu_limit); break;
+        }
     }
 }
 

@@ -623,6 +623,107 @@ void test_strong_mark() {
     }
 }
 
+/// dsv4_route_publish with m_strong != nullptr (STRONG=true) against m_strong == nullptr (default) and a CPU reference
+/// for m_strong: ids, weights, m_ids, m_x and m_seq must match bitwise, and m_strong must mark every penalized pick and
+/// every unpenalized pick whose score exceeds the best unpicked unpenalized expert by more than strong_margin (and 1 when
+/// pen == nullptr or hash_ids != nullptr).
+void test_route_publish_strong() {
+    auto ref_strong = [](const std::vector<float>& lg, const std::vector<float>* bias, const std::vector<float>* pen,
+                         int E, int k, int T, float margin) {
+        std::vector<uint8_t> out((size_t) T * k, 1u);
+        if (!pen) return out;
+        std::vector<float> sw((size_t) E);
+        std::vector<int> ord((size_t) E);
+        for (int t = 0; t < T; ++t) {
+            for (int e = 0; e < E; ++e) {
+                const float x = lg[(size_t) t * E + e];
+                const float wt = std::sqrt(x > 20.0f ? x : log1pf(expf(x)));
+                sw[(size_t) e] = (bias ? wt + (*bias)[(size_t) e] : wt) - (*pen)[(size_t) e];
+            }
+            std::iota(ord.begin(), ord.end(), 0);
+            std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return sw[(size_t) a] > sw[(size_t) b]; });
+            float r7 = -INFINITY;
+            for (int j = k; j < E; ++j) {
+                const int e = ord[(size_t) j];
+                if ((*pen)[(size_t) e] <= 0.0f && sw[(size_t) e] > r7) r7 = sw[(size_t) e];
+            }
+            for (int j = 0; j < k; ++j) {
+                const int e = ord[(size_t) j];
+                out[(size_t) t * k + j] = ((*pen)[(size_t) e] > 0.0f || (sw[(size_t) e] - r7 > margin)) ? 1u : 0u;
+            }
+        }
+        return out;
+    };
+    struct Case { int E, k, T; };
+    for (const Case& c : std::vector<Case>{{256, 6, 1}, {384, 6, 5}, {1000, 8, 4}}) {
+        const int n_x = c.T * 640;
+        const float margin = 0.25f, scale = 1.5f;
+        const auto lg = randn((size_t) c.T * c.E, 1.5f);
+        const auto bias = randn((size_t) c.E, 0.1f);
+        const auto x = randn((size_t) n_x, 1.0f);
+        std::vector<float> pen((size_t) c.E, 0.0f);
+        std::uniform_int_distribution<int> coin(0, 1);
+        for (int e = 0; e < c.E; ++e) pen[(size_t) e] = coin(rng) ? 0.35f : 0.0f;
+        std::vector<int32_t> hash_ids((size_t) c.T * c.k);
+        for (int t = 0; t < c.T; ++t)
+            for (int j = 0; j < c.k; ++j) hash_ids[(size_t) t * c.k + j] = (t * 17 + j * 13) % c.E;
+        Dev<float> dl(lg), db(bias), dp(pen), dx(x);
+        Dev<int32_t> dhash(hash_ids);
+        for (int mode = 0; mode < 3; ++mode) {   // 0: pen, 1: no pen, 2: hash_ids
+            const float* pen_p = mode == 0 ? dp.p : nullptr;
+            const int32_t* hash_p = mode == 2 ? dhash.p : nullptr;
+            Dev<int32_t> ids0((size_t) c.T * c.k), ids1((size_t) c.T * c.k);
+            Dev<float> w0((size_t) c.T * c.k), w1((size_t) c.T * c.k);
+            Dev<uint32_t> cnt0(std::vector<uint32_t>{7u}), cnt1(std::vector<uint32_t>{7u});
+            int32_t *mids0 = nullptr, *mids1 = nullptr;
+            float *mx0 = nullptr, *mx1 = nullptr;
+            uint32_t *mseq0 = nullptr, *mseq1 = nullptr;
+            uint8_t* mstr = nullptr;
+            CK(cudaHostAlloc((void**) &mids0, (size_t) c.T * c.k * 4, cudaHostAllocMapped | cudaHostAllocPortable));
+            CK(cudaHostAlloc((void**) &mids1, (size_t) c.T * c.k * 4, cudaHostAllocMapped | cudaHostAllocPortable));
+            CK(cudaHostAlloc((void**) &mx0, (size_t) n_x * 4, cudaHostAllocMapped | cudaHostAllocPortable));
+            CK(cudaHostAlloc((void**) &mx1, (size_t) n_x * 4, cudaHostAllocMapped | cudaHostAllocPortable));
+            CK(cudaHostAlloc((void**) &mseq0, 4, cudaHostAllocMapped | cudaHostAllocPortable));
+            CK(cudaHostAlloc((void**) &mseq1, 4, cudaHostAllocMapped | cudaHostAllocPortable));
+            CK(cudaHostAlloc((void**) &mstr, (size_t) c.T * c.k, cudaHostAllocMapped | cudaHostAllocPortable));
+            std::memset(mstr, 0xA5, (size_t) c.T * c.k);
+            *mseq0 = 0;
+            *mseq1 = 0;
+            const bool ok0 = g::dsv4_route_publish(dl.p, db.p, hash_p, c.E, c.k, scale, ids0.p, w0.p, c.T, nullptr, pen_p,
+                                                   true, dx.p, n_x, mids0, mx0, mseq0, cnt0.p, nullptr, 0.0f);
+            const bool ok1 = g::dsv4_route_publish(dl.p, db.p, hash_p, c.E, c.k, scale, ids1.p, w1.p, c.T, nullptr, pen_p,
+                                                   true, dx.p, n_x, mids1, mx1, mseq1, cnt1.p, mstr, margin);
+            CK(cudaDeviceSynchronize());
+            const auto hi0 = ids0.down(), hi1 = ids1.down();
+            const auto hw0 = w0.down(), hw1 = w1.down();
+            const bool payload_eq = ok0 && ok1 && *mseq0 == 8u && *mseq1 == 8u &&
+                                    std::memcmp(hi0.data(), hi1.data(), hi0.size() * 4) == 0 &&
+                                    std::memcmp(hw0.data(), hw1.data(), hw0.size() * 4) == 0 &&
+                                    std::memcmp(mids0, mids1, hi0.size() * 4) == 0 &&
+                                    std::memcmp(mx0, mx1, (size_t) n_x * 4) == 0;
+            const auto want = mode == 0 ? ref_strong(lg, &bias, &pen, c.E, c.k, c.T, margin)
+                                        : std::vector<uint8_t>((size_t) c.T * c.k, 1u);
+            const bool str_eq = std::memcmp(mstr, want.data(), want.size()) == 0;
+            char name[160];
+            const char* mname = mode == 0 ? "pen" : (mode == 1 ? "no pen" : "hash");
+            snprintf(name, sizeof name, "dsv4_route_publish STRONG (E %d, k %d, T %d, %s)", c.E, c.k, c.T, mname);
+            report_bool(name, payload_eq && str_eq);
+            if (mode == 0) {
+                const auto bad = ref_strong(lg, &bias, &pen, c.E, c.k, c.T, 100.0f);
+                snprintf(name, sizeof name, "dsv4_route_publish STRONG (E %d, T %d) vs huge margin", c.E, c.T);
+                report_bool_neg(name, std::memcmp(mstr, bad.data(), bad.size()) == 0);
+            }
+            CK(cudaFreeHost(mids0));
+            CK(cudaFreeHost(mids1));
+            CK(cudaFreeHost(mx0));
+            CK(cudaFreeHost(mx1));
+            CK(cudaFreeHost(mseq0));
+            CK(cudaFreeHost(mseq1));
+            CK(cudaFreeHost(mstr));
+        }
+    }
+}
+
 // ------------------------------------------------------------------ 4. V4's kernels at V4.1's ratios
 
 void test_rope_shift() {
@@ -1388,10 +1489,16 @@ int main() {
         printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (const char* only = std::getenv("DSV41_PARITY_ONLY"); only && std::string(only) == "route_publish_strong") {
+        test_route_publish_strong();
+        printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
+        return g_fail ? 1 : 0;
+    }
     test_fake_quants();
     test_compressor();
     test_candidates();
     test_strong_mark();
+    test_route_publish_strong();
     test_rope_shift();
     test_indexer();
     test_attention();

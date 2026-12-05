@@ -17,6 +17,13 @@ void kq256_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_
 void kq256_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                 float* const* out, int r0, int r1);
 
+/// AVX-512BW multi-token Q2_K (type 10) against Q8_K activations, bit-exact against ggml_vec_dot_q2_K_q8_K for every
+/// token (mx_avx512.cpp; opt-in STRATA_Q2K_MT=1).  Callers gate on cpu_avx512bw_ok().
+void q2k512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                 int r0, int r1);
+void q2k512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                    float* const* ff, int r0, int r1, float swiglu_limit);
+
 /// out[r] = w_r . x for BF16 rows (bits), fp32 x: the routing-aware prefetch's router (an estimate only).
 void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float* out);
 /// The same for `nt` <= 8 tokens (x: nt rows of cols, cols % 8 == 0), out[t * rows + r].

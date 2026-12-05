@@ -246,7 +246,7 @@ bool Stage::mtp_catchup(int T, const int32_t* toks, const float* h_src, int64_t 
         int nd = (int) m.dsp->block;
         if (rows_env > 0) nd = std::min(nd, rows_env);
         else if (rows_env < 0 && m.spec_cap > 1) nd = std::min(nd, (m.req_cap > 1 ? std::min(m.req_cap, m.spec_cap) : m.spec_cap) - 1);
-        if (!dspark_inject(T, pos0, err) || !dspark_draft(toks[T - 1], pos0 + T, nd, err)) return false;
+        if (!dspark_inject(T, pos0, err, true) || !dspark_draft(toks[T - 1], pos0 + T, nd, err)) return false;
         tok = dsp_n > 0 ? dsp_tok[0] : 0;
         prob = dsp_n > 0 ? dsp_prob[0] : 0.0f;
         return true;

@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
     const int draws = argc > 1 ? std::atoi(argv[1]) : 20;
     std::mt19937 rng(20261030);
     std::normal_distribution<float> nd(0.f, 1.f);
-    const int shapes[][2] = {{5120, 384}, {5120, 512}, {512, 128}, {1280, 4096}, {5120, 32}};
+    const int shapes[][2] = {{5120, 384}, {5120, 512}, {512, 128}, {1280, 4096}, {5120, 32}, {5120, 2048}, {640, 1024}};
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
     long cases = 0, bad = 0;
@@ -94,7 +94,8 @@ int main(int argc, char** argv) {
         cudaFree(dwb), cudaFree(dwf), cudaFree(dwide), cudaFree(dx), cudaFree(dy0), cudaFree(dy1);
     }
     const char* pre = std::getenv("STRATA_DSV41_PRELOAD");
-    std::printf("%s: %ld of %ld cases byte for byte (STRATA_DSV41_PRELOAD=%s)\n", bad ? "FAIL" : "PASS", cases - bad, cases,
-                pre ? pre : "unset");
+    const char* so = std::getenv("STRATA_DSV41_SPEC_OPT");
+    std::printf("%s: %ld of %ld cases byte for byte (STRATA_DSV41_PRELOAD=%s STRATA_DSV41_SPEC_OPT=%s)\n",
+                bad ? "FAIL" : "PASS", cases - bad, cases, pre ? pre : "unset", so ? so : "unset");
     return bad ? 1 : 0;
 }

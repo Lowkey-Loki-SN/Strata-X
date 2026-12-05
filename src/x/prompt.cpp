@@ -137,6 +137,7 @@ struct Stream {
     /// route is dropped once its read has landed (counted as unused)
     bool spec = false;
     bool one_piece = false;      ///< moex: the call is this one chunk (Stage::one_piece)
+    bool no_evict = false;       ///< image-dominant stream: do not evict cached text experts or bump strong_tick
     /// moex (DSV41_PLAN §59 P15), STRATA_DSV41_FIRST_AHEAD=N (opt-in; N tokens and up, 2048 if 1): the stream's first layer read
     /// ahead of its routing as `spec` reads each next one - the drive is otherwise idle from the stream's start (on GPU 1: the
     /// hand-off from GPU 0) to its first layer's routing; such a chunk routes nearly every expert, the others are dropped
@@ -158,6 +159,8 @@ struct Stream {
     /// that chunk's ids and weights from the pass, which moe_prompt takes in place of routing again (the stream holds what
     /// they route)
     bool lm_gate = false;
+    bool ram_ahead = false;      ///< opt-in STRATA_DSV41_RAM_AHEAD=N: pre-copy RAM-cached experts of the next layer into ring while waiting for routing (0 SSD reads)
+    std::atomic<size_t> ram_pre_k{0};   ///< highest seq idx RAM_AHEAD has begun pre-copying (PROMPT_CPU_SHARE keeps < ram_pre_k on GPU)
     const int32_t* pre_ids = nullptr;
     const float* pre_wts = nullptr;
     /// moex (DSV41_PLAN §33): the ring's records from the call's earlier chunks (Stage::ring_have) - the issuer skips those
@@ -251,6 +254,12 @@ size_t Stage::tail_rows_bytes(const Engine::Impl& m, int rows) {
                             lm_cand_row(m)) + 4 * 256;
 }
 
+size_t Stage::tail_dsp_bytes() const {
+    if (!m.dsp || !last) return 0;
+    const size_t b = (size_t) dsp_rows * m.dsp->tl.size() * (size_t) hp.n_embd * sizeof(float);
+    return (b + 255) & ~(size_t) 255;
+}
+
 uint8_t* Stage::lend_top(size_t need, int64_t cap, bool& failed, std::string& err) {
     failed = false;
     int64_t k_lend = (int64_t) ((need + m.slot_bytes - 1) / m.slot_bytes);
@@ -262,6 +271,42 @@ uint8_t* Stage::lend_top(size_t need, int64_t cap, bool& failed, std::string& er
     if (k_lend > cap) return nullptr;
     lent = k_lend;
     lent_keys.assign((size_t) lent, -1);
+    const bool use_lend_buf = m.lend_buf_on() && m.rio && m.rio->keep_on && !ubounce.empty();
+    if (use_lend_buf) {
+        uint64_t lbytes = 0;
+        size_t used = 0, peak = 0;
+        {
+            std::lock_guard<std::mutex> lk(m.lend_mu);
+            for (int64_t i = 0; i < lent; ++i) {
+                const int32_t key = m.owner[(size_t) (slot_base + n_slots - lent + i)];
+                if (key >= 0 && m.on_ssd(key) && !m.lend_where.count(key)) lbytes += L[(size_t) (key / hp.n_expert)].fmt.bytes;
+            }
+            used = m.lend_buf_used;
+            peak = m.lend_buf_peak;
+        }
+        // Count newly faulted bytes above lend_buf_peak across all stages (pages already faulted stay resident across turns)
+        const uint64_t need_total = std::min<uint64_t>(used + lbytes, m.lend_buf_max_bytes());
+        const uint64_t extra_b = need_total > peak ? need_total - peak : 0;
+        if (extra_b > 0) m.elastic_ensure_room(extra_b, false);
+    }
+    struct LendCopy {
+        int b;
+        int64_t key;
+        uint8_t* dst;
+        size_t bytes;
+    };
+    std::deque<LendCopy> lend_q;
+    std::vector<int64_t> acquired_lend_keys;
+    auto drain_one = [&] {
+        const LendCopy lc = lend_q.front();
+        lend_q.pop_front();
+        if (cudaEventSynchronize(ubounce_ev[lc.b]) != cudaSuccess) {
+            cudaGetLastError();
+            failed = true;
+            return;
+        }
+        std::memcpy(lc.dst, ubounce[lc.b], lc.bytes);
+    };
     bool to_cache = false;   // STRATA_DSV41_PROMPT_KEEP: lent experts' records copied into the SSD cache (below)
     for (int64_t i = 0; i < lent; ++i) {
         const int64_t slot = slot_base + n_slots - lent + i;
@@ -271,17 +316,54 @@ uint8_t* Stage::lend_top(size_t need, int64_t cap, bool& failed, std::string& er
         if (key >= 0 && m.rio && m.rio->keep_on) {   // STRATA_DSV41_PROMPT_KEEP: its refill reads it again - keep it
             if (m.lent_key.empty()) m.lent_key.assign((size_t) m.n_xl * hp.n_expert, 0);
             m.lent_key[(size_t) key] = 1;
-            // ... and while the slot still holds it, its record copied into an SSD cache slot: the prompt streams it from
-            // RAM and the refill takes it from there (both read it from the SSD: ~956 records at 8K tokens, ~5 s each way)
-            if (m.on_ssd(key))
-                if (const int ci = m.prompt_keep_take(key); ci >= 0) {
-                    cudaMemcpyAsync(m.rio->cs[(size_t) ci].p, m.slot_ptr((int32_t) slot), L[(size_t) (key / hp.n_expert)].fmt.bytes,
-                                    cudaMemcpyDeviceToHost, s);
-                    to_cache = true;
+            // ... and while the slot still holds it, its record copied into the dedicated lend buffer (STRATA_DSV41_LEND_BUF=1,
+            // avoiding SSD cache evictions) or an SSD cache slot: the prompt streams it from RAM and the refill takes it from there
+            if (m.on_ssd(key)) {
+                const size_t bytes = L[(size_t) (key / hp.n_expert)].fmt.bytes;
+                if (m.lend_persist_on() && m.prompt_keep_has_pinned(key)) {
+                    // Already held in a pinned Tier-2a slot (now ppin'd for this prompt + refill): skip D2H copy
+                } else {
+                    bool need_copy = false;
+                    uint8_t* ldst = use_lend_buf ? m.lend_buf_acquire(key, bytes, need_copy) : nullptr;
+                    if (use_lend_buf && ldst) {
+                        if (need_copy) {
+                            acquired_lend_keys.push_back(key);
+                            if (lend_q.size() >= ubounce.size()) drain_one();
+                            const int b = ubounce_next;
+                            ubounce_next = (b + 1) % (int) ubounce.size();
+                            if (cudaEventQuery(ubounce_ev[b]) != cudaSuccess) {
+                                cudaGetLastError();
+                                if (cudaEventSynchronize(ubounce_ev[b]) != cudaSuccess) {
+                                    cudaGetLastError();
+                                    failed = true;
+                                }
+                            }
+                            if (!failed) {
+                                if (cudaMemcpyAsync(ubounce[b], m.slot_ptr((int32_t) slot), bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+                                    cudaEventRecord(ubounce_ev[b], s) != cudaSuccess) {
+                                    cudaGetLastError();
+                                    failed = true;
+                                } else {
+                                    lend_q.push_back({b, key, ldst, bytes});
+                                }
+                            }
+                        }
+                    } else if (const int ci = m.prompt_keep_take(key); ci >= 0) {
+                        cudaMemcpyAsync(m.rio->cs[(size_t) ci].p, m.slot_ptr((int32_t) slot), bytes, cudaMemcpyDeviceToHost, s);
+                        to_cache = true;
+                    }
                 }
+            }
         }
         m.res_dirty = true;
         m.owner[(size_t) slot] = -1;
+    }
+    while (!lend_q.empty()) drain_one();
+    if (failed) {
+        if (to_cache) cudaStreamSynchronize(s);   // let earlier cache-slot copies finish before returning
+        if (!acquired_lend_keys.empty()) m.lend_buf_erase(acquired_lend_keys);
+        m.fail(err, "copying the lent experts to the lend buffer failed");
+        return nullptr;
     }
     if (to_cache && cudaStreamSynchronize(s) != cudaSuccess) {   // the copies out land before the slots become buffers
         failed = true;
@@ -315,12 +397,17 @@ bool Stage::lend(int rows, int sub, int ring_slots, std::string& err) {
     ring_kept_l = -1;
     keep_stride = 0;
     if (tail_batch && tail_cap > 0) {
+        const size_t need0 = need;
         const int tr = (int) m.replay_tail;
         const size_t runner = prompt_bytes(m, tr, std::min(sub, tr), (int) hp.n_expert, last, this->di, 0, cand_rows()) + 256;
         const size_t full = (run_state_bytes() + 255) & ~(size_t) 255;
+        const size_t dsp_b = tail_dsp_bytes();
+        const size_t tail_meta = (size_t) tail_snap_cap * full + tail_rows_bytes(m, tail_rows_cap) +
+                                 (size_t) tail_cap * (4 * 256 + (dsp_b ? 256 + dsp_b : 0));
         const size_t chunk_part = (std::max(need, runner) + 255) & ~(size_t) 255;   // (the pieces' buffers 256-aligned)
-        const size_t with = chunk_part + (size_t) tail_snap_cap * full + tail_rows_bytes(m, tail_rows_cap) + (size_t) tail_cap * 4 * 256;
-        if (n_slots > 0 && m.slot_bytes > 0 && lend_bytes(lendable()) >= with) {
+        const size_t with = chunk_part + tail_meta;
+        const size_t tail_room = (n_slots > 0 && m.slot_bytes > 0) ? lend_bytes(lendable()) : 0;
+        if (tail_room >= with) {
             tail_chunk_bytes = chunk_part;
             need = with;
         } else {
@@ -338,8 +425,8 @@ bool Stage::lend(int rows, int sub, int ring_slots, std::string& err) {
             const size_t need_k = prompt_bytes(m, rows, sub, (int) hp.n_expert, last, this->di, b, cand_rows()) +
                                   (size_t) n_snap * (snap_bytes + 256);
             const size_t chunk_k = (std::max(need_k, runner) + 255) & ~(size_t) 255;
-            const size_t with_k = chunk_k + (size_t) tail_snap_cap * full + tail_rows_bytes(m, tail_rows_cap) + (size_t) tail_cap * 4 * 256;
-            const size_t room = lend_bytes(lendable());
+            const size_t with_k = chunk_k + tail_meta;
+            const size_t room = tail_room;
             if (b > 0 && room >= with_k) {
                 keep_stride = b;
                 ring_slots = (int) hp.n_expert;
@@ -349,6 +436,12 @@ bool Stage::lend(int rows, int sub, int ring_slots, std::string& err) {
             fprintf(stderr, "strata-x: GPU %d: the call's ring %s layer %lld's records (%lld x %.2f MiB, the loan %.2f of %.2f GiB; "
                             "STRATA_DSV41_RING_KEEP)\n", dev, keep_stride ? "keeps" : "has no room to keep", (long long) lb,
                     (long long) hp.n_expert, b / 1048576.0, with_k / 1073741824.0, room / 1073741824.0);
+        }
+        // A single-tail deferral is only worthwhile when RING_KEEP actually fit (to keep layer 20 in the ring across chunks)
+        if (tail_batch && tail_cap == 1 && keep_stride == 0) {
+            tail_batch = false;
+            tail_chunk_bytes = 0;
+            need = need0;
         }
     }
     uint8_t* base = nullptr;
@@ -495,16 +588,46 @@ void Stage::refill_issue() {
             cudaMemcpyAsync(m.slot_ptr(slot), m.src(key).g, l.fmt.bytes, cudaMemcpyHostToDevice, s);
             m.owner[(size_t) slot] = key;
             m.resident[(size_t) key] = slot;
-        } else if (int cs = refill_async && m.rio && m.on_ssd(key) && m.khash_ok[(size_t) key] ? m.ssd_hold(key) : -1; cs >= 0) {
-            // moex (DSV41_PLAN §45): queued from its held SSD cache slot like a RAM copy - fill_slot synced the stream before and
-            // after each one, so a GPU's refills ran one at a time and GPU 1's waited for GPU 0's (3,402 after an 84K read)
-            cudaMemcpyAsync(m.slot_ptr(slot), m.rio->cs[(size_t) cs].p, l.fmt.bytes, cudaMemcpyHostToDevice, s);
-            m.owner[(size_t) slot] = key;
-            m.resident[(size_t) key] = slot;
-            ++m.rio->fill_cached;
-            refill_held.push_back(cs);
         } else {
-            m.fill_slot(slot, il, e, err);
+            bool from_lend = false;
+            if (m.lend_buf_on() && m.khash_ok[(size_t) key] && !ubounce.empty() && m.lend_buf_ptr(key) != nullptr) {
+                const int b = ubounce_next;
+                cudaEventSynchronize(ubounce_ev[b]);
+                if (m.lend_buf_copy(key, ubounce[b], l.fmt.bytes)) {
+                    ubounce_next = (b + 1) % (int) ubounce.size();
+                    cudaMemcpyAsync(m.slot_ptr(slot), ubounce[b], l.fmt.bytes, cudaMemcpyHostToDevice, s);
+                    cudaEventRecord(ubounce_ev[b], s);
+                    m.owner[(size_t) slot] = key;
+                    m.resident[(size_t) key] = slot;
+                    m.res_dirty = true;
+                    ++m.rio->fill_cached;
+                    from_lend = true;
+                }
+            }
+            if (from_lend) {
+            } else if (int cs = refill_async && m.rio && m.on_ssd(key) && m.khash_ok[(size_t) key] ? m.ssd_hold(key) : -1; cs >= 0) {
+                // moex (DSV41_PLAN §45): queued from its held SSD cache slot like a RAM copy - fill_slot synced the stream before and
+                // after each one, so a GPU's refills ran one at a time and GPU 1's waited for GPU 0's (3,402 after an 84K read)
+                const auto& slc = m.rio->cs[(size_t) cs];
+                if (slc.unpinned && !ubounce.empty()) {
+                    const int b = ubounce_next;
+                    ubounce_next = (b + 1) % (int) ubounce.size();
+                    cudaEventSynchronize(ubounce_ev[b]);
+                    std::memcpy(ubounce[b], slc.p, l.fmt.bytes);
+                    cudaMemcpyAsync(m.slot_ptr(slot), ubounce[b], l.fmt.bytes, cudaMemcpyHostToDevice, s);
+                    cudaEventRecord(ubounce_ev[b], s);
+                } else {
+                    cudaMemcpyAsync(m.slot_ptr(slot), slc.p, l.fmt.bytes, cudaMemcpyHostToDevice, s);
+                }
+                m.owner[(size_t) slot] = key;
+                m.resident[(size_t) key] = slot;
+                m.res_dirty = true;
+                ++m.rio->fill_cached;
+                refill_held.push_back(cs);
+            } else {
+                std::lock_guard<std::mutex> flk(m.fill_slot_mu);
+                m.fill_slot(slot, il, e, err);
+            }
         }
         refilled.push_back({slot, key});
     }
@@ -542,8 +665,24 @@ struct Prefetch {
         int b;   ///< its bounce slot; -1 - s: SSD cache slot s (STRATA_DSV41_PROMPT_KEEP)
         dsv41::ExpertIo::Handle h;
     };
+    struct GuessSlot {
+        int b;   ///< bounce slot held by STRATA_DSV41_LM_GUESS for layer lm_gl
+        dsv41::ExpertIo::Handle h;
+    };
     std::deque<P> q;
     size_t next = 0;   ///< the next stream entry to look at
+    int lm_gl = -1;                              ///< layer whose LM_GUESS candidate list is loaded
+    int lm_done_l = -1;                          ///< last layer whose LM_GUESS finish pass ran
+    std::vector<int> lm_cand;                    ///< uncached top-profile SSD experts of lm_gl
+    size_t lm_cand_pos = 0;                      ///< next candidate index in lm_cand
+    std::vector<int> lm_e;                       ///< experts submitted by LM_GUESS for lm_gl (for hit-rate stats)
+    std::unordered_map<int, GuessSlot> lm_b;     ///< bounce-slot reads in flight / landed for lm_gl
+    std::vector<uint8_t> bounce_held;            ///< [b]: 1 while owned by pf.q or lm_b (never reused while in flight)
+    dsv41::ExpertIo::Handle lm_inflight_h;       ///< latest LM_GUESS handle (at most 1 in flight at a time)
+    std::chrono::steady_clock::time_point lm_last_sub{};
+    double lm_gate_ms = 2000.0;                  ///< EMA of recent WINDOW_GATE routing waits (ms)
+    bool lm_gate_ema = false;
+    int64_t lm_read = 0, lm_used = 0;
     size_t bounces() const {   // the reads in q into bounce slots (the others land in SSD cache slots)
         size_t k = 0;
         for (const P& x : q) k += x.b >= 0;
@@ -552,9 +691,52 @@ struct Prefetch {
     bool idle() const {   // none of its reads in flight: the drive has no work of this stage's (the idle stats)
         for (const P& x : q)
             if (x.h && !x.h->done.load(std::memory_order_acquire)) return false;
+        if (lm_inflight_h && !lm_inflight_h->done.load(std::memory_order_acquire)) return false;
         return true;
     }
 };
+
+/// Pick the next free bounce slot not owned by pf.q or lm_b; returns -1 when !block and no slot is immediately free,
+/// or if every slot is currently held.
+int take_free_bounce(Stage& g, Prefetch& pf, bool block) {
+    const int nb = (int) g.rbounce.size();
+    if (nb <= 0) return -1;
+    if (pf.bounce_held.size() != (size_t) nb) pf.bounce_held.assign((size_t) nb, 0);
+    // Prefer an unheld slot whose previous H2D copy has already completed.
+    for (int k = 0; k < nb; ++k) {
+        const int b = (g.rbounce_next + k) % nb;
+        if (pf.bounce_held[(size_t) b]) continue;
+        if (cudaEventQuery(g.rbounce_ev[b]) == cudaSuccess) {
+            g.rbounce_next = (b + 1) % nb;
+            return b;
+        }
+        cudaGetLastError();
+    }
+    if (!block) return -1;
+    for (int k = 0; k < nb; ++k) {
+        const int b = (g.rbounce_next + k) % nb;
+        if (pf.bounce_held[(size_t) b]) continue;
+        g.rbounce_next = (b + 1) % nb;
+        return b;
+    }
+    return -1;
+}
+
+/// Acquire a bounce slot for an on-the-spot sync/retry read; if all slots are held, release an unused LM_GUESS slot first.
+int acquire_sync_bounce(Stage& g, Prefetch& pf, int cur_l, int cur_e) {
+    int b = take_free_bounce(g, pf, true);
+    if (b >= 0 || pf.lm_b.empty() || !g.m.rio) return b;
+    for (auto it = pf.lm_b.begin(); it != pf.lm_b.end(); ++it) {
+        if (cur_l == pf.lm_gl && it->first == cur_e) continue;
+        g.m.rio->io->cancel(it->second.h);
+        g.m.rio->io->wait(it->second.h);
+        const int fb = it->second.b;
+        if (fb >= 0 && (size_t) fb < pf.bounce_held.size()) pf.bounce_held[(size_t) fb] = 0;
+        pf.lm_b.erase(it);
+        return take_free_bounce(g, pf, true);
+    }
+    return -1;
+}
 
 /// the issuer's wait `what` (a spin's one turn) added to `acc` when none of the stage's reads is in flight meanwhile
 template <class F> void idle_turn(Stage& g, const Prefetch& pf, std::atomic<int64_t> Engine::Impl::RecordIo::*acc, F&& what) {
@@ -574,8 +756,15 @@ template <class F> void idle_turn(Stage& g, const Prefetch& pf, std::atomic<int6
 /// the spot)
 void drop_before(Stage& g, Prefetch& pf, size_t end) {
     while (!pf.q.empty() && pf.q.front().idx < end) {
+        const int b = pf.q.front().b;
         g.m.rio->io->wait(pf.q.front().h);
         pf.q.pop_front();
+        if (b < 0) {
+            const int ci = -1 - b;
+            if (g.m.rio->cs[(size_t) ci].unpinned) g.m.ssd_release(ci);
+        } else if ((size_t) b < pf.bounce_held.size()) {
+            pf.bounce_held[(size_t) b] = 0;
+        }
         g.m.rio->prompt_orphan.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -610,8 +799,22 @@ void gate_publish(Stream& str, int64_t il, const std::vector<int32_t>& cnt, int 
     str.routed_upto.store(il, std::memory_order_release);
 }
 
+static void h2d_unpinned(Stage& g, uint8_t* dst, const uint8_t* src_p, size_t bytes) {
+    if (!g.ubounce.empty()) {
+        const int b = g.ubounce_next;
+        g.ubounce_next = (b + 1) % (int) g.ubounce.size();
+        cudaEventSynchronize(g.ubounce_ev[b]);
+        std::memcpy(g.ubounce[b], src_p, bytes);
+        cudaMemcpyAsync(dst, g.ubounce[b], bytes, cudaMemcpyHostToDevice, g.cs);
+        cudaEventRecord(g.ubounce_ev[b], g.cs);
+    } else {
+        cudaMemcpyAsync(dst, src_p, bytes, cudaMemcpyHostToDevice, g.cs);
+    }
+}
+
 void issue_entry(Stage& g, const Stream::Entry& en, int sl, size_t idx, Prefetch& pf) {
     const Layer& l = g.L[(size_t) en.l];
+    const int64_t key = (int64_t) en.l * g.hp.n_expert + en.e;
     uint8_t* dst = g.ring + (size_t) sl * g.ring_stride;
     if (g.m.sync_check && (sl < 0 || sl >= g.ring_n || l.fmt.bytes > g.ring_stride)) {
         fprintf(stderr, "strata-x: RING WRITE OUT OF RANGE: GPU %d slot %d of %d, layer %d expert %d, %zu B into a stride of %zu B\n", g.dev, sl,
@@ -620,40 +823,82 @@ void issue_entry(Stage& g, const Stream::Entry& en, int sl, size_t idx, Prefetch
     }
     if (g.live[(size_t) sl]) cudaStreamWaitEvent(g.cs, g.used[(size_t) g.used_of[(size_t) sl]], 0);
     drop_before(g, pf, idx);   // (none expected: the issuer drops a skipped entry's read itself)
-    const int64_t key = (int64_t) en.l * g.hp.n_expert + en.e;
     const Engine::Impl::Src sr = g.m.src(key);
+    bool rc_unpinned = false;
+    int rc_hold_slot = -1;
     if (sr.pinned) {   // the RAM copy: one blob
         cudaMemcpyAsync(dst, sr.g, l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
+    } else if (const uint8_t* lp = g.m.lend_buf_ptr(key); lp) {   // dedicated lend buffer (STRATA_DSV41_LEND_BUF=1)
+        h2d_unpinned(g, dst, lp, l.fmt.bytes);
+        g.m.ctr('L', key);
+        if (g.m.rio) g.m.rio->rec_cached.fetch_add(1, std::memory_order_relaxed);
+    } else if (en.l == pf.lm_gl && !pf.lm_b.empty() && pf.lm_b.count(en.e)) {   // pre-read by STRATA_DSV41_LM_GUESS into a bounce slot
+        const auto it = pf.lm_b.find(en.e);
+        const int b = it->second.b;
+        g.m.rio->io->wait(it->second.h);
+        const bool ok = it->second.h->error.load() == 0;
+        pf.lm_b.erase(it);
+        if (b >= 0 && (size_t) b < pf.bounce_held.size()) pf.bounce_held[(size_t) b] = 0;
+        if (!ok) {
+            fprintf(stderr, "strata-x: the prompt stream: an O_DIRECT read of layer %d expert %d failed; reading it again\n", en.l,
+                    en.e);
+            std::string rerr;
+            const int64_t e = en.e;
+            g.m.ctr('b', key);
+            if (!g.m.rec_read(en.l, &e, 1, &g.rbounce[b], rerr)) {
+                g.read_failed.store(1 + key);
+                memset(g.rbounce[b], 0, l.fmt.bytes);
+            }
+        }
+        cudaMemcpyAsync(dst, g.rbounce[b], l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
+        cudaEventRecord(g.rbounce_ev[b], g.cs);
     } else if (!pf.q.empty() && pf.q.front().idx == idx && pf.q.front().b < 0) {   // read ahead into an SSD cache slot
         // (STRATA_DSV41_PROMPT_KEEP): it stays there for the refill, the decode and the next prompts; the running prompt keeps
-        // the slot from eviction, so the copy reads it safely
+        // pinned slots from eviction via ppin, and unpinned elastic slots via short-lived hold until h2d_unpinned completes
         const int ci = -1 - pf.q.front().b;
         g.m.rio->io->wait(pf.q.front().h);
         const bool ok = pf.q.front().h->error.load() == 0;
         pf.q.pop_front();
+        const bool unp = g.m.rio->cs[(size_t) ci].unpinned;
         if (ok) {
-            cudaMemcpyAsync(dst, g.m.rio->cs[(size_t) ci].p, l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
+            const auto& slc = g.m.rio->cs[(size_t) ci];
+            if (unp) {
+                h2d_unpinned(g, dst, slc.p, l.fmt.bytes);
+                g.m.ssd_release(ci);
+            } else {
+                cudaMemcpyAsync(dst, slc.p, l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
+            }
         } else {   // a failed read leaves the cache, and must not feed stale weights.  moex (DSV41_BACKLOG #47): the record is
                    // read once more, into a bounce slot; a second failure zeroes the slot and ends the chunk (prompt_layer)
             fprintf(stderr, "strata-x: the prompt stream: an O_DIRECT read of layer %d expert %d failed; reading it again\n", en.l,
                     en.e);
             g.m.prompt_keep_drop(ci);
-            const int b = g.rbounce_next;
-            g.rbounce_next = (b + 1) % (int) g.rbounce.size();
-            cudaEventSynchronize(g.rbounce_ev[b]);   // its previous copy has left it
-            std::string rerr;
-            const int64_t e = en.e;
-            g.m.ctr('b', key);   // (moex, STRATA_DSV41_CACHE_TRACE: read again, into a bounce slot)
-            if (g.m.rec_read(en.l, &e, 1, &g.rbounce[b], rerr)) {
-                cudaMemcpyAsync(dst, g.rbounce[b], l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
-            } else {
+            if (unp) g.m.ssd_release(ci);
+            const int b = acquire_sync_bounce(g, pf, en.l, en.e);
+            if (b < 0) {
                 g.read_failed.store(1 + key);
                 cudaMemsetAsync(dst, 0, l.fmt.bytes, g.cs);
+            } else {
+                cudaEventSynchronize(g.rbounce_ev[b]);   // its previous copy has left it
+                std::string rerr;
+                const int64_t e = en.e;
+                g.m.ctr('b', key);   // (moex, STRATA_DSV41_CACHE_TRACE: read again, into a bounce slot)
+                if (g.m.rec_read(en.l, &e, 1, &g.rbounce[b], rerr)) {
+                    cudaMemcpyAsync(dst, g.rbounce[b], l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
+                } else {
+                    g.read_failed.store(1 + key);
+                    cudaMemsetAsync(dst, 0, l.fmt.bytes, g.cs);
+                }
+                cudaEventRecord(g.rbounce_ev[b], g.cs);
             }
-            cudaEventRecord(g.rbounce_ev[b], g.cs);
         }
-    } else if (const uint8_t* rc = g.m.on_ssd(key) ? g.m.ssd_cached(key) : nullptr; rc) {   // DeepSeek-V4.1's SSD tier: a
-        cudaMemcpyAsync(dst, rc, l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);   // record the decode read lately, from its cache slot
+    } else if (const uint8_t* rc = g.m.on_ssd(key) ? g.m.ssd_cached(key, true, &rc_unpinned, &rc_hold_slot) : nullptr; rc) {   // DeepSeek-V4.1's SSD tier: a
+        if (rc_unpinned) {
+            h2d_unpinned(g, dst, rc, l.fmt.bytes);   // unpinned Tier-2b staged via pinned ubounce
+            if (rc_hold_slot >= 0) g.m.ssd_release(rc_hold_slot);
+        } else {
+            cudaMemcpyAsync(dst, rc, l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);   // record the decode read lately, from its cache slot
+        }
     } else if (g.m.on_ssd(key)) {   // ... else the record read ahead into a pinned bounce slot (O_DIRECT), then the copy
         int b;
         bool ok;
@@ -662,10 +907,15 @@ void issue_entry(Stage& g, const Stream::Entry& en, int sl, size_t idx, Prefetch
             g.m.rio->io->wait(pf.q.front().h);
             ok = pf.q.front().h->error.load() == 0;
             pf.q.pop_front();
+            if (b >= 0 && (size_t) b < pf.bounce_held.size()) pf.bounce_held[(size_t) b] = 0;
         } else {   // not read ahead (the read-ahead takes every SSD entry in order; kept for safety): one read now
             g.m.rio->prompt_sync.fetch_add(1, std::memory_order_relaxed);
-            b = g.rbounce_next;
-            g.rbounce_next = (b + 1) % (int) g.rbounce.size();
+            b = acquire_sync_bounce(g, pf, en.l, en.e);
+            if (b < 0) {
+                g.read_failed.store(1 + key);
+                cudaMemsetAsync(dst, 0, l.fmt.bytes, g.cs);
+                return;
+            }
             cudaEventSynchronize(g.rbounce_ev[b]);   // its previous copy has left it
             std::string err;
             const int64_t e = en.e;
@@ -727,12 +977,16 @@ void read_ahead(Stage& g, Stream& str, Prefetch& pf, size_t from, bool block) {
             }
         }
         const int64_t key = (int64_t) en.l * E + en.e;
+        if (g.m.lend_buf_ptr(key) || (en.l == pf.lm_gl && pf.lm_b.count(en.e))) {   // already in lend buffer or LM_GUESS bounce
+            ++pf.next;
+            continue;
+        }
         if (g.m.on_ssd(key) && g.m.rio->keep_on) {   // STRATA_DSV41_PROMPT_KEEP: into a cache slot while the prompt's share lasts
             // (§41: its routing count - moex: none from a gated window, as from an ungated one)
             const bool known = str.gate && !str.lm_gate && str.routed_upto.load(std::memory_order_acquire) >= en.l;
             const int ci = g.m.prompt_keep_slot(key, known ? str.routed[(size_t) en.l * E + en.e] : 0,
                                                  known ? str.rows.load(std::memory_order_relaxed) : 0, -1,
-                                                 str.one_piece && gate_upto >= en.l);
+                                                 str.one_piece && gate_upto >= en.l, false, str.no_evict, str.have != nullptr);
             if (ci >= 0) {
                 pf.q.push_back({pf.next, -1 - ci, g.m.rio->cs[(size_t) ci].h});
                 ++pf.next;
@@ -743,18 +997,25 @@ void read_ahead(Stage& g, Stream& str, Prefetch& pf, size_t from, bool block) {
                 continue;
             }
         }
-        if (g.m.on_ssd(key) && (g.m.rio->keep_on || !g.m.rio->where.count(key))) {   // between decodes the cache does not change
-            if (deep && pf.bounces() + 1 >= g.rbounce.size()) break;   // (§59 P5) every bounce slot holds a read in flight
-            const int b = g.rbounce_next;
-            if (!block && cudaEventQuery(g.rbounce_ev[b]) != cudaSuccess) {
-                cudaGetLastError();
-                break;
+        bool need_bounce = g.m.on_ssd(key);
+        if (need_bounce && !g.m.rio->keep_on) {
+            if (g.m.rio->elastic_on) {
+                std::lock_guard<std::mutex> lk(g.m.rio->mu);   // elastic watchdog may trim rio->where mid-prompt
+                need_bounce = !g.m.rio->where.count(key);
+            } else {
+                need_bounce = !g.m.rio->where.count(key);
             }
-            g.rbounce_next = (b + 1) % (int) g.rbounce.size();
+        }
+        if (need_bounce) {
+            const size_t avail_b = g.rbounce.size() > pf.lm_b.size() ? g.rbounce.size() - pf.lm_b.size() : 0;
+            if (pf.bounces() + 1 >= avail_b) break;   // leave 1 spare slot for sync/retry; every other available slot holds a read in flight
+            const int b = take_free_bounce(g, pf, block);
+            if (b < 0) break;
             if (cudaEventQuery(g.rbounce_ev[b]) != cudaSuccess) {   // its previous copy has not left it yet
                 cudaGetLastError();
                 idle_turn(g, pf, &Engine::Impl::RecordIo::us_bounce, [&] { cudaEventSynchronize(g.rbounce_ev[b]); });
             }
+            pf.bounce_held[(size_t) b] = 1;
             g.m.ctr('b', key);   // (moex, STRATA_DSV41_CACHE_TRACE: a prompt's read into a bounce slot - not kept)
             pf.q.push_back({pf.next, b, g.m.rec_submit(en.l, en.e, g.rbounce[b])});
         }
@@ -814,8 +1075,8 @@ void guess_reads(Stage& g, Stream& str, const Prefetch& pf, int L) {
         for (size_t i = str.start[(size_t) L]; i < str.start[(size_t) L + 1]; ++i) {
             const int e = str.seq[i].e;
             const int64_t key = (int64_t) L * E + e;
-            if (votes[(size_t) e] >= 2 && !(str.have && (*str.have)[i]) && !g.m.src(key).pinned && g.m.on_ssd(key) &&
-                !g.m.rio->where.count(key))
+            if (votes[(size_t) e] >= 2 && !(str.have && (*str.have)[i]) && !g.m.src(key).pinned && !g.m.lend_buf_ptr(key) &&
+                g.m.on_ssd(key) && !g.m.rio->where.count(key))
                 cand.push_back(e);
         }
     }
@@ -823,8 +1084,281 @@ void guess_reads(Stage& g, Stream& str, const Prefetch& pf, int L) {
     if ((int) cand.size() > prompt_guess()) cand.resize((size_t) prompt_guess());
     std::sort(cand.begin(), cand.end());   // (the stream's order: the MoE's groups go by expert id)
     for (int e : cand)
-        if (g.m.prompt_keep_slot((int64_t) L * E + e, votes[(size_t) e], rows, prompt_guess_hot(), false, true) >= 0) str.guess_e.push_back(e);
+        if (g.m.prompt_keep_slot((int64_t) L * E + e, votes[(size_t) e], rows, prompt_guess_hot(), false, true, str.no_evict,
+                                 false) >= 0)
+            str.guess_e.push_back(e);
     str.guess_read += (int64_t) str.guess_e.size();
+}
+
+/// Opt-in STRATA_DSV41_LM_GUESS=N (0: off, requires PROMPT_KEEP): during a gated layer-major window's (or deferred tails')
+/// per-layer routing wait, pre-reads up to N uncached top-profile SSD experts of that layer (1 read in flight at a time,
+/// paced across the routing wait).  Exact when route bias is off (where a record is read from changes no result; falls back
+/// to bounce slots when the SSD cache cannot admit a guess); with route bias on, guesses use bounce slots instead of SSD cache
+/// slots (preventing unrouted cache pollution), so routed guesses bypass prompt-cache admission and time-paced guesses can
+/// still shift cache residency, later routing, and outputs across runs.
+int lm_guess() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_DSV41_LM_GUESS");
+        return e ? std::max(0, std::atoi(e)) : 0;
+    }();
+    return v;
+}
+
+/// Shared eligibility predicate for gating deferred tails (STRATA_DSV41_WINDOW_GATE=1) and matching TAIL_AHEAD pin-only.
+bool tail_gate_eligible(const Stage& gl, bool check_mode) {
+    return window_gate() && gl.hp.v41 && gl.m.rio && !gl.image_batch && !gl.img_mix && !gl.m.rec && !gl.lw_off &&
+           (!check_mode || (!gl.cpu_moe && !gl.share));
+}
+
+/// Opt-in STRATA_DSV41_PIC_NO_EVICT=1 (0: off): avoid evicting cached experts during image-dominant prompt streams.
+bool pic_no_evict() {
+    static const bool v = std::getenv("STRATA_DSV41_PIC_NO_EVICT") && std::getenv("STRATA_DSV41_PIC_NO_EVICT")[0] == '1';
+    return v;
+}
+
+/// Opt-in STRATA_DSV41_ROUTE_BIAS_REFRESH=1 (0: off): rebuild the prompt route-bias table partway through a prompt
+/// (between layer-major windows, before deferred tails, and after prompt_keep_reset).  Changes routing and outputs;
+/// window-to-window refresh may vary across runs when concurrent stages share cache pools.
+bool route_bias_refresh() {
+    static const bool v = std::getenv("STRATA_DSV41_ROUTE_BIAS_REFRESH") && std::getenv("STRATA_DSV41_ROUTE_BIAS_REFRESH")[0] == '1';
+    return v;
+}
+
+int64_t image_span_overlap(const std::vector<ImageSpan>& spans, int64_t pos0, int T) {
+    int64_t img_rows = 0;
+    const int64_t p_end = pos0 + T;
+    for (const ImageSpan& im : spans) {
+        const int64_t lo = std::max(pos0, im.start), hi = std::min(p_end, im.start + im.n);
+        if (hi > lo) img_rows += hi - lo;
+    }
+    return img_rows;
+}
+
+template <class EachSpan>
+bool stream_pic_no_evict(const Stage& g, EachSpan&& each_span) {
+    if (!pic_no_evict()) return false;
+    if (g.image_batch) return true;
+    if (!g.img_mix || g.m.img.empty()) return false;
+    int64_t tot_rows = 0, img_rows = 0;
+    each_span([&](int64_t pos0, int T) {
+        tot_rows += T;
+        img_rows += image_span_overlap(g.m.img, pos0, T);
+    });
+    return tot_rows > 0 && img_rows * 2 >= tot_rows;
+}
+
+/// Shared gated-routing pass for Stage::prompt_window and Stage::prompt_tails: runs each piece's FFN pre-mix,
+/// router, and top-k into lw_ids/lw_wts, then publishes the union to `str`.
+template <class BindPiece>
+bool route_gated_group(Stage& g, int64_t il, int count, Stream& str, const char* fail_msg, BindPiece&& bind_piece,
+                       std::string& err) {
+    const auto tr = clk::now();
+    const int E = (int) g.hp.n_expert, kk = (int) g.hp.n_used, n = (int) g.hp.n_embd;
+    const size_t hcn = (size_t) g.hp.hc * (size_t) n;
+    const Layer& l = g.L[(size_t) il];
+    std::vector<int32_t> cnt((size_t) E, 0);
+    int rows = 0;
+    if (!g.m.last_ring_only(il))
+        for (int c = 0; c < count; ++c) {
+            const int T = bind_piece(c);
+            if (T <= 0) continue;
+            const int Rk = T * kk;
+            cudaMemcpyAsync(g.lw_cpre, g.cpre, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, g.s);
+            for (int b0 = 0; b0 < T; b0 += g.SB) {
+                const int tn = std::min(g.SB, T - b0);
+                g.mix_in((int) il, tn, g.R + (size_t) b0 * hcn, g.cur + (size_t) b0 * n, g.coef + (size_t) b0 * 24, false);
+            }
+            cudaMemcpyAsync(g.cpre, g.lw_cpre, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, g.s);
+            if (!g.sync_check("FFN norm", (int) il, err) || !g.nan_check("FFN norm", (int) il, g.cur, (size_t) T * n, err))
+                return false;
+            g.gemv_dt(l.gate_inp, g.cur, g.router, n, (int) l.gate_inp.n_out(), T);
+            g.route((int) il, T, g.d_toks, g.m.prompt_pen_for(il));
+            g.strong_mark((int) il, T);
+            if (!g.sync_check("MoE routing", (int) il, err)) return false;
+            cudaMemcpyAsync(g.lw_ids + (size_t) c * g.lw_cap * kk, g.ids, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToDevice, g.s);
+            cudaMemcpyAsync(g.lw_wts + (size_t) c * g.lw_cap * kk, g.wts, (size_t) Rk * sizeof(float), cudaMemcpyDeviceToDevice, g.s);
+            cudaMemcpyAsync(g.h_ids, g.ids, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToHost, g.s);
+            cudaEventRecord(g.ev, g.s);
+            const auto tw = clk::now();
+            if (cudaEventSynchronize(g.ev) != cudaSuccess) return g.m.fail(err, fail_msg);
+            g.st.ms_prefill_wait += ms_since(tw);
+            g.strong_take();
+            g.m.lead_trace(il, T, kk, g.h_ids, g.router, l.probs_b, g.s, g.di);
+            for (int i = 0; i < Rk; ++i) {
+                const int e = g.h_ids[i];
+                if (e < 0 || e >= E) return g.m.fail(err, "router produced expert " + std::to_string(e));
+                cnt[(size_t) e]++;
+            }
+            rows += T;
+        }
+    gate_publish(str, il, cnt, rows);
+    g.st.ms_prefill_moe += ms_since(tr);
+    return true;
+}
+
+void lm_guess_clear_bounce(Stage& g, Prefetch& pf) {
+    for (auto& kv : pf.lm_b) {
+        g.m.rio->io->cancel(kv.second.h);
+        g.m.rio->io->wait(kv.second.h);
+        if (kv.second.b >= 0 && (size_t) kv.second.b < pf.bounce_held.size()) pf.bounce_held[(size_t) kv.second.b] = 0;
+    }
+    pf.lm_b.clear();
+}
+
+void lm_guess_step(Stage& g, Stream& str, Prefetch& pf, int L) {
+    const int cap = lm_guess();
+    if (cap <= 0 || !str.lm_gate || !g.m.rio || !g.m.rio->keep_on) return;
+    if (g.m.eg_hold()) return;
+    if (const dsv41::DriveGuard* gd = dsv41::DriveGuard::get(); gd && gd->engaged()) return;
+    const int E = (int) g.hp.n_expert;
+    if (pf.lm_gl != L) {
+        if (!pf.q.empty() && !pf.idle()) return;   // wait for prior layer's demand reads to finish before building guesses
+        lm_guess_clear_bounce(g, pf);
+        pf.lm_gl = L;
+        pf.lm_cand.clear();
+        pf.lm_cand_pos = 0;
+        pf.lm_e.clear();
+        pf.lm_last_sub = clk::time_point{};
+        if (g.m.prior_rank.size() < (size_t) ((L + 1) * E)) return;
+        // Restrict candidates to the hottest 65% of layer L in --expert-profile so we skip the cold tail avoided by route bias
+        std::vector<std::pair<int32_t, int>> layer_ranks;
+        layer_ranks.reserve((size_t) E);
+        for (int e = 0; e < E; ++e) {
+            const int32_t pr = g.m.prior_rank[(size_t) L * E + e];
+            if (pr >= 0) layer_ranks.push_back({pr, e});
+        }
+        if (layer_ranks.empty()) return;
+        std::sort(layer_ranks.begin(), layer_ranks.end());
+        const size_t hot_n = std::max<size_t>(1, (size_t) E * 65 / 100);
+        if (layer_ranks.size() > hot_n) layer_ranks.resize(hot_n);
+        std::vector<int32_t> hot_rank((size_t) E, -1);
+        for (size_t r = 0; r < layer_ranks.size(); ++r) hot_rank[(size_t) layer_ranks[r].second] = (int32_t) r;
+        std::vector<std::pair<int32_t, int>> cand;
+        {
+            std::lock_guard<std::mutex> lk(g.m.rio->mu);
+            for (size_t i = str.start[(size_t) L]; i < str.start[(size_t) L + 1]; ++i) {
+                const int e = str.seq[i].e;
+                if (hot_rank[(size_t) e] < 0) continue;
+                const int64_t key = (int64_t) L * E + e;
+                if (!(str.have && (*str.have)[i]) && !g.m.src(key).pinned && !g.m.lend_buf_ptr(key) &&
+                    g.m.on_ssd(key) && !g.m.rio->where.count(key))
+                    cand.push_back({hot_rank[(size_t) e], e});
+            }
+        }
+        std::sort(cand.begin(), cand.end());
+        if ((int) cand.size() > cap) cand.resize((size_t) cap);
+        pf.lm_cand.reserve(cand.size());
+        for (const auto& kv : cand) pf.lm_cand.push_back(kv.second);
+    }
+    if (pf.lm_cand_pos >= pf.lm_cand.size()) return;
+    if (pf.lm_inflight_h && !pf.lm_inflight_h->done.load(std::memory_order_acquire)) return;
+    const double pace_ms = std::clamp(pf.lm_gate_ms / (double) (pf.lm_cand.size() + 1), 40.0, 280.0);
+    if (pf.lm_last_sub.time_since_epoch().count() > 0 && ms_since(pf.lm_last_sub) < pace_ms) return;
+    while (pf.lm_cand_pos < pf.lm_cand.size()) {
+        const int e = pf.lm_cand[pf.lm_cand_pos];
+        const int64_t key = (int64_t) L * E + e;
+        if (!g.m.route_pen) {
+            const int ci = g.m.prompt_keep_slot(key, 0, 0, -1, false, true, str.no_evict, str.have != nullptr);
+            if (ci == -2) {
+                ++pf.lm_cand_pos;
+                continue;   // already cached
+            }
+            if (ci >= 0) {
+                ++pf.lm_cand_pos;
+                std::lock_guard<std::mutex> lk(g.m.rio->mu);
+                pf.lm_inflight_h = g.m.rio->cs[(size_t) ci].h;
+                pf.lm_e.push_back(e);
+                ++pf.lm_read;
+                pf.lm_last_sub = clk::now();
+                return;
+            }
+        }
+        if (pf.lm_b.size() < g.rbounce.size() / 2 && pf.lm_b.size() + pf.bounces() + 1 < g.rbounce.size()) {
+            if (pf.bounce_held.empty()) pf.bounce_held.assign(g.rbounce.size(), 0);
+            const int b = take_free_bounce(g, pf, false);
+            if (b < 0) {
+                pf.lm_last_sub = clk::now();   // pace retries when all bounce slots are busy
+                return;
+            }
+            ++pf.lm_cand_pos;
+            pf.bounce_held[(size_t) b] = 1;
+            g.m.rio->rec_reads.fetch_add(1, std::memory_order_relaxed);
+            g.m.ctr('b', key);
+            auto h = g.m.rec_io(L, e, g.rbounce[b], dsv41::IoClass::Ahead);
+            pf.lm_b[e] = {b, h};
+            pf.lm_inflight_h = h;
+            pf.lm_e.push_back(e);
+            ++pf.lm_read;
+            pf.lm_last_sub = clk::now();
+            return;
+        }
+        pf.lm_last_sub = clk::now();   // pace retries when neither cache nor bounce has room
+        return;
+    }
+}
+
+void lm_guess_finish(Stage& g, Stream& str, Prefetch& pf, int L) {
+    if (pf.lm_gl != L || pf.lm_done_l == L) return;
+    pf.lm_done_l = L;
+    const int E = (int) g.hp.n_expert;
+    for (int e : pf.lm_e) pf.lm_used += str.routed[(size_t) L * E + e] > 0;
+    pf.lm_e.clear();
+    for (auto it = pf.lm_b.begin(); it != pf.lm_b.end();) {
+        if (!str.routed[(size_t) L * E + it->first]) {
+            g.m.rio->io->cancel(it->second.h);
+            g.m.rio->io->wait(it->second.h);
+            if (it->second.b >= 0 && (size_t) it->second.b < pf.bounce_held.size())
+                pf.bounce_held[(size_t) it->second.b] = 0;
+            it = pf.lm_b.erase(it);
+        } else {
+            g.m.rio->io->promote(it->second.h);
+            ++it;
+        }
+    }
+    pf.lm_inflight_h.reset();
+}
+
+/// Opt-in STRATA_DSV41_RAM_AHEAD=N: gated chunks of >= N tokens pre-copy RAM-cached experts of the next layer into free
+/// GPU ring slots while waiting for that layer's routing (zero SSD reads; exact when route bias is off, though under route
+/// bias its cache lookups refresh LRU/pins and can shift later routing).  0: off (default).
+int64_t ram_ahead_min() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_DSV41_RAM_AHEAD");
+        return e ? std::max<int64_t>(0, std::atoll(e)) : (int64_t) 0;
+    }();
+    return v;
+}
+
+/// Copy an entry into ring slot `sl` ONLY if it is already resident in RAM (pinned copy, lend_buf, or SSD RAM cache);
+/// never submits an SSD read or touches Prefetch. Returns true if copied into `sl`, false if not in RAM.
+bool issue_ram_only(Stage& g, const Stream::Entry& en, int sl) {
+    const Layer& l = g.L[(size_t) en.l];
+    const int64_t key = (int64_t) en.l * g.hp.n_expert + en.e;
+    const Engine::Impl::Src sr = g.m.src(key);
+    const uint8_t* lp = sr.pinned ? nullptr : g.m.lend_buf_ptr(key);
+    bool rc_unpinned = false;
+    int rc_hold_slot = -1;
+    const uint8_t* rc = (!sr.pinned && !lp && g.m.on_ssd(key)) ? g.m.ssd_cached(key, true, &rc_unpinned, &rc_hold_slot) : nullptr;
+    if (!sr.pinned && !lp && !rc) return false;
+    uint8_t* dst = g.ring + (size_t) sl * g.ring_stride;
+    if (g.live[(size_t) sl]) cudaStreamWaitEvent(g.cs, g.used[(size_t) g.used_of[(size_t) sl]], 0);
+    if (sr.pinned) {
+        cudaMemcpyAsync(dst, sr.g, l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
+    } else if (lp) {
+        h2d_unpinned(g, dst, lp, l.fmt.bytes);
+        g.m.ctr('L', key);
+        if (g.m.rio) g.m.rio->rec_cached.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        if (rc_unpinned) {
+            h2d_unpinned(g, dst, rc, l.fmt.bytes);
+            if (rc_hold_slot >= 0) g.m.ssd_release(rc_hold_slot);
+        } else {
+            cudaMemcpyAsync(dst, rc, l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
+        }
+    }
+    cudaEventRecord(g.copied[(size_t) sl], g.cs);
+    g.live[(size_t) sl] = 1;
+    return true;
 }
 
 void start_issuer(Stage& g, Stream& str) {
@@ -832,11 +1366,26 @@ void start_issuer(Stage& g, Stream& str) {
     str.issuer = std::thread([&g, &str] {
         cudaSetDevice(g.dev);
         Prefetch pf;
+        int64_t pre_idx[kRingCap];
+        for (int i = 0; i < kRingCap; ++i) pre_idx[i] = -1;
+        size_t pre_k = 0;
         struct Drain {   // reads still in flight land before the bounce slots are used again
             Stage& g;
             Prefetch& pf;
             ~Drain() {
-                for (const auto& x : pf.q) g.m.rio->io->wait(x.h);
+                for (const auto& x : pf.q) {
+                    g.m.rio->io->wait(x.h);
+                    if (x.b < 0) {
+                        const int ci = -1 - x.b;
+                        if (g.m.rio->cs[(size_t) ci].unpinned) g.m.ssd_release(ci);
+                    } else if ((size_t) x.b < pf.bounce_held.size()) {
+                        pf.bounce_held[(size_t) x.b] = 0;
+                    }
+                }
+                if (g.m.rio) {
+                    lm_guess_clear_bounce(g, pf);
+                    if (pf.lm_inflight_h) g.m.rio->io->wait(pf.lm_inflight_h);
+                }
             }
         } drain{g, pf};
         for (size_t idx = 0; idx < str.seq.size(); ++idx) {
@@ -851,19 +1400,52 @@ void start_issuer(Stage& g, Stream& str) {
                 continue;
             }
             const Stream::Entry& en = str.seq[idx];
+            const int sl = (int) (idx % (size_t) g.ring_n);
             if (str.gate) {   // a short chunk on the SSD tier: the layer's routing first, then its routed experts only
+                const auto t_gw0 = clk::now();
+                bool waited_gate = false;
                 while (str.routed_upto.load(std::memory_order_acquire) < en.l) {
+                    waited_gate = true;
                     if (str.stop.load(std::memory_order_acquire)) return;
                     if (str.spec || en.l == str.first_l) read_ahead(g, str, pf, idx, false);   // the layer's records while its
                                                                                                 // routing comes
                     if (!str.lm_gate) guess_reads(g, str, pf, (int) en.l);   // (moex, §62: or its guessed ones; none in a gated window)
+                    else if (!str.spec && en.l != str.first_l) lm_guess_step(g, str, pf, (int) en.l);   // opt-in STRATA_DSV41_LM_GUESS=N
+                    if (str.ram_ahead) {
+                        if (pre_k < idx) pre_k = idx;
+                        const size_t lend = str.start[(size_t) en.l + 1];
+                        const size_t rlim = str.consumed.load(std::memory_order_acquire) + (size_t) g.ring_n;
+                        bool copied_any = false;
+                        while (pre_k < lend && pre_k < rlim) {
+                            if (str.routed_upto.load(std::memory_order_acquire) >= en.l || str.stop.load(std::memory_order_acquire)) break;
+                            const int sl2 = (int) (pre_k % (size_t) g.ring_n);
+                            if (pre_idx[sl2] != (int64_t) pre_k) {
+                                str.ram_pre_k.store(pre_k + 1, std::memory_order_release);
+                                if (issue_ram_only(g, str.seq[pre_k], sl2)) {
+                                    pre_idx[sl2] = (int64_t) pre_k;
+                                    copied_any = true;
+                                }
+                            }
+                            ++pre_k;
+                        }
+                        if (copied_any) continue;
+                    }
                     idle_turn(g, pf, &Engine::Impl::RecordIo::us_gate, [] { std::this_thread::yield(); });
                 }
+                if (waited_gate && str.lm_gate) {
+                    const double wms = ms_since(t_gw0);
+                    if (wms >= 50.0) {
+                        pf.lm_gate_ms = pf.lm_gate_ema ? (0.7 * pf.lm_gate_ms + 0.3 * wms) : wms;
+                        pf.lm_gate_ema = true;
+                    }
+                }
+                if (str.lm_gate && pf.lm_gl == (int) en.l) lm_guess_finish(g, str, pf, (int) en.l);
                 if (str.guess_l == (int) en.l && !str.guess_e.empty()) {   // (§62) the guess's reads the routing took
                     for (int e : str.guess_e) str.guess_used += str.routed[(size_t) en.l * g.hp.n_expert + e] > 0;
                     str.guess_e.clear();
                 }
                 if (!str.routed[(size_t) en.l * g.hp.n_expert + en.e]) {   // the consumer gives its slot back unread
+                    if (pre_idx[sl] == (int64_t) idx) pre_idx[sl] = -1;
                     drop_before(g, pf, idx + 1);   // ... and a read of it before the routing leaves the queue
                     str.issued.store(idx + 1, std::memory_order_release);
                     if (str.lm_gate) g.hb_issued.store(idx + 1, std::memory_order_relaxed);   // (moex: a gated window's
@@ -871,11 +1453,22 @@ void start_issuer(Stage& g, Stream& str) {
                     continue;
                 }
             }
+            if (pre_idx[sl] == (int64_t) idx) {   // already copied from RAM ahead of routing into ring slot `sl`
+                pre_idx[sl] = -1;
+                drop_before(g, pf, idx + 1);
+                read_ahead(g, str, pf, idx + 1, true);
+                str.issued.store(idx + 1, std::memory_order_release);
+                g.hb_issued.store(idx + 1, std::memory_order_relaxed);
+                g.hb_ahead.store((int) pf.q.size(), std::memory_order_relaxed);
+                continue;
+            }
             if (g.m.eg_first || g.m.eg_urgent) {   // moex (#76, §64): while the engram's fetch has the drive (eg_hold), a record
                                                     // that needs a read of it waits
                 auto needs_drive = [&] {
                     const int64_t key = (int64_t) en.l * g.hp.n_expert + en.e;
-                    if (g.m.src(key).pinned || (!pf.q.empty() && pf.q.front().idx == idx)) return false;
+                    if (g.m.src(key).pinned || g.m.lend_buf_ptr(key) || (en.l == pf.lm_gl && pf.lm_b.count(en.e)) ||
+                        (!pf.q.empty() && pf.q.front().idx == idx))
+                        return false;
                     return g.m.on_ssd(key) && !g.m.ssd_cached(key, false);
                 };
                 while (g.m.eg_hold() && needs_drive()) {
@@ -886,7 +1479,7 @@ void start_issuer(Stage& g, Stream& str) {
                 }
             }
             read_ahead(g, str, pf, idx, true);
-            issue_entry(g, en, (int) (idx % (size_t) g.ring_n), idx, pf);
+            issue_entry(g, en, sl, idx, pf);
             if (str.have) (*str.have)[idx] = 1;
             str.issued.store(idx + 1, std::memory_order_release);
             g.hb_issued.store(idx + 1, std::memory_order_relaxed);   // moex (#81): the heartbeat's view
@@ -895,6 +1488,10 @@ void start_issuer(Stage& g, Stream& str) {
         if (str.guess_read > 0)   // (moex, §62)
             fprintf(stderr, "strata-x: prompt guess (GPU %d): %lld records read ahead of their layers' routing on its guess, %lld of "
                             "them routed\n", g.dev, (long long) str.guess_read, (long long) str.guess_used);
+        if (pf.lm_read > 0)
+            fprintf(stderr, "strata-x: window-gate guess (GPU %d, STRATA_DSV41_LM_GUESS=%d): %lld pre-read, %lld routed (%.1f%%)\n",
+                    g.dev, lm_guess(), (long long) pf.lm_read, (long long) pf.lm_used,
+                    100.0 * (double) pf.lm_used / (double) pf.lm_read);
     });
 }
 
@@ -907,6 +1504,23 @@ void stop_issuer(Stream& str) {
 
 // ------------------------------------------------------------------ the MoE of a chunk
 
+namespace {
+/// Opt-in STRATA_DSV41_PROMPT_CPU_SHARE=N (0: off; 1: auto cost-balanced, cap 64 tokens/expert; >1: auto with cap N):
+/// on gated single-chunk SSD-tier prompts, offload the lightest RAM-resident non-VRAM experts to the CPU pool in parallel
+/// with GPU PCIe/SSD streaming (zero extra SSD reads; same native CPU kernels decode uses).
+int prompt_cpu_share_cfg() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_DSV41_PROMPT_CPU_SHARE");
+        return e ? std::max(0, std::atoi(e)) : 0;
+    }();
+    return v;
+}
+double ssd_share_units(int32_t tokens) {
+    const int32_t jobs = (tokens + kc::MAXT - 1) / kc::MAXT;
+    return (double) jobs + 0.2 * (double) (tokens - jobs);
+}
+}  // namespace
+
 bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     const Layer& l = L[(size_t) il];
     const kc::NativeFmt& f = l.fmt;
@@ -916,6 +1530,24 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     const int nx = lat ? (int) hp.ex() : n;
     const int R = T * k;
     const auto t0 = clk::now();
+    const int cpu_sh_cfg = prompt_cpu_share_cfg();
+    const bool ssd_share = cpu_sh_cfg > 0 && str.gate && !str.pre_ids && !str.hold && m.rio && m.pool && !m.imx && T <= 4096;
+    if (ssd_share) {
+        if (h_cx_rows < T) {
+            if (sh_ev[2]) cudaEventSynchronize(sh_ev[2]);
+            host_free(h_cx);
+            h_cx_rows = 0;
+            if (!(h_cx = static_cast<float*>(host_buf((size_t) T * n * sizeof(float)))))
+                return m.fail(err, "SSD CPU-share rows (out of memory)");
+            h_cx_rows = T;
+        }
+        if (!sh_ev[0])
+            for (cudaEvent_t& e : sh_ev)
+                if (cudaEventCreate(&e) != cudaSuccess) return m.fail(err, "the SSD CPU-share's events");
+        if (!ssd_sh_ev[0])
+            for (cudaEvent_t& e : ssd_sh_ev)
+                if (cudaEventCreate(&e) != cudaSuccess) return m.fail(err, "the SSD CPU-share's timing events");
+    }
     if (str.pre_ids) {   // moex: a gated window's routing pass routed the chunk - its ids and weights
         // (`router` then holds the window's last chunk's logits, not this chunk's: nothing below reads it here)
         cudaMemcpyAsync(ids, str.pre_ids, (size_t) R * sizeof(int32_t), cudaMemcpyDeviceToDevice, s);
@@ -928,13 +1560,25 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     if (!sync_check("MoE routing", il, err)) return false;
     cudaMemcpyAsync(h_ids, ids, (size_t) R * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
     cudaEventRecord(ev, s);
+    if (ssd_share && lat) hy4_moe_in(il, T);   // needed before the CPU-share D2H copy of hxl
+    if (ssd_share) {
+        if (s2 && fork_ev) {
+            cudaEventRecord(fork_ev, s);
+            cudaStreamWaitEvent(s2, fork_ev, 0);
+            cudaMemcpyAsync(h_cx, lat ? hxl : cur, (size_t) T * nx * sizeof(float), cudaMemcpyDeviceToHost, s2);
+            cudaEventRecord(sh_ev[2], s2);
+        } else {
+            cudaMemcpyAsync(h_cx, lat ? hxl : cur, (size_t) T * nx * sizeof(float), cudaMemcpyDeviceToHost, s);
+            cudaEventRecord(sh_ev[2], s);
+        }
+    }
     // the shared expert while the host waits for the routing
     for (int b0 = 0; hp.shexp && b0 < T; b0 += SB) {
         const int tn = std::min(SB, T - b0);
         swiglu_ffn(il, tn, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur + (size_t) b0 * n,
                    shared + (size_t) b0 * n);
     }
-    if (lat) hy4_moe_in(il, T);   // ... and the experts' latent input, meanwhile too
+    if (!ssd_share && lat) hy4_moe_in(il, T);   // ... and the experts' latent input, meanwhile too
     const auto tw = clk::now();
     if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "the routing's readback failed");
     st.ms_prefill_wait += ms_since(tw);
@@ -971,7 +1615,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
                 for (size_t i = str.start[(size_t) il]; i < str.start[(size_t) il + 1]; ++i) {
                     const int e = str.seq[i].e;
                     const int64_t key = (int64_t) il * E + e;
-                    if (!m.src(key).pinned && m.on_ssd(key) && !m.rio->where.count(key)) cand.push_back(e);
+                    if (!m.src(key).pinned && !m.lend_buf_ptr(key) && m.on_ssd(key) && !m.rio->where.count(key)) cand.push_back(e);
                 }
             }
             std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return votes[(size_t) a] > votes[(size_t) b]; });
@@ -1030,13 +1674,208 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             std::fill(std::begin(gs_n), std::end(gs_n), 0);
         }
     }
+    // Opt-in STRATA_DSV41_PROMPT_CPU_SHARE: offload lightest already-RAM-resident non-VRAM experts to the CPU pool while
+    // the GPU streams heavy experts + SSD misses over PCIe (zero extra SSD reads; uses the CPU native kernels as decode does,
+    // so floating-point reduction order differs from GPU MMQ and prompt output bits change).
+    struct CpuItem {
+        int32_t e;
+        const uint8_t *g, *u, *d;
+        int32_t cnt;
+    };
+    std::vector<CpuItem> cpu_items;
+    std::vector<uint8_t> is_cpu;
+    std::vector<int> held_slots;
+    double cpu_units = 0.0;
+    int share_n_ssd = 0;
+    struct HoldGuard {
+        Engine::Impl& m;
+        std::vector<int>& slots;
+        void release() {
+            if (slots.empty() || !m.rio) return;
+            std::lock_guard<std::mutex> lk(m.rio->mu);
+            for (const int si : slots)
+                if (m.rio->hold[(size_t) si] > 0) --m.rio->hold[(size_t) si];
+            slots.clear();
+        }
+        ~HoldGuard() { release(); }
+    } hold_guard{m, held_slots};
+    if (ssd_share) {
+        // Harvest previous layer's GPU copy-stream timing (ssd_sh_ev[0..1] on cs, separate from share_link)
+        if (ssd_sh_pend_bytes > 0.0 && ssd_sh_ev[0] && ssd_sh_ev[1]) {
+            float ms = 0.0f;
+            if (cudaEventSynchronize(ssd_sh_ev[1]) == cudaSuccess &&
+                cudaEventElapsedTime(&ms, ssd_sh_ev[0], ssd_sh_ev[1]) == cudaSuccess && ms > 0.2f) {
+                if (ssd_sh_pend_n_ssd == 0 && ssd_sh_pend_n_gpu >= 8) {
+                    const double v = std::clamp(ssd_sh_pend_bytes / (double) ms, 1.0e6, 64.0e6);
+                    ssd_share_link = ssd_share_link > 0.0 ? ssd_share_link + 0.3 * (v - ssd_share_link) : v;
+                } else if (ssd_sh_pend_n_ssd >= 8 && ssd_sh_pend_n_ssd * 2 >= ssd_sh_pend_n_gpu) {
+                    const double ssd_b = ssd_sh_pend_bytes * ((double) ssd_sh_pend_n_ssd / (double) std::max(1, ssd_sh_pend_n_gpu));
+                    const double v = std::clamp(ssd_b / (double) ms, 0.2e6, 20.0e6);
+                    const double r = m.share_ssd_rate.load(std::memory_order_relaxed);
+                    m.share_ssd_rate.store(r > 0.0 ? r + 0.3 * (v - r) : v, std::memory_order_relaxed);
+                }
+            }
+            ssd_sh_pend_bytes = 0.0;
+            ssd_sh_pend_n_ssd = 0;
+            ssd_sh_pend_n_gpu = 0;
+        }
+        static const bool p_lru = [] {
+            const char* e = std::getenv("STRATA_DSV41_PROMPT_LRU");
+            return e && e[0] == '1';
+        }();
+        static const double fixed_frac = [] {
+            const char* e = std::getenv("STRATA_DSV41_PROMPT_CPU_FRAC");
+            return e ? std::clamp(std::atof(e), 0.0, 1.0) : -1.0;
+        }();
+        const int32_t max_cnt = cpu_sh_cfg > 1 ? cpu_sh_cfg : 64;
+        const size_t pre_lim = str.ram_ahead ? str.ram_pre_k.load(std::memory_order_acquire) : 0;
+        std::vector<size_t> seq_idx((size_t) E, SIZE_MAX);
+        for (size_t i = str.start[(size_t) il]; i < str.start[(size_t) il + 1]; ++i)
+            seq_idx[(size_t) str.seq[i].e] = i;
+        struct Cand {
+            int32_t cnt, e;
+            const uint8_t *g, *u, *d;
+            int rio_slot;
+            bool from_lend;
+        };
+        std::vector<Cand> cands;
+        std::vector<int32_t> rio_check;
+        int n_nonvram = 0, n_pre = 0, n_ssd = 0;
+        for (int e = 0; e < E; ++e) {
+            if (cnt[(size_t) e] == 0) continue;
+            if (m.n_slots && m.resident[(size_t) il * E + e] >= 0) continue;
+            ++n_nonvram;
+            if (seq_idx[(size_t) e] < pre_lim) {
+                ++n_pre;
+                continue;
+            }
+            const int64_t key = (int64_t) il * E + e;
+            const Engine::Impl::Src sr = m.src(key);
+            if (sr.pinned) {
+                if (cnt[(size_t) e] <= max_cnt) {
+                    const bool one = sr.u == sr.g + f.up_off && sr.d == sr.g + f.down_off;
+                    cands.push_back({cnt[(size_t) e], e, sr.g, one ? nullptr : sr.u, one ? nullptr : sr.d, -1, false});
+                }
+            } else if (const uint8_t* lp = m.lend_buf_ptr(key); lp) {
+                if (cnt[(size_t) e] <= max_cnt) cands.push_back({cnt[(size_t) e], e, lp, nullptr, nullptr, -1, true});
+            } else if (m.on_ssd(key)) {
+                rio_check.push_back(e);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(m.rio->mu);
+            for (const int32_t e : rio_check) {
+                const int64_t key = (int64_t) il * E + e;
+                auto it = m.rio->where.find(key);
+                if (it == m.rio->where.end()) {
+                    ++n_ssd;
+                    continue;
+                }
+                const int si = it->second;
+                const auto& slc = m.rio->cs[(size_t) si];
+                if ((slc.h && !slc.h->done.load(std::memory_order_acquire)) ||
+                    (slc.eblock >= 0 && m.rio->elastic_parked[(size_t) slc.eblock])) {
+                    ++n_ssd;
+                    continue;
+                }
+                if (cnt[(size_t) e] <= max_cnt) cands.push_back({cnt[(size_t) e], e, slc.p, nullptr, nullptr, si, false});
+            }
+            std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+                return a.cnt != b.cnt ? a.cnt < b.cnt : a.e < b.e;
+            });
+            constexpr double kSsdShareLinkPrior = 8.0e6, kSsdShareSsdPrior = 2.5e6, kSsdShareCpuPrior = 50.0e6;
+            const double bytes = (double) f.bytes;
+            const double link = ssd_share_link > 0.0 ? ssd_share_link : kSsdShareLinkPrior;
+            const double rate0 = m.share_cpu_rate.load(std::memory_order_relaxed);
+            const double rate = rate0 > 0.0 ? rate0 : kSsdShareCpuPrior;
+            const double ssd0 = m.share_ssd_rate.load(std::memory_order_relaxed);
+            const double ssd_rate = ssd0 > 0.0 ? ssd0 : kSsdShareSsdPrior;
+            const double g_step = bytes / link;
+            const double g_ssd = (double) n_ssd * bytes / ssd_rate;
+            share_n_ssd = n_ssd;
+            size_t take = 0;
+            if (fixed_frac >= 0.0) {
+                take = std::min(cands.size(), (size_t) std::llround(fixed_frac * (double) cands.size()));
+            } else {
+                double C = 0.0;
+                double G = (double) (n_nonvram - n_pre) * g_step;
+                for (; take < cands.size(); ++take) {
+                    const double c = ssd_share_units(cands[take].cnt) * bytes / rate;
+                    const double cur_max = std::max(C, std::max(G, g_ssd));
+                    const double nxt_max = std::max(C + c, std::max(G - g_step, g_ssd));
+                    if (nxt_max >= cur_max) break;
+                    C += c;
+                    G -= g_step;
+                }
+            }
+            if (take > 0) {
+                is_cpu.assign((size_t) E, 0);
+                cpu_items.reserve(take);
+                for (size_t i = 0; i < take; ++i) {
+                    const Cand& cd = cands[i];
+                    const int64_t key = (int64_t) il * E + cd.e;
+                    if (cd.rio_slot >= 0) {
+                        ++m.rio->hold[(size_t) cd.rio_slot];
+                        held_slots.push_back(cd.rio_slot);
+                        if (p_lru) {
+                            m.rio->cs[(size_t) cd.rio_slot].tick = ++m.rio->clock;
+                            if (cd.cnt >= 4 || (m.strong_prob_pct() > 0 && m.rio->cs[(size_t) cd.rio_slot].strong_tick == 0))
+                                m.rio->cs[(size_t) cd.rio_slot].strong_tick = ++m.rio->strong_clock;
+                        }
+                        m.rio->rec_cached.fetch_add(1, std::memory_order_relaxed);
+                        m.ctr('q', key);
+                    } else if (cd.from_lend) {
+                        m.rio->rec_cached.fetch_add(1, std::memory_order_relaxed);
+                        m.ctr('L', key);
+                    }
+                    is_cpu[(size_t) cd.e] = 1;
+                    cpu_items.push_back({cd.e, cd.g, cd.u, cd.d, cd.cnt});
+                    cpu_units += ssd_share_units(cd.cnt);
+                }
+                std::sort(cpu_items.begin(), cpu_items.end(), [](const CpuItem& a, const CpuItem& b) { return a.e < b.e; });
+            }
+        }
+    }
     // the issuer waits for this: a short chunk on the SSD tier reads only the routed experts (moex: a gated window's
     // routing pass published the union of its chunks')
-    if (str.gate && !str.pre_ids) gate_publish(str, il, cnt, T);
+    bool time_ssd_copies = false;
+    if (str.gate && !str.pre_ids) {
+        if (ssd_share && !str.ram_ahead && ssd_sh_ev[0] && ssd_sh_ev[1]) {
+            cudaEventRecord(ssd_sh_ev[0], cs);
+            time_ssd_copies = true;
+        }
+        if (!cpu_items.empty()) {
+            std::vector<int32_t> gpu_cnt = cnt;
+            for (const CpuItem& ci : cpu_items) gpu_cnt[(size_t) ci.e] = 0;
+            gate_publish(str, il, gpu_cnt, T);
+        } else {
+            gate_publish(str, il, cnt, T);
+        }
+    }
+    std::vector<int32_t> order;
+    int32_t R_gpu = R, R_cpu = 0;
+    if (!cpu_items.empty()) {
+        int32_t p = 0;
+        for (int e = 0; e < E; ++e)
+            if (cnt[(size_t) e] > 0 && !is_cpu[(size_t) e]) {
+                order.push_back(e);
+                off[(size_t) e] = p;
+                p += cnt[(size_t) e];
+            }
+        R_gpu = p;
+        R_cpu = R - R_gpu;
+        for (const CpuItem& ci : cpu_items) {
+            off[(size_t) ci.e] = p;
+            p += ci.cnt;
+        }
+    } else {
+        for (int e = 0; e < E; ++e)
+            if (cnt[(size_t) e] > 0) order.push_back(e);
+    }
     int32_t* src_h = h_grp;
     int32_t* slot_h = h_grp + R;
     {
-        std::vector<int32_t> fill(off.begin(), off.end() - 1);
+        std::vector<int32_t> fill(off.begin(), off.begin() + E);
         for (int i = 0; i < R; ++i) {
             const int e = h_ids[i];
             const int32_t p = fill[(size_t) e]++;
@@ -1044,24 +1883,109 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             src_h[p] = i / k;
         }
     }
-    std::vector<int32_t> order;
-    for (int e = 0; e < E; ++e)
-        if (cnt[(size_t) e] > 0) order.push_back(e);
     const int nu = (int) order.size(), ngr = (nu + kGroup - 1) / kGroup;
     int32_t* abs_h = slot_h + R;
     int32_t* rel_h = abs_h + (nu + 1);
     for (int j = 0; j < nu; ++j) abs_h[j] = off[(size_t) order[(size_t) j]];
-    abs_h[nu] = R;
-    for (int gi = 0; gi < ngr; ++gi)
+    abs_h[nu] = R_gpu;
+    for (int gi = 0; gi < ngr; ++gi) {
+        const int j0 = gi * kGroup, ngx = std::min(kGroup, nu - j0);
         for (int qi = 0; qi <= kGroup; ++qi)
-            rel_h[gi * (kGroup + 1) + qi] = abs_h[std::min(nu, gi * kGroup + qi)] - abs_h[gi * kGroup];
+            rel_h[gi * (kGroup + 1) + qi] = abs_h[j0 + std::min(ngx, qi)] - abs_h[j0];
+    }
     const size_t ints = (size_t) (2 * R + (nu + 1) + ngr * (kGroup + 1));
     cudaMemcpyAsync(mb.grp, h_grp, ints * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     const int32_t* d_src = mb.grp;
     const int32_t* d_slot = mb.grp + R;
     const int32_t* d_abs = d_slot + R;
     const int32_t* d_rel = d_abs + (nu + 1);
-    mmq::quantize(lat ? hxl : cur, d_src, mb.xq, f.gu_type, nx, nx, R, s);   // the activations once, in expert order
+    if (R_gpu > 0) mmq::quantize(lat ? hxl : cur, d_src, mb.xq, f.gu_type, nx, nx, R_gpu, s);   // the activations once, in expert order
+    double cpu_ms = 0.0;
+    std::future<bool> cpu_fut;
+    if (R_cpu > 0) {
+        if (h_cdm_rows < R_cpu) {
+            if (sh_cdm_pend && sh_ev[1]) {
+                cudaEventSynchronize(sh_ev[1]);
+                sh_cdm_pend = false;
+            }
+            const int64_t want = std::max<int64_t>(R_cpu, h_cdm_rows + h_cdm_rows / 2);
+            host_free(h_cdm);
+            h_cdm_rows = 0;
+            if (!(h_cdm = static_cast<float*>(host_buf((size_t) want * n * sizeof(float)))))
+                return m.fail(err, "SSD CPU-share expert rows (out of memory)");
+            h_cdm_rows = want;
+        }
+        const bool wait_cdm = sh_cdm_pend;
+        sh_cdm_pend = false;
+        const double bytes = (double) f.bytes;
+        cpu_fut = std::async(std::launch::async, [this, &f, &off, &cpu_items, &cpu_ms, src_h, R_gpu, T, nx, bytes, cpu_units, wait_cdm]() -> bool {
+            const auto tc = clk::now();
+            cudaSetDevice(dev);
+            if (cact.size() < (size_t) T * kc::kNativeActBytes) cact.resize((size_t) T * kc::kNativeActBytes);
+            std::vector<char> need((size_t) T, 0);
+            for (const CpuItem& ci : cpu_items)
+                for (int32_t q = 0; q < ci.cnt; ++q) need[(size_t) src_h[off[(size_t) ci.e] + q]] = 1;
+            std::vector<int32_t> qidx;
+            qidx.reserve((size_t) T);
+            for (int t = 0; t < T; ++t)
+                if (need[(size_t) t]) qidx.push_back(t);
+            std::vector<kc::ExpertJobMulti> jobs;
+            jobs.reserve(cpu_items.size() * 2);
+            for (const CpuItem& ci : cpu_items) {
+                for (int32_t q0 = 0; q0 < ci.cnt; q0 += kc::MAXT) {
+                    kc::ExpertJobMulti jb;
+                    jb.blob = ci.g;
+                    jb.up = ci.u;
+                    jb.down = ci.d;
+                    jb.nt = std::min<int32_t>(kc::MAXT, ci.cnt - q0);
+                    for (int qi = 0; qi < jb.nt; ++qi) {
+                        const int32_t row = off[(size_t) ci.e] + q0 + qi;
+                        jb.nact[qi] = cact.data() + (size_t) src_h[row] * kc::kNativeActBytes;
+                        jb.out[qi] = h_cdm + (size_t) (row - R_gpu) * nx;
+                    }
+                    jobs.push_back(jb);
+                }
+            }
+            if (cudaEventSynchronize(sh_ev[2]) != cudaSuccess) return false;
+            const auto tw0 = clk::now();
+            struct QCtx {
+                const kc::NativeFmt* f;
+                const float* h_cx;
+                uint8_t* cact;
+                const int32_t* qidx;
+                int nq, nx;
+            } qctx{&f, h_cx, cact.data(), qidx.data(), (int) qidx.size(), nx};
+            std::lock_guard<std::mutex> lk(m.pool_mu);
+            const auto tp = clk::now();
+            if (qctx.nq >= 32) {
+                constexpr int kQChunk = 16;
+                const int ntasks = (qctx.nq + kQChunk - 1) / kQChunk;
+                m.pool->run_tasks(
+                    [](void* a, int ti) {
+                        const auto* c = static_cast<const QCtx*>(a);
+                        const int i0 = ti * 16, i1 = std::min(c->nq, i0 + 16);
+                        for (int i = i0; i < i1; ++i) {
+                            const int t = c->qidx[i];
+                            kc::native_quant_act(*c->f, c->h_cx + (size_t) t * c->nx, c->cact + (size_t) t * kc::kNativeActBytes);
+                        }
+                    },
+                    &qctx, ntasks);
+            } else {
+                for (int t : qidx) kc::native_quant_act(f, h_cx + (size_t) t * nx, cact.data() + (size_t) t * kc::kNativeActBytes);
+            }
+            if (wait_cdm && sh_ev[1] && cudaEventSynchronize(sh_ev[1]) != cudaSuccess) return false;
+            m.pool->run_split_multi_native(f, jobs.data(), (int) jobs.size());
+            const double work_ms = ms_since(tw0);
+            const double pool_ms = ms_since(tp);
+            cpu_ms = ms_since(tc);
+            if (pool_ms > 0.5 && cpu_units > 0.0) {
+                const double v = cpu_units * bytes / work_ms;
+                const double r = m.share_cpu_rate.load(std::memory_order_relaxed);
+                m.share_cpu_rate.store(r > 0.0 ? r + 0.3 * (v - r) : v, std::memory_order_relaxed);
+            }
+            return true;
+        });
+    }
     if (m.imx) {   // the imatrix collection: each routed expert's squared inputs (its tokens' FFN rows)
         cudaMemcpyAsync(imx_order, order.data(), (size_t) nu * sizeof(int32_t), cudaMemcpyHostToDevice, s);   // pageable: staged
         // moex (2026-11-27): a latent MoE's experts (Hy4-flash, ERNIE-5.5) read the latent rows, nx wide - the hidden rows
@@ -1083,7 +2007,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     auto flush = [&]() {
         if (gg.n <= gg.first) return;
         if (gn > 0) cudaStreamWaitEvent(s, copied[(size_t) gslots[gn - 1]], 0);   // the copies land in order
-        if (str.have)   // moex (§33): ... but a kept ring's were issued by different chunks
+        if (str.have || str.ram_ahead)   // moex (§33 / RAM_AHEAD): slots may have landed out of order
             for (int i = 0; i + 1 < gn; ++i) cudaStreamWaitEvent(s, copied[(size_t) gslots[i]], 0);
         if (!mmq::gather_native_group(gg, f.up_off, gu_half, f.down_off, d_bytes, mb.grp_gu, gub, mb.grp_d, db, s))
             for (int i = gg.first; i < gg.n; ++i) {
@@ -1115,7 +2039,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
         gu.xq = mb.xq;
         gu.bounds = d_abs + j0;
         gu.ids = mb.ident;
-        gu.total_rows = R;
+        gu.total_rows = R_gpu;
         gu.max_rows = maxr;
         gu.dst = mb.gu;
         gu.ld_dst = mb.ld_gu;
@@ -1167,6 +2091,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             if (gn == 0) give_back();
         }
     };
+    int n_gpu_streamed = 0;
     for (int j = 0; j < nu; ++j) {
         const int32_t e = order[(size_t) j];
         release_to(e);
@@ -1178,6 +2103,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             blob = ring + (size_t) sl * ring_stride;
             gslots[gn++] = sl;
             ++str.k;
+            ++n_gpu_streamed;
             if (!str.hold) st.streamed++;
         } else {
             const int32_t slot = m.resident[(size_t) il * E + e];
@@ -1195,6 +2121,25 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     }
     release_to(E);
     give_back();
+    if (time_ssd_copies && n_gpu_streamed >= 8) {
+        while (str.issued.load(std::memory_order_acquire) < kend && !str.stop.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        if (!str.stop.load(std::memory_order_acquire)) {
+            cudaEventRecord(ssd_sh_ev[1], cs);
+            ssd_sh_pend_bytes = (double) n_gpu_streamed * (double) f.bytes;
+            ssd_sh_pend_n_ssd = share_n_ssd;
+            ssd_sh_pend_n_gpu = n_gpu_streamed;
+        }
+    }
+    if (R_cpu > 0) {
+        const bool ok = cpu_fut.get();
+        hold_guard.release();
+        if (!ok) return m.fail(err, "the SSD CPU-share's FFN inputs failed to land");
+        cudaMemcpyAsync(mb.dm + (size_t) R_gpu * nx, h_cdm, (size_t) R_cpu * nx * sizeof(float), cudaMemcpyHostToDevice, s);
+        cudaEventRecord(sh_ev[1], s);
+        sh_cdm_pend = true;
+        st.ms_prefill_cpu += cpu_ms;
+    }
     if (lat) {   // the sum in the latent, then routed_up, the shared expert and the MLP's post-norm
         moe_combine_rows(mb.dm, d_slot, wts, nullptr, hml, nx, k, T, s);
         hy4_moe_out(il, T, out);
@@ -1964,6 +2909,7 @@ bool Stage::prompt_chunk(const int32_t* toks, const float* hand_in, int T, int64
         if (nextn && hp.arch == Arch::glm5 && ahead) add_layer(hp.n_layer);
         if (first_ahead_on && !str.seq.empty()) str.first_l = str.seq.front().l;   // (§59 P15)
         str.one_piece = one_piece;   // (moex, KEEP_DONE)
+        str.no_evict = stream_pic_no_evict(*this, [&](auto&& fn) { fn(pos0, T); });
         // moex (DSV41_PLAN §33), STRATA_DSV41_RING_KEEP=1: a call's chunks that stream one layer, the tails deferred - the
         // records stay in the ring for the call's later chunks, each of which reads only the routed ones it lacks (the slot of
         // an entry is its index: the ring holds the whole layer)
@@ -1980,6 +2926,8 @@ bool Stage::prompt_chunk(const int32_t* toks, const float* hand_in, int T, int64
             str.hold = true;
             str.have = &ring_have;
         }
+        if (str.gate && !str.lm_gate && !str.hold && !str.have && ram_ahead_min() > 0 && T >= ram_ahead_min())
+            str.ram_ahead = true;
         struct Join {
             Stream& s;
             ~Join() { stop_issuer(s); }
@@ -2013,6 +2961,7 @@ bool Stage::prompt_chunk(const int32_t* toks, const float* hand_in, int T, int64
         const bool can_stop = m.stop_layers && !run_snaps.empty();
         if (can_stop) run_snap_take(pos0);
         int64_t stopped_at = -1;   // the layer a stop came before
+        bool cone_stopped = false;   // moex: REPLAY_CONE=2 broke before target layers (skip stale dspark_inject)
         for (int64_t il = lb; il < le; ++il) {
             if (can_stop && m.stop_asked()) {
                 stopped_at = il;
@@ -2036,6 +2985,7 @@ bool Stage::prompt_chunk(const int32_t* toks, const float* hand_in, int T, int64
                 const int need = cone_rows(il, pl, Tl, tail_at);
                 if (need <= 0) {   // none of the rows left is read at this layer or later: the rest of the layers skip them
                     m.pl_add(le - il);
+                    cone_stopped = true;
                     break;
                 }
                 if (need < Tl) {
@@ -2063,7 +3013,7 @@ bool Stage::prompt_chunk(const int32_t* toks, const float* hand_in, int T, int64
             if (ce != cudaSuccess) return m.fail(err, std::string("prompt chunk: ") + cudaGetErrorString(ce));
             return true;
         }
-        if (m.dsp && last && !(m.replay_layer >= 0 && r0 >= T)) {   // DSpark: the trunk's output too, then the chunk's last
+        if (m.dsp && last && !(m.replay_layer >= 0 && r0 >= T) && !cone_stopped && !defer) {   // DSpark: the trunk's output too, then the chunk's last
             const int tail = std::min(Tl, dsp_rows);                  // rows into the drafter's rings
             dspark_capture((int) hp.n_layer, Tl - tail, tail);
             if (!dspark_inject(tail, pl + Tl - tail, err)) return false;
@@ -2101,16 +3051,21 @@ bool Stage::prompt_chunk(const int32_t* toks, const float* hand_in, int T, int64
 /// 127 positions before them: layer L runs [cut - 128 (n_layer - L), cut) - 2,432 rows at layer 21, 128 at layer 39, half the
 /// replay's 19 x 2,560.  Off with a drafter (DSpark, NextN, DFlash read more of the trunk's last rows)
 bool Stage::replay_cone() const {
-    static const bool on = [] {
+    static const int on = [] {
         const char* e = std::getenv("STRATA_DSV41_REPLAY_CONE");
-        return e && e[0] == '1';
+        return e ? std::atoi(e) : 0;
     }();
-    return on && hp.v41 && !m.dsp && !m.dfl && !m.mtp_on;
+    if (on <= 0 || !hp.v41 || m.dfl) return false;
+    if (on >= 2 && m.dsp && !m.dmtp && m.dsp_k(hp.n_layer) < 0 && dsp_rows <= 128) return true;
+    return !m.dsp && !m.mtp_on;
 }
 
 /// rows [pos, pos + T) going into layer il, serving the read start `cut` (the first after them): how many of the last ones it needs
 int Stage::cone_rows(int64_t il, int64_t pos, int T, int64_t cut) const {
-    const int64_t from = cut - (int64_t) 128 * (hp.n_layer - il);
+    // With DSpark (REPLAY_CONE=2), a chunk ending within dsp_rows of cut (the few tail tokens run via decode windows)
+    // must keep all dsp_rows at targets 37..39 so dspark_capture(37/38/39) stay row-aligned with dspark_inject.
+    const int64_t end = (m.dsp && last && cut > pos + T && cut - (pos + T) < dsp_rows) ? (pos + T) : cut;
+    const int64_t from = end - (int64_t) 128 * (hp.n_layer - il);
     return (int) std::clamp<int64_t>(pos + T - from, 0, T);
 }
 
@@ -2130,6 +3085,7 @@ bool Stage::tail_keep(int T, int64_t pos, int64_t cut, bool at_cut, std::string&
     t.cpre = c.take<float>((size_t) T * 24);
     t.dsel = c.take<int32_t>((size_t) T * hp.idx_topk);
     t.dcand = c.take<uint8_t>((size_t) T * cb);
+    t.dsp_feat = m.dsp && last ? c.take<float>((size_t) dsp_rows * m.dsp->tl.size() * (size_t) hp.n_embd) : nullptr;
     tail_rows_used += (c.off + 255) & ~(size_t) 255;
     cudaMemcpyAsync(t.R, R, (size_t) T * hcn * sizeof(float), cudaMemcpyDeviceToDevice, s);
     if (cpre) cudaMemcpyAsync(t.cpre, cpre, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, s);
@@ -2207,26 +3163,66 @@ bool Stage::prompt_tails(std::string& err, bool past_stop) {
                 if (m.resident[(size_t) il * E + e] < 0) str.seq.push_back({(int32_t) il, e});
             str.start[(size_t) il + 1] = str.seq.size();
         }
+        // Opt-in STRATA_DSV41_WINDOW_GATE=1: gate the deferred tails' stream too (each MoE layer's attention pass across
+        // all active pieces, then their routing union published so the issuer reads only routed experts before FFN halves).
+        bool tail_gate = false;
+        if (tail_gate_eligible(*this, true)) {
+            if (lw_grow((int) tails.size(), TM, err)) {
+                tail_gate = true;
+            } else {
+                cudaGetLastError();
+                fprintf(stderr, "strata-x: the window gate's buffers for deferred tails (GPU %d): %s - tails stream ungated\n", dev,
+                        err.c_str());
+                err.clear();
+                lw_off = true;
+            }
+        }
+        if (tail_gate) {
+            str.gate = true;
+            str.lm_gate = true;
+            str.routed.assign((size_t) m.n_load * E, 0);
+        }
+        str.no_evict = stream_pic_no_evict(*this, [&](auto&& fn) {
+            for (const TailRows& t : tails) fn(t.pos, t.T);
+        });
         struct Join {
             Stream& s;
             ~Join() { stop_issuer(s); }
         } join{str};
+        struct DspFeatGuard {
+            float*& dst;
+            float* orig;
+            ~DspFeatGuard() { dst = orig; }
+        } dfg{dsp_feat, dsp_feat};
         hb_total = str.seq.size();
         hb_issued = 0;
         start_issuer(*this, str);
+        const int kk = (int) hp.n_used;
+        auto route_tails = [&](int64_t il) -> bool {
+            return route_gated_group(
+                *this, il, (int) tails.size(), str, "the deferred tails' routing readback failed",
+                [&](int c) {
+                    const TailRows& t = tails[(size_t) c];
+                    if (t.T <= 0) return 0;
+                    R = t.R;
+                    cpre = t.cpre;
+                    dsel = t.dsel;
+                    dcand = t.dcand;
+                    img_pos0 = t.pos;
+                    return t.T;
+                },
+                err);
+        };
         bool stopped = false;
         for (int64_t il = m.replay_layer; il < le && !stopped; ++il) {
+            bool any_active = false;
             for (size_t ti = 0; ti < tails.size(); ++ti) {
-                if (!past_stop && m.stop_asked()) {
-                    stopped = true;
-                    break;
-                }
                 TailRows& t = tails[ti];
-                R = t.R;
-                cpre = t.cpre;
-                dsel = t.dsel;
-                dcand = t.dcand;
                 if (replay_cone() && t.T > 0) {   // moex (#108): the piece's rows this layer and the later ones still read
+                    R = t.R;
+                    cpre = t.cpre;
+                    dsel = t.dsel;
+                    dcand = t.dcand;
                     const int need = cone_rows(il, t.pos, t.T, t.cut);
                     if (need < t.T) {
                         if (need > 0) replay_shift(t.T, need);
@@ -2234,19 +3230,60 @@ bool Stage::prompt_tails(std::string& err, bool past_stop) {
                         t.T = std::max(need, 0);
                     }
                 }
-                if (t.T <= 0) {   // (a piece before its cut that no layer from here on reads: its units counted)
-                    m.pl_add(1);
-                    continue;
+                if (t.T > 0) any_active = true;
+            }
+            const int n_pass = tail_gate ? 2 : 1;
+            for (int pass = 0; pass < n_pass && !stopped; ++pass) {
+                const int half = !tail_gate ? 0 : pass == 0 ? 1 : 2;
+                if (tail_gate && half == 2 && hp.is_moe(il) && !m.last_ring_only(il)) {
+                    if (!route_tails(il)) return false;
                 }
-                if (hp.is_moe(il)) {
-                    str.k = str.start[(size_t) il];
-                    str.hold = ti + 1 < tails.size();
+                for (size_t ti = 0; ti < tails.size(); ++ti) {
+                    if (pass == 0 && (!tail_gate || ti == 0) && !past_stop && m.stop_asked()) {
+                        stopped = true;
+                        break;
+                    }
+                    TailRows& t = tails[ti];
+                    if (t.T <= 0) {   // (a piece before its cut that no layer from here on reads: its units counted)
+                        if (half != 1) m.pl_add(1);
+                        continue;
+                    }
+                    R = t.R;
+                    cpre = t.cpre;
+                    dsel = t.dsel;
+                    dcand = t.dcand;
+                    if (m.dsp && last && t.dsp_feat) dsp_feat = t.dsp_feat;
+                    if (half != 1 && hp.is_moe(il) && !m.last_ring_only(il)) {
+                        str.k = str.start[(size_t) il];
+                        str.hold = false;
+                        for (size_t tj = ti + 1; tj < tails.size(); ++tj)
+                            if (tails[tj].T > 0) {
+                                str.hold = true;
+                                break;
+                            }
+                    }
+                    if (tail_gate && half == 2 && hp.is_moe(il) && !m.last_ring_only(il)) {
+                        str.pre_ids = lw_ids + ti * (size_t) lw_cap * (size_t) kk;
+                        str.pre_wts = lw_wts + ti * (size_t) lw_cap * (size_t) kk;
+                    }
+                    hb_il = (int) il;
+                    hb_c = (int) ti;
+                    const bool lay_ok = prompt_layer((int) il, t.T, t.pos, str, err, half);
+                    str.pre_ids = nullptr;
+                    str.pre_wts = nullptr;
+                    if (!lay_ok) return false;
+                    if (half != 2 && t.snap) run_snap_layer(il, *t.snap);
+                    if (half != 1) m.pl_add(1);
+                    if (half != 1 && il == le - 1 && m.dsp && last) {
+                        const int tail = std::min(t.T, dsp_rows);
+                        dspark_capture((int) hp.n_layer, t.T - tail, tail);
+                        if (!dspark_inject(tail, t.pos + t.T - tail, err)) return false;
+                        if (t.snap)
+                            for (int64_t j = 0; j < m.dsp->n; ++j) run_snap_layer(m.dsp->base + j, *t.snap);
+                    }
                 }
-                hb_il = (int) il;
-                hb_c = (int) ti;
-                if (!prompt_layer((int) il, t.T, t.pos, str, err)) return false;
-                m.pl_add(1);
-                if (t.snap) run_snap_layer(il, *t.snap);
+                if (!stopped && !any_active && half != 1 && hp.is_moe(il) && !m.last_ring_only(il))
+                    str.consumed.store(str.start[(size_t) il + 1], std::memory_order_release);
             }
         }
         if (stopped) {
@@ -2605,6 +3642,9 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
             str.lm_gate = true;
             str.routed.assign((size_t) m.n_load * E, 0);
         }
+        str.no_evict = stream_pic_no_evict(*this, [&](auto&& fn) {
+            for (const LmChunk& c : w) fn(c.pos0, c.T);
+        });
         struct Join {
             Stream& s;
             ~Join() { stop_issuer(s); }
@@ -2618,47 +3658,15 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
         // after, so the FFN half reads what it reads without the pass.  (It repeats prompt_layer's FFN-half front and moe_prompt's
         // routing: keep the three alike.)
         const int kk = (int) hp.n_used;
-        const size_t hcn = (size_t) hp.hc * n;
         auto route_window = [&](int64_t il) -> bool {
-            const auto tr = clk::now();   // (the pass's time is the MoE's, as moe_prompt's routing is; its readbacks the wait)
-            const Layer& l = L[(size_t) il];
-            std::vector<int32_t> cnt((size_t) E, 0);
-            int rows = 0;
-            if (!m.last_ring_only(il))   // (its FFN half does not run: nothing routed, every entry goes back unread)
-                for (int c = 0; c < K; ++c) {
-                    const int T = w[(size_t) c].T, Rk = T * kk;
+            return route_gated_group(
+                *this, il, K, str, "a gated window's routing readback failed",
+                [&](int c) {
                     lm_rows(c);
                     img_pos0 = w[(size_t) c].pos0;
-                    cudaMemcpyAsync(lw_cpre, cpre, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, s);
-                    for (int b0 = 0; b0 < T; b0 += SB) {
-                        const int tn = std::min(SB, T - b0);
-                        mix_in((int) il, tn, R + (size_t) b0 * hcn, cur + (size_t) b0 * n, coef + (size_t) b0 * 24, false);
-                    }
-                    cudaMemcpyAsync(cpre, lw_cpre, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, s);
-                    if (!sync_check("FFN norm", (int) il, err) || !nan_check("FFN norm", (int) il, cur, (size_t) T * n, err)) return false;
-                    gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);
-                    route((int) il, T, d_toks, m.prompt_pen_for(il));
-                    strong_mark((int) il, T);   // (STRATA_DSV41_STRONG_LEARN, as moe_prompt's)
-                    if (!sync_check("MoE routing", (int) il, err)) return false;
-                    cudaMemcpyAsync(lw_ids + (size_t) c * lw_cap * kk, ids, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToDevice, s);
-                    cudaMemcpyAsync(lw_wts + (size_t) c * lw_cap * kk, wts, (size_t) Rk * sizeof(float), cudaMemcpyDeviceToDevice, s);
-                    cudaMemcpyAsync(h_ids, ids, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
-                    cudaEventRecord(ev, s);
-                    const auto tw = clk::now();
-                    if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "a gated window's routing readback failed");
-                    st.ms_prefill_wait += ms_since(tw);
-                    strong_take();
-                    m.lead_trace(il, T, kk, h_ids, router, l.probs_b, s, di);   // (LEAD_TRACE, as moe_prompt's)
-                    for (int i = 0; i < Rk; ++i) {
-                        const int e = h_ids[i];
-                        if (e < 0 || e >= E) return m.fail(err, "router produced expert " + std::to_string(e));
-                        cnt[(size_t) e]++;
-                    }
-                    rows += T;
-                }
-            gate_publish(str, il, cnt, rows);
-            st.ms_prefill_moe += ms_since(tr);
-            return true;
+                    return w[(size_t) c].T;
+                },
+                err);
         };
         // 4. the running state's copies: the window's start (when no copy holds it yet: a call's first window) and each
         //    chunk end, put together as each layer finishes that chunk
@@ -3071,9 +4079,16 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     finalize_swaps(true);   // a copy in flight into a slot must land before the slot is lent
     // STRATA_DSV41_PROMPT_KEEP: the slots this call reads into or copies from stay put until it returns (its refill included)
     prompt_keep_reset();
+    if (rio) {
+        std::lock_guard<std::mutex> lk(rio->mu);
+        rio->prompt_start_clock = rio->clock;
+    }
     struct KeepEnd {
         Engine::Impl& m;
-        ~KeepEnd() { m.prompt_keep_reset(); }
+        ~KeepEnd() {
+            m.prompt_keep_reset();
+            if (m.route_bias_prompt && route_bias_refresh()) m.route_pen_update();   // opt-in STRATA_DSV41_ROUTE_BIAS_REFRESH=1
+        }
     } keep_end{*this};
     const auto t_all = clk::now();
     // a small / mid-size segment: no stream, the non-resident experts on the CPU pool (EngineOptions::cpu_read; -1: auto, the
@@ -3316,15 +4331,27 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     // chunk's engram rows (Impl::eg_urgent)
     static const bool eg_urgent_env = std::getenv("STRATA_DSV41_EG_URGENT") && std::getenv("STRATA_DSV41_EG_URGENT")[0] == '1';
     eg_urgent = eg && eg_urgent_env;
-    // moex (DSV41_PLAN §30), opt-in STRATA_DSV41_TAIL_BATCH=1: the last stage defers the call's tails (two or more pieces: a
-    // chunk with rows in the last replay_tail before a read start, as the chunk loop below cuts them) to one run after its
-    // chunks, each replayed layer streamed once for all of them (Stage::prompt_tails); the lend gives it up without the room
+    // moex (DSV41_PLAN §30), opt-in STRATA_DSV41_TAIL_BATCH=1: the last stage defers the call's tails (two or more pieces, or
+    // one piece on a 3+ chunk call when STRATA_DSV41_RING_KEEP=1 keeps layer 20 in its ring) to one run after its chunks, each
+    // replayed layer streamed once for all of them (Stage::prompt_tails); with --draft-dspark, requires opt-in
+    // STRATA_DSV41_TAIL_BATCH_DSPARK=1 (and all target layers in [replay_layer, n_layer]).  The lend gives it up without the room.
     static const bool tb_env = std::getenv("STRATA_DSV41_TAIL_BATCH") && std::getenv("STRATA_DSV41_TAIL_BATCH")[0] == '1';
+    static const bool tb_dsp_env = std::getenv("STRATA_DSV41_TAIL_BATCH_DSPARK") && std::getenv("STRATA_DSV41_TAIL_BATCH_DSPARK")[0] == '1';
+    static const bool rk_env = std::getenv("STRATA_DSV41_RING_KEEP") && std::getenv("STRATA_DSV41_RING_KEEP")[0] == '1';
     for (auto& gp : stages) {
         gp->tail_batch = false;
         gp->tail_cap = 0;
     }
-    if (tb_env && hp.v41 && replay_layer >= 0 && stages.size() >= 2 && pctl && !dsp && !dfl && !mtp_on && replay_ends.size() >= 2 &&
+    bool dsp_tail_ok = !dsp;
+    if (tb_dsp_env && dsp && !dmtp && replay_layer >= 0) {
+        dsp_tail_ok = true;
+        for (int64_t tl : dsp->tl)
+            if (tl < replay_layer || tl > hp.n_layer) dsp_tail_ok = false;
+    }
+    const bool nextn_on = mtp_on && !dsp && !dfl && !dfy;
+    const bool single_ring_keep = rk_env && plan.size() >= 3 && !replay_ends.empty();
+    if (tb_env && hp.v41 && replay_layer >= 0 && stages.size() >= 2 && pctl && dsp_tail_ok && !dfl && !dfy && !nextn_on &&
+        (replay_ends.size() >= 2 || single_ring_keep) &&
         replay_layer >= stages.back()->lb && replay_layer < stages.back()->le) {
         int pieces = 0, rows = 0, at_cut = 0;
         size_t pj = 0;
@@ -3343,23 +4370,55 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
             }
             c0 += T;
         }
-        stages.back()->tail_batch = pieces >= 2;
+        stages.back()->tail_batch = pieces >= 2 || (single_ring_keep && pieces >= 1);
         stages.back()->tail_cap = pieces;
         stages.back()->tail_rows_cap = rows;
         stages.back()->tail_snap_cap = at_cut;
     }
     const auto t_lend = clk::now();
-    for (size_t si = 0; si < stages.size(); ++si) {
-        Stage& g = *stages[si];
-        g.lm_k = si == 0 ? lm_k : 0;
-        g.lm_win = si == 0 ? lm_w : 0;
-        if (!g.lend(TM, sub, g.lm_k > 0 ? lm_ring : ring, err)) {
+    if (rio && rio->keep_on && lent_key.empty()) lent_key.assign((size_t) n_xl * hp.n_expert, 0);
+    if (lend_buf_on()) lend_buf_begin_prompt();
+    if (lend_persist_on() && stages.size() >= 2) {
+        for (size_t si = 0; si < stages.size(); ++si) {
+            stages[si]->lm_k = si == 0 ? lm_k : 0;
+            stages[si]->lm_win = si == 0 ? lm_w : 0;
+        }
+        std::vector<std::string> lerrs(stages.size());
+        std::vector<std::future<bool>> lfuts;
+        lfuts.reserve(stages.size());
+        for (size_t si = 0; si < stages.size(); ++si)
+            lfuts.push_back(std::async(std::launch::async, [&, si] {
+                Stage& g = *stages[si];
+                return g.lend(TM, sub, g.lm_k > 0 ? lm_ring : ring, lerrs[si]);
+            }));
+        bool lend_ok = true;
+        for (size_t si = 0; si < stages.size(); ++si)
+            if (!lfuts[si].get()) {
+                if (lend_ok) err = lerrs[si];
+                lend_ok = false;
+            }
+        reset_dev_cache();
+        if (!lend_ok) {
             for (auto& g2 : stages) {
                 g2->give_back_slots();
                 g2->lm_k = 0;
                 g2->lm_win = 0;
             }
             return false;
+        }
+    } else {
+        for (size_t si = 0; si < stages.size(); ++si) {
+            Stage& g = *stages[si];
+            g.lm_k = si == 0 ? lm_k : 0;
+            g.lm_win = si == 0 ? lm_w : 0;
+            if (!g.lend(TM, sub, g.lm_k > 0 ? lm_ring : ring, err)) {
+                for (auto& g2 : stages) {
+                    g2->give_back_slots();
+                    g2->lm_k = 0;
+                    g2->lm_win = 0;
+                }
+                return false;
+            }
         }
     }
     if (rio) rio->us_lend.fetch_add((int64_t) (ms_since(t_lend) * 1000.0), std::memory_order_relaxed);
@@ -3370,6 +4429,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     for (size_t si = 0; si + 1 < stages.size(); ++si) {   // the hand-off double buffers, a chunk's rows
         Stage& g = *stages[si];
         if (g.h_hand_rows < TM) {
+            elastic_ensure_room(2ull * (size_t) TM * (row_bytes + pre_bytes));
             g.h_hand_rows = 0;
             for (float*& hb : g.h_hand) {
                 host_free(hb);
@@ -3418,6 +4478,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
             for (uint8_t* hb : g0.lmh) host_free(hb);
             g0.lmh.assign((size_t) lm_w, nullptr);
             g0.lmh_bytes = 0;
+            elastic_ensure_room((uint64_t) lm_w * bytes);
             for (uint8_t*& hb : g0.lmh)
                 if (!(hb = static_cast<uint8_t*>(host_buf(bytes)))) {
                     for (uint8_t* p : g0.lmh) host_free(p);
@@ -3433,6 +4494,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
             for (float* hb : g0.h_lm) host_free(hb);
             g0.h_lm.assign((size_t) std::max(0, lm_k - 2), nullptr);
             g0.h_lm_rows = 0;
+            if (lm_k > 2) elastic_ensure_room((uint64_t) (lm_k - 2) * (size_t) TM * (row_bytes + pre_bytes));
             for (float*& hb : g0.h_lm)
                 if (!(hb = static_cast<float*>(host_buf((size_t) TM * (row_bytes + pre_bytes))))) {
                     for (auto& g2 : stages) g2->give_back_slots();
@@ -3586,6 +4648,20 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
             c0 += T;
         }
         Stage& g0 = *stages[0];
+        // Pre-allocate deferred-tail gating buffers on the last stage before the window loop starts (while no async GPU 1 work
+        // is in flight) so TAIL_AHEAD's pin_only check knows whether prompt_tails will actually gate or fall back to ungated.
+        if (stages.back()->tail_batch && stages.back()->tail_cap > 0 && tail_gate_eligible(*stages.back(), false)) {
+            Stage& gl = *stages.back();
+            std::string lw_err;
+            const int tail_tm = replay_tail > 0 ? std::min(TM, (int) replay_tail) : TM;
+            if (!gl.lw_grow(gl.tail_cap, tail_tm, lw_err)) {
+                cudaGetLastError();
+                fprintf(stderr, "strata-x: the window gate's buffers for deferred tails (GPU %d): %s - tails stream ungated\n", gl.dev,
+                        lw_err.c_str());
+                gl.lw_off = true;
+            }
+            reset_dev_cache();
+        }
         std::future<bool> s1;   // the next stage's run of the window before: its chunks one after the other
         const size_t wk = (size_t) (lm_w > 0 ? lm_w : lm_k);   // (moex, §63: a host window's chunks)
         for (size_t a = 0; a < cks.size() && ok; a += wk) {
@@ -3606,9 +4682,17 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
             static const bool tail_ahead_env = std::getenv("STRATA_DSV41_TAIL_AHEAD") && std::getenv("STRATA_DSV41_TAIL_AHEAD")[0] == '1';
             g0.lm_release = false;
             if (tail_ahead_env && b == cks.size() && rio && rio->keep_on && stages.back()->tail_batch && replay_layer >= 0) {
-                tail_ahead_start(replay_layer, stages.back()->le);
+                const Stage& gl = *stages.back();
+                // When prompt_tails is gated with prompt route bias, keep TAIL_AHEAD pin-only: speculative reads of all
+                // uncached tail experts read unrouted experts from SSD and evict warm prompt cache.  Matches prompt_tails'
+                // exact gating condition (including lw_off fallback) so ungated tails keep normal read-ahead.
+                const bool pin_only = route_bias_prompt && tail_gate_eligible(gl, false);
+                tail_ahead_start(replay_layer, gl.le, pin_only);
                 g0.lm_release = true;
             }
+            // Opt-in STRATA_DSV41_ROUTE_BIAS_REFRESH=1: refresh GPU 0's prompt route-bias table before each window after the first
+            // (changes routing and outputs; may vary across runs when concurrent GPU 1 evictions modify shared pools).
+            if (a > 0 && route_bias_prompt && route_bias_refresh()) route_pen_update_range(g0.lb, g0.le);
             // (moex, §63) a host window's rows come back into the buffers the next stage reads the window before from: it finishes
             // that one first - with two sets (LM_HOST=2) the window before's are the other set's, and the next stage runs that
             // window while this one does
@@ -3752,6 +4836,12 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
             // to the end first: the cuts it passed keep their checkpoints, as without the deferral; its live state goes
             const bool was_stopped = pctl->stopped.load();
             tail_ahead_stop();   // (moex, §37: the reads still queued promoted: the tails' run reads the records from the cache)
+            if (rio) {
+                std::lock_guard<std::mutex> lk(rio->mu);
+                rio->long_now = false;   // no later windows remain (also covers TAIL_AHEAD=0)
+                rio->prefer_ge = -1;
+            }
+            if (route_bias_prompt && route_bias_refresh()) route_pen_update_range(replay_layer, gl.le);   // opt-in STRATA_DSV41_ROUTE_BIAS_REFRESH=1
             set_dev(gl.dev);
             const auto t_tails = clk::now();
             bool ran = false;
@@ -3804,7 +4894,16 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     // window stopped or failed never reached the tails' run, which stops it (the audit of 2026-10-24); a no-op when not running
     tail_ahead_stop();
     const auto t_refill = clk::now();
-    for (auto& gp : stages) gp->refill_issue();   // every stage's copies queued, then waited for
+    if (lend_persist_on() && stages.size() >= 2) {
+        std::vector<std::future<void>> rfuts;
+        rfuts.reserve(stages.size());
+        for (auto& gp : stages)
+            rfuts.push_back(std::async(std::launch::async, [p = gp.get()] { p->refill_issue(); }));
+        for (auto& f : rfuts) f.get();
+        reset_dev_cache();
+    } else {
+        for (auto& gp : stages) gp->refill_issue();   // every stage's copies queued, then waited for
+    }
     for (auto& gp : stages) gp->refill_finish();
     for (auto& gp : stages) {   // moex (#76): the window's buffers were the loan's
         gp->lm_k = 0;

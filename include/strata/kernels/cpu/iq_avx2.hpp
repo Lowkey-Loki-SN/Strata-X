@@ -30,6 +30,7 @@ void iq256_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const 
 inline constexpr int kIq256Gather = 1;
 inline constexpr int kIq256Vnni = 2;
 inline constexpr int kIq256Wide = 4;
+inline constexpr int kIq256Zmm = 8;
 /// The variant iq256_gu_rows / iq256_rows take on the calling thread.
 int iq256_variant() noexcept;
 /// Every variant bit this build and this CPU can run (tests and benches).
