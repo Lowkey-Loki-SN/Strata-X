@@ -50,30 +50,40 @@ not measured. A token is roughly ¾ of an English word.
 | ERNIE-5.5-Flash, the IQ3_S / IQ4_XS set | 31.1-31.7 tokens/s ³ | not measured ³ | 2026-11-27 |
 | ERNIE-5.5-Flash, the IQ3_XXS / IQ4_XS set | 32.8 tokens/s | 591 tokens/s (20,582 tokens) | 2026-11-25 |
 | Hy4-flash, AngelSlim's Q4_K_M, DFly2, 250K tokens deep | 22.9-25.5 tokens/s | 416 tokens/s (217,741 tokens) | 2026-11-19 |
-| DeepSeek-V4.1-Flash, Unsloth's UD-Q2_K_XL experts | 21.2 tokens/s | ~350 tokens/s (~16K tokens) ¹ | 2026-11-10 |
-| DeepSeek-V4.1-Flash, the release's MXFP4 experts | 11.3-13.2 tokens/s ² | ~215 tokens/s (~16K tokens), 154.5 GB of experts from the SSD ² | 2026-11-09/10 |
+| DeepSeek-V4.1-Flash, Unsloth's UD-Q2_K_XL experts, DSpark | 26.8 tokens/s (29.5 clean) ¹ | 396 tokens/s (16K), 373 tokens/s (68K) ¹ | 2026-12-04/05 |
+| DeepSeek-V4.1-Flash, the release's MXFP4 experts, DSpark | 16.6 tokens/s (15.5-17.7) ² | 199 tokens/s (16K), 292 tokens/s (68K) ² | 2026-12-04/05 |
 | MiMo-V2.6-Flash, an SX-124G set | 26.2 tokens/s | 513-519 tokens/s (8,192 tokens) | 2026-10-13 |
 | GLM-5.3-Flash, Unsloth's UD-IQ3_XXS, MTP | 21.4 tokens/s | 485-490 tokens/s (8,192 tokens) | 2026-10-13 |
 | DeepSeek-V4-Flash, UD-IQ3_S, MTP | 24.6 tokens/s | 549 tokens/s (8K tokens) | 2026-10-10 |
 
-¹ A cold read in a test layout (route bias off, 2,000 expert slots, a 30 GiB SSD cache, no warm start). How much of it
-came from the SSD was not recorded. Over 2.2 hours of use, the drive read at most 13 MB per decoded token with this set,
-prompts included.
+¹ Measured with `strata-dsv41-ud-q2kxl.json`'s settings (DSpark on, decode route bias 0.5, prompt route bias 0.3, 90 GiB
+SSD cache + elastic Tier-2b). Decode: a 12-turn session (`2026-12-04`, 28,843 generated tokens across 472-2,971-token
+turns) averaged 26.8 tokens/s overall and 29.5 tokens/s across the 10 turns without a drive slow-mode episode
+(27.7-32.3 per non-slow turn; 16.0-18.6 on the 2 slow-mode turns; 11.3 MB read from the SSD per decoded token, prompts
+included). Prompt reading: a cold-cache 4-turn benchmark (`2026-12-05`, also setting `STRATA_DSV41_LM_GUESS=48` on a
+build whose `STRATA_DSV41_SPEC_OPT=1` included `STRATA_DSV41_SPEC_FILTER=1`'s filters) read 16,015 cold tokens at
+396 tokens/s (25.7 GB from the SSD, 0 slow episodes) and 68,017 cold disjoint tokens at 373 tokens/s (66.6 GB from the
+SSD, including 1 slow episode); greedy 128-token decode in that cold run ran 22.5 tokens/s cold and 27.4-28.2 tokens/s
+warm.
 
-² A cold first turn in the notes' comparison of three engines (route bias off): 8,219 expert records of 18.8 MB came from
-the SSD and 4,287 from its RAM cache, and the drive read 220 GB over the whole turn. The decode figures count only the
-requests the drive's slow mode did not hit (those it hit ran at 2.4-4.1 tokens/s). Over two 12-hour days, the drive read
-~150 MB per decoded token with this set, prompts included.
+² Measured with `strata-dsv41-native.json`'s settings (DSpark on, decode route bias 0.3, 90 GiB SSD cache + elastic
+Tier-2b). Decode: a 12-turn session (`2026-12-04`, 29,634 generated tokens across 472-2,970-token turns) averaged
+16.6 tokens/s (15.5-17.7 across all 12 turns, 0 slow episodes; 98.3 MB read from the SSD per decoded token, prompts
+included). Prompt reading: a cold-cache 4-turn benchmark (`2026-12-05`, on the same pre-split `SPEC_OPT` build as ¹)
+read 16,015 cold tokens at 199 tokens/s (149.2 GB from the SSD, 0 slow episodes) and 68,017 cold disjoint tokens at
+292 tokens/s (375.7 GB from the SSD, including 1 slow episode); greedy 128-token decode in that cold-disjoint run ran
+11.7-12.2 tokens/s on the first two turns and 7.3-10.5 tokens/s after the cold 68K jump.
 
 ³ The engine's own benchmark at the run config's settings, not through the server: 512 greedy tokens after a 256-token
 warm-up, one prompt, three runs back to back. The IQ3_XXS / IQ4_XS set read 32.3-33.2 tokens/s the same way, the same
 day; its row is through the server. Prompt reading was not measured for the IQ3_S set.
 
 The prompts, their lengths and the runs differ from row to row; the Hy4-flash row is a 250K-token conversation through
-the server at its run config's sampling, the others shorter prompts. Each number, with how it was measured, is in the
-notes: [ERNIE55_PLAN.md](moex/docs/ERNIE55_PLAN.md) §8 and §10, [HY4_PORT.md](moex/docs/HY4_PORT.md),
-[DSV41_PLAN.md](moex/docs/DSV41_PLAN.md) §72-§76, [PORT_AUDIT_ALL.md](moex/docs/PORT_AUDIT_ALL.md) §5 and
-[MXFP4.md](moex/docs/MXFP4.md).
+the server at its run config's sampling, the others shorter or multi-turn benchmarks. The other models' measurements and
+DeepSeek-V4.1's earlier baselines are in the notes: [ERNIE55_PLAN.md](moex/docs/ERNIE55_PLAN.md) §8 and §10,
+[HY4_PORT.md](moex/docs/HY4_PORT.md), [DSV41_PLAN.md](moex/docs/DSV41_PLAN.md) §72-§76,
+[PORT_AUDIT_ALL.md](moex/docs/PORT_AUDIT_ALL.md) §5 and [MXFP4.md](moex/docs/MXFP4.md); the two DeepSeek-V4.1 rows
+above are from the `2026-12-04/05` runs described in footnotes ¹ and ².
 
 ## What you need
 
