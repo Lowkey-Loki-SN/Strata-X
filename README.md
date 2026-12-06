@@ -204,7 +204,7 @@ Each one's tokenizer comes from its first GGUF file, into the folder below:
 DeepSeek-V4.1-Flash's routed experts do not fit on this machine: the release's MXFP4 experts alone are 288.8 GB, more than
 its 40 GB of VRAM and 125 GiB of RAM together. The engine reads the experts it holds nowhere else from the NVMe drive while
 it works, and much of the fork's DeepSeek-V4.1 work went into making that usable. The main parts, each measured on the
-machine above, several on earlier expert packs than today's ([DSV41_PLAN.md](moex/docs/DSV41_PLAN.md) has the
+machine above, several on earlier expert packs than today's ([DSV41_PLAN.md](moex/docs/DSV41_PLAN.md) has the earlier
 measurements and their conditions):
 
 - **Reads that bypass the page cache.** Experts in neither VRAM nor RAM are read with O_DIRECT straight into pinned memory
@@ -232,6 +232,40 @@ measurements and their conditions):
 
 The result is the two DeepSeek-V4.1 rows of the speed table. The switches are in the templates
 (`moex/configs/strata-dsv41-*.json`), and the engine prints the DeepSeek switches it was started with.
+
+### Route-bias quality (KLD)
+
+Route bias is opt-in — remove `STRATA_DSV41_ROUTE_BIAS` (and `STRATA_DSV41_ROUTE_BIAS_PROMPT` /
+`STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN`) from your run config's `"env"` (or leave them unset when running `strata-x`
+directly) for exact routing at the cost of more SSD reads. With it on, an uncached SSD expert is still picked whenever
+its routing score leads the best unchosen resident alternative by more than the margin; only borderline ties move to
+VRAM/RAM.
+
+Measured on Unsloth's `UD-Q2_K_XL` experts (`--ssd-cache-gib 90`, scored against the native MXFP4 release; `2026-12-01`
+runs used the strong-need profile with `STRATA_DSV41_PROMPT_KEEP_DONE=1`, plus `STRATA_DSV41_FREE_REFILLED=1` on the
+`0.5` / `0.3` template row, before later elastic Tier-2b / Strong-SLRU / DSpark additions; the exact-routing and
+decode-only `0.3` WikiText baselines were measured `2026-11-29` on the same set and text with the learned profile):
+
+| Routing setup (`UD-Q2_K_XL` vs. native MXFP4) | Code/agent decode (`2,047` tok): KLD / same top-1 / PPL ratio | WikiText prompt + decode (`16 × 512`, `4,080` tok): KLD / same top-1 / PPL ratio |
+| --- | ---: | ---: |
+| Exact routing *(route bias off)* | `0.0303 ± 0.0016` / `94.24%` / `1.0152` | `0.1230 ± 0.0066` / `92.35%` / `1.0738` |
+| Decode `0.3` only *(prompt bias off)* | — *(not separately measured)* | `0.1256 ± 0.0066` (`+0.0026`) / `92.16%` / `1.0709` |
+| Decode `0.3` + prompt `0.3` | `0.0332 ± 0.0018` (`+0.0029`) / `94.14%` / `1.0186` | `0.1347 ± 0.0073` (`+0.0117`) / `92.28%` / `1.0669` |
+| Decode `0.5` + prompt `0.3` *(`strata-dsv41-ud-q2kxl.json`)* | `0.0336 ± 0.0018` (`+0.0033`) / `94.09%` / `1.0177` \* | `0.1390 ± 0.0076` (`+0.0160`) / `92.08%` / `1.0622` |
+| Decode `0.5` + prompt `0.5` | `0.0328 ± 0.0017` (`+0.0025`) / `93.89%` / `1.0176` | `0.1448 ± 0.0080` (`+0.0218`) / `92.06%` / `1.0718` |
+
+\* The `2026-12-01` `--kld-mode windows` code/agent checks ran prior to the `Engine::prefill()` prompt-margin fix (which
+the `0.1390` WikiText run already included), so in the `0.0336` run both the 2,048-token context prefix and the 2,047
+scored tokens ran at margin `0.5`; on the current engine, `--kld-mode windows` applies `STRATA_DSV41_ROUTE_BIAS_PROMPT`
+(`0.0` when off, `prompt_margin` / `route_margin` when on) across the prefix.
+
+For scale: quantizing from native MXFP4 down to `UD-Q2_K_XL` alone is `0.1230` KLD on WikiText (Unsloth's 1.7-bit
+`UD-IQ1_S` experts at exact routing measured `0.4476 ± 0.0174` KLD and `83.87%` same top-1 on the same `2026-11-29`
+`16 × 512` WikiText check against native MXFP4). Adding `strata-dsv41-ud-q2kxl.json`'s route bias (`0.5` decode, `0.3`
+prompt) adds `+0.0160` KLD (`-0.27` points same top-1) on WikiText, and `+0.0033` KLD (`-0.15` points same top-1) on
+code/agent decode (at `0.5` across both halves, as noted in \*). Direct KLD of decode-only `0.3` on the full native
+MXFP4 weights themselves was not separately measured; `strata-dsv41-native.json` keeps prompt route bias off (`0.3`
+decode only).
 
 ## Switches for other setups
 
