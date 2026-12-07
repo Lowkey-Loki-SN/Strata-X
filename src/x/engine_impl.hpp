@@ -799,6 +799,7 @@ public:
     static constexpr int kRecBounce = 32;
     std::vector<uint8_t*> rbounce;
     std::vector<cudaEvent_t> rbounce_ev;
+    std::vector<uint8_t> rbounce_used;   ///< opt-in STRATA_DSV41_BOUNCE_CACHE=1: set when prompt writes rbounce[b]
     int rbounce_next = 0;
     /// Dedicated 8-slot pinned staging ring for unpinned Tier-2b and lend-buffer H2D/D2H transfers (opt-in elastic / lend_buf;
     /// never shared with rbounce/Prefetch so zero aliasing)
@@ -1002,6 +1003,7 @@ public:
     /// moex (DSV41_PLAN §37): this layer-major window is the call's last and the tails are read ahead meanwhile - each layer's
     /// kept cache slots are released once its chunks' MoE has run (an event on the compute stream after the layer)
     bool lm_release = false;
+    bool lm_release_dpin_only = false;   ///< opt-in STRATA_DSV41_DEEP_RING=1: release only deep pins (dpin) on non-last windows
     std::vector<cudaEvent_t> rel_ev;
     size_t keep_stride = 0;   ///< the call's ring keeps those layers' records: a whole layer at their blob (lend); 0: no keep
     bool chunk_stopped = false;   ///< the last prompt_chunk ended at a stop before its layers were done
@@ -1492,6 +1494,7 @@ struct Engine::Impl {
             int eblock = -1;           ///< index into elastic_blocks (-1 for Tier-2a pinned slots)
             uint64_t pin = 0;
             int pool = 0;              ///< the size class it belongs to (pool_stride)
+            bool bounce = false;       ///< opt-in STRATA_DSV41_BOUNCE_CACHE=1: aliased prompt rbounce buffer
         };
         std::vector<Slot> cs;
         /// --ssd-cache-gib: one pool of slots per record size (a mixed pack's Q3_K and Q2_K layers), each its share of the
@@ -1510,6 +1513,15 @@ struct Engine::Impl {
         std::vector<int> block_first, block_n;
         std::vector<uint8_t> lent;
         std::vector<int> lent_blocks;
+        struct BounceSlot {
+            int slot = -1;
+            int stage = -1;
+            int b = -1;
+            int64_t saved_key = -1;
+            uint64_t saved_tick = 0;
+            uint64_t saved_strong_tick = 0;
+        };
+        std::vector<BounceSlot> bounce_cache_slots;   ///< opt-in STRATA_DSV41_BOUNCE_CACHE=1: prompt rbounce buffers borrowed by decode cache
         /// Elastic Tier-2b (opt-in STRATA_DSV41_ELASTIC_FLOOR_GIB): pageable unpinned mmap blocks (never cudaHostRegister'd);
         /// watchdog polls every 250 ms and releases cold free blocks via MADV_DONTNEED when MemAvailable drops below floor or memory PSI spikes
         bool elastic_on = false;
@@ -1555,7 +1567,7 @@ struct Engine::Impl {
         /// moex (DSV41_PLAN §63): a call read in one host window - its read-ahead takes the least recently used slot past the share,
         /// up to deep_cap held at once (dpin: such a slot, deep_n of them; a layer's go back once its chunks have run it,
         /// prompt_keep_release), so the drive reads layers ahead while GPU 0 runs a long one; adm_deep counts them
-        int deep_cap = 0, deep_n = 0;
+        int deep_cap = 0, deep_n = 0, deep_le = -1;
         std::vector<uint8_t> dpin;
         std::atomic<int64_t> adm_deep{0};
         std::atomic<int64_t> prompt_sync{0};         ///< the prompt stream's records read on the spot, not ahead (none expected)
@@ -1660,13 +1672,15 @@ struct Engine::Impl {
     /// the read-ahead's class - the ones the cache holds pinned first, then the others read as slots come free (the window
     /// releases each layer it has passed: no later window reads them) - so the tails' run copies them from RAM
     int prompt_keep_pin(int64_t key);       ///< key's record pinned for the prompt if the cache holds it (its slot), else -1
-    int prompt_keep_ahead(int64_t key);     ///< ... else read into a free slot at the read-ahead's class: -2 held, -1 no slot
-    void prompt_keep_release(int64_t il);   ///< layer il's slots kept for the prompt unpinned (the lent experts' stay: the refill)
-    void tail_ahead_start(int64_t l0, int64_t l1, bool pin_only = false);
+    int prompt_keep_ahead(int64_t key, int64_t below = -1, bool protect_unpinned = false);     ///< ... else read into a free slot at the read-ahead's class: -2 held, -1 no slot
+    void prompt_keep_release(int64_t il, bool dpin_only = false);   ///< layer il's slots kept for the prompt unpinned (the lent experts' stay: the refill)
+    void prompt_keep_release_dpin(int64_t l0, int64_t l1);          ///< opt-in STRATA_DSV41_DEEP_RING=1: release any remaining dpin in [l0, l1)
+    void tail_ahead_start(int64_t l0, int64_t l1, bool pin_only = false, bool tail_opt = false);
     void tail_ahead_stop();
     std::thread tail_pf;
     std::atomic<bool> tail_pf_stop{false};
     std::atomic<int64_t> tail_pf_read{0}, tail_pf_held{0};
+    int64_t tail_pf_l0 = -1;
     std::vector<int> tail_pf_slots;         ///< (the prefetcher's reads: promoted to demand when the tails start)
     /// The VRAM tier's swap of an SSD-tier expert: its record's cache slot, held against eviction until the copy from it lands
     /// (ssd_release); -1 when the cache does not hold it (or its read is still in flight)
@@ -1681,10 +1695,13 @@ struct Engine::Impl {
     void ssd_publish(int slot, int64_t key);       ///< ... its copy landed: the cache holds key there
     void ssd_free_dup(int slot, int64_t key);      ///< ... key's record in VRAM now: its cache slot free
     void ssd_release(int slot);
+    void rio_bounce_lend();                        ///< opt-in STRATA_DSV41_BOUNCE_CACHE=1: reclaim borrowed rbounce slots before prompt
+    void rio_bounce_unlend();                      ///< opt-in STRATA_DSV41_BOUNCE_CACHE=1: return rbounce slots to decode cache after prompt
     std::vector<uint8_t> lent_key;     ///< [key]: an expert the running prompt lent from VRAM (its refill reads it again)
     /// The prompt stream's look into the SSD cache: key's record when a slot holds it (a read still in flight is waited for),
     /// else nullptr.  Read-only - the stages' issuers call it together, and no decode runs meanwhile to evict a slot.
     const uint8_t* ssd_cached(int64_t key, bool use = true, bool* unpinned_out = nullptr, int* hold_slot_out = nullptr);   ///< use: false - no trace event (the lookup's other effects stay)
+    bool ssd_has_nonblocking(int64_t key, bool require_ready = false) const;   ///< non-blocking, non-pinning cache lookup (LM_ROUTE_AHEAD)
     /// The prompt stream's gate on the SSD tier: a chunk of at most this many tokens streams only its routed experts, each
     /// layer's after its routing (STRATA_DSV41_STREAM_GATE=N; 0: every chunk streams every non-resident expert ahead).  Every
     /// chunk by default since 2026-10-18: a 2,000-token chunk routes ~11,200 of the ~13,800 experts it streamed ahead, and
@@ -1829,6 +1846,10 @@ struct Engine::Impl {
     bool on_ssd(int64_t key) const {
         return rio && L[(size_t) (key / hp.n_expert)].rec_stride > 0 && (ram_off.empty() || ram_off[(size_t) key] < 0);
     }
+    struct EgFastState;
+    struct EgFastStateDeleter {
+        void operator()(EgFastState*) const;
+    };
     /// DeepSeek-V4.1's engram (dsv41.cpp): its tables' mappings (rows of `dim` FP8 bytes, their E8M0 scales), the hash
     /// inputs (Hparams::eg_*), the compressed id of every position read so far, and q_weight * k_weight on the layer's GPU
     struct Engram {
@@ -1865,6 +1886,8 @@ struct Engine::Impl {
         /// cache after the load (eg_preload_start), and its stop
         std::thread pre;
         std::atomic<bool> pre_stop{false};
+        std::once_flag fast_once;
+        std::unique_ptr<EgFastState, EgFastStateDeleter> fast;   ///< opt-in STRATA_DSV41_EG_FAST=1 persistent ring + workers
     };
     std::unique_ptr<Engram> eg;
     /// The imatrix collection (Engine::imatrix_begin): per MoE layer the sums of squared FFN inputs (E x n) and SwiGLU hidden
@@ -1884,7 +1907,16 @@ struct Engine::Impl {
     /// (moex, DSV41_BACKLOG #147, DSV41_PLAN §76: [j0, j1) names a run of the engram layers - a prompt chunk's first engram
     /// layer waits for its own rows only, eg_split_ok; -1: to the last.  Only the GGUF table's O_DIRECT path reads a run; the
     /// other paths fetch every layer's rows whatever the run - the same bytes, written again)
+    struct EgChunkReq {
+        int64_t pos0 = 0;
+        int T = 0;
+        uint8_t* buf = nullptr;
+        int cap = 0;
+        int r0 = 0;
+    };
     bool eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, std::string& err, int j0 = 0, int j1 = -1);
+    bool eg_rows_window(const std::vector<EgChunkReq>& reqs, int j0, int j1, std::string& err);   ///< opt-in STRATA_DSV41_EG_FAST=1 bounded-slice (<= 16,384-token) deduplicated fetch
+    bool eg_fast_on() const;   ///< opt-in STRATA_DSV41_EG_FAST=1: cross-window dedup + page-coalesced io_uring O_DIRECT Engram reader
     bool eg_split_ok(int T) const;   ///< a chunk of T rows is fetched layer by layer (STRATA_DSV41_EG_SPLIT=0: never)
     /// moex (DSV41_PLAN §42), opt-in STRATA_DSV41_EG_LATE=1: a decode graph window's engram rows (eg_rows: the row numbers,
     /// the pages asked for, the copies - ~0.45 ms of system calls and faults a token) on a thread of their own while the GPUs
@@ -2167,7 +2199,23 @@ struct Engine::Impl {
         int cslot = -1;                 ///< DeepSeek-V4.1: the SSD cache slot the incoming copy reads (held until it lands)
         int vq = -1;                    ///< moex (#143): its check queued behind the incoming copy (a vq_* area), or -1
         int vslot = -1;                 ///< moex (§44, STRATA_DSV41_SWAP_CACHE): phase 0's victim copied into this cache slot
+        uint64_t khash_seq = 0;         ///< opt-in STRATA_DSV41_ASYNC_KHASH=1: async record_hashes job sequence, or 0
     };
+    struct KhashJob {
+        uint64_t seq = 0;
+        int32_t key = -1;
+        const uint8_t* rec = nullptr;
+        const Layer* lay = nullptr;
+    };
+    std::mutex khash_mu;
+    std::condition_variable khash_cv, khash_done_cv;
+    std::deque<KhashJob> khash_q;
+    std::thread khash_thr;
+    uint64_t khash_next_seq = 0, khash_done_seq = 0;
+    bool khash_stopping = false;
+    uint64_t khash_submit(int32_t key, const uint8_t* rec, const Layer* lay);
+    void khash_wait(uint64_t seq);
+    void khash_stop();
     std::vector<PendingSwap> pending;
     std::vector<char> slot_pending;     ///< [slot]: a swap's copy is in flight into it
     std::vector<char> key_pending;      ///< [layer * n_expert + e]: that expert is being copied in

@@ -40,7 +40,22 @@
 #include <cstdio>
 #include <map>
 #include <sys/sysmacros.h>
+#include <condition_variable>
+#include <functional>
 #include <mutex>
+#if defined(__linux__)
+#include <cerrno>
+#include <sys/syscall.h>
+#if defined(__has_include)
+#if __has_include(<linux/io_uring.h>)
+#include <linux/io_uring.h>
+#if defined(IORING_FEAT_SINGLE_MMAP) && defined(IORING_FEAT_RW_CUR_POS) && \
+    defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+#define STRATA_HAS_IO_URING 1
+#endif
+#endif
+#endif
+#endif
 
 namespace strata::x {
 
@@ -1170,6 +1185,58 @@ bool Engine::Impl::rec_io_init(std::string& err) {
         fprintf(stderr, "strata-x: SSD tier: records read with O_DIRECT (%d readers, a cache of %s slots = %.1f GiB pinned in %.1f s%s, "
                         "read-ahead %s), never through the page cache\n", r->n_readers, pools.c_str(), gib, ms_since(ta) / 1000.0, how,
                 r->ahead_on ? "on" : "off");
+    }
+    static const bool bounce_cache = std::getenv("STRATA_DSV41_BOUNCE_CACHE") && std::getenv("STRATA_DSV41_BOUNCE_CACHE")[0] == '1';
+    if (bounce_cache && !r->pool_slots.empty()) {
+        // Borrow prompt rbounce pinned buffers as extra Tier-2a decode cache slots, distributed across pools by size.
+        struct BRef {
+            uint8_t* p;
+            int stage;
+            int b;
+        };
+        std::vector<BRef> brefs;
+        for (size_t st_i = 0; st_i < stages.size(); ++st_i) {
+            Stage& g = *stages[st_i];
+            g.rbounce_used.assign(g.rbounce.size(), 0);
+            for (size_t bi = 0; bi < g.rbounce.size(); ++bi) brefs.push_back({g.rbounce[bi], (int) st_i, (int) bi});
+        }
+        const size_t np = r->pool_slots.size();
+        std::vector<size_t> w(np, 0);
+        size_t wsum = 0;
+        for (size_t pi = 0; pi < np; ++pi) {
+            w[pi] = r->pool_slots[pi].size();
+            wsum += w[pi];
+        }
+        size_t idx = 0;
+        double usable_gib = 0.0;
+        for (size_t pi = 0; pi < np && idx < brefs.size(); ++pi) {
+            const size_t take = (pi + 1 == np)
+                                    ? (brefs.size() - idx)
+                                    : std::min<size_t>(brefs.size() - idx, (brefs.size() * w[pi] + wsum / 2) / std::max<size_t>(1, wsum));
+            for (size_t k = 0; k < take; ++k, ++idx) {
+                RecordIo::Slot c;
+                c.p = brefs[idx].p;
+                c.pool = (int) pi;
+                c.bounce = true;
+                const int si = (int) r->cs.size();
+                r->pool_slots[pi].push_back(si);
+                r->cs.push_back(std::move(c));
+                r->slot_block.push_back(-1);
+                r->ppin.push_back(0);
+                r->hold.push_back(0);
+                r->lent.push_back(0);
+                r->dpin.push_back(0);
+                r->bounce_cache_slots.push_back({si, brefs[idx].stage, brefs[idx].b, -1, 0, 0});
+                usable_gib += (double) r->pool_stride[pi] / 1073741824.0;
+            }
+        }
+        if (opt.verbose && !r->bounce_cache_slots.empty())
+            fprintf(stderr, "strata-x: SSD tier: borrowed %zu prompt bounce buffers (+%.2f GiB usable pinned Tier-2a decode slots "
+                            "in %.2f GiB bounce buffers; STRATA_DSV41_BOUNCE_CACHE=1)\n",
+                    r->bounce_cache_slots.size(), usable_gib,
+                    r->bounce_cache_slots.size() * (double) r->slot / 1073741824.0);
+    }
+    if (opt.verbose) {
         if (r->keep_on)
             fprintf(stderr, "strata-x: SSD tier: a prompt's lent experts are kept in the SSD cache for it and its refill%s "
                             "(STRATA_DSV41_PROMPT_KEEP=0: off)\n", r->keep_cap[0] > 0 ? ", and its other reads up to STRATA_DSV41_PROMPT_KEEP_SHARE of "
@@ -2144,7 +2211,7 @@ int Engine::Impl::prompt_keep_slot(int64_t key, int cnt, int rows, int hot, bool
     RecordIo& r = *rio;
     std::lock_guard<std::mutex> lk(r.mu);
     if (auto it = r.where.find(key); it != r.where.end()) {   // cached (or read by the other stage just now): copied from there
-        if (!r.cs[(size_t) it->second].unpinned) r.ppin[(size_t) it->second] = 1;
+        if (!r.cs[(size_t) it->second].unpinned && !r.dpin[(size_t) it->second]) r.ppin[(size_t) it->second] = 1;
         if (prompt_lru() && !no_evict) {
             r.cs[(size_t) it->second].tick = ++r.clock;
             if (cnt >= 4 || (strong_prob_pct() > 0 && r.cs[(size_t) it->second].strong_tick == 0))
@@ -2190,6 +2257,8 @@ int Engine::Impl::prompt_keep_slot(int64_t key, int cnt, int rows, int hot, bool
             for (const int bk : r.lent_blocks)
                 if (r.block_n[(size_t) bk] > 0 && r.cs[(size_t) r.block_first[(size_t) bk]].pool == pool)
                     active_slots -= r.block_n[(size_t) bk];
+            for (const auto& br : r.bounce_cache_slots)
+                if (r.cs[(size_t) br.slot].pool == pool && r.lent[(size_t) br.slot]) --active_slots;
             eff_cap = std::min(cap, std::max(0, active_slots));
         }
         bool layer_room = true;   // (§59 P6) the layer's part of the pool's long share
@@ -2202,8 +2271,9 @@ int Engine::Impl::prompt_keep_slot(int64_t key, int cnt, int rows, int hot, bool
         if (lent || (r.kept[(size_t) pool] < eff_cap && layer_room)) {
             const int64_t lb = (pcg && use_long && !lent && (keep_spread() || strong_cache_on())) ? il : -1;
             best = ssd_victim(key, -1, false, keep_own_pool(), lb);
-        } else if (r.deep_cap > 0 && r.deep_n < r.deep_cap) {   // (moex, §63) past the share in a one-window call: the least recently
-            best = ssd_victim(key, -1, false, keep_own_pool()); // used slot (a free one first), held until its layer has run
+        } else if (r.deep_cap > 0 && (r.deep_le < 0 || il < r.deep_le) && r.deep_n < r.deep_cap) {   // (moex, §63) past the share in a one-window call: the least recently
+            if (tail_pf_l0 > 0 && il < tail_pf_l0) best = ssd_victim(key, tail_pf_l0, false, keep_own_pool());
+            if (best < 0) best = ssd_victim(key, -1, false, keep_own_pool()); // used slot (a free one first), held until its layer has run
             deep = best >= 0;
             share = false;
         } else if (int v0; prompt_keep_done() && below_done && cnt > 0 && !r.long_now && (v0 = keep_done_victim(key, il)) >= 0) {
@@ -2228,11 +2298,14 @@ int Engine::Impl::prompt_keep_slot(int64_t key, int cnt, int rows, int hot, bool
         // when the pool covers >= 60% of its non-VRAM experts (capped at pool_size / 3 evictions per request for =1 so one huge
         // topic-shift prompt never flushes a whole pool)
         if (best < 0 && !r.long_now && !ahead && prompt_admit_cold() > 0) {
+            size_t eff_pool_sz = r.pool_slots[(size_t) pool].size();
+            for (const auto& br : r.bounce_cache_slots)
+                if (r.cs[(size_t) br.slot].pool == pool && r.lent[(size_t) br.slot] && eff_pool_sz > 0) --eff_pool_sz;
             const bool pool_wide = prompt_admit_cold() >= 2 ||
                                    ((size_t) pool < r.pool_non_vram.size() && r.pool_non_vram[(size_t) pool] > 0 &&
-                                    r.pool_slots[(size_t) pool].size() * 100 >= 60 * r.pool_non_vram[(size_t) pool]);
+                                    eff_pool_sz * 100 >= 60 * r.pool_non_vram[(size_t) pool]);
             const bool under_cap = prompt_admit_cold() >= 2 || (size_t) pool >= r.kept_cold.size() ||
-                                   r.kept_cold[(size_t) pool] < std::max(1, (int) r.pool_slots[(size_t) pool].size() / 3);
+                                   r.kept_cold[(size_t) pool] < std::max(1, (int) eff_pool_sz / 3);
             if (pool_wide) {
                 const bool strong = strong_cache_on();
                 const int prob_pct = strong_prob_pct();
@@ -2299,7 +2372,7 @@ int Engine::Impl::prompt_keep_slot(int64_t key, int cnt, int rows, int hot, bool
     r.cached[(size_t) key] = 1;
     if (c.unpinned) {
         if (!ahead) ++r.hold[(size_t) best];   // short-lived hold released by issue_entry / drop_before right after copy
-    } else {
+    } else if (!deep) {
         r.ppin[(size_t) best] = 1;
     }
     if (deep && !r.dpin[(size_t) best]) {
@@ -2454,6 +2527,90 @@ void Engine::Impl::ssd_release(int slot) {
     }
 }
 
+void Engine::Impl::rio_bounce_lend() {
+    if (!rio || rio->bounce_cache_slots.empty()) return;
+    RecordIo& r = *rio;
+    std::vector<dsv41::ExpertIo::Handle> wait_hs;
+    {
+        std::lock_guard<std::mutex> lk(r.mu);
+        for (auto& br : r.bounce_cache_slots) {
+            r.lent[(size_t) br.slot] = 1;
+            RecordIo::Slot& c = r.cs[(size_t) br.slot];
+            if (c.h && !c.h->done.load(std::memory_order_acquire)) wait_hs.push_back(c.h);
+        }
+    }
+    for (auto& h : wait_hs) r.io->wait(h);
+    std::lock_guard<std::mutex> lk(r.mu);
+    for (auto& br : r.bounce_cache_slots) {
+        const int si = br.slot;
+        RecordIo::Slot& c = r.cs[(size_t) si];
+        if ((size_t) br.stage < stages.size() && (size_t) br.b < stages[(size_t) br.stage]->rbounce_used.size())
+            stages[(size_t) br.stage]->rbounce_used[(size_t) br.b] = 0;
+        const bool ok_bytes = c.key >= 0 && r.hold[(size_t) si] == 0 && (!c.h || c.h->error.load() == 0);
+        br.saved_key = ok_bytes ? c.key : -1;
+        br.saved_tick = ok_bytes ? c.tick : 0;
+        br.saved_strong_tick = ok_bytes ? c.strong_tick : 0;
+        if (c.key >= 0) {
+            if (c.kept_share && c.pool >= 0 && (size_t) c.pool < r.kept.size() && r.kept[(size_t) c.pool] > 0)
+                --r.kept[(size_t) c.pool];
+            r.where.erase(c.key);
+            if ((size_t) c.key < r.cached.size()) r.cached[(size_t) c.key] = 0;
+            c.key = -1;
+            c.kept_share = 0;
+        }
+        c.spec = false;
+        c.tick = 0;
+        c.strong_tick = 0;
+        c.pin = 0;
+        c.h.reset();
+        r.ppin[(size_t) si] = 0;
+        r.dpin[(size_t) si] = 0;
+    }
+}
+
+void Engine::Impl::rio_bounce_unlend() {
+    if (!rio || rio->bounce_cache_slots.empty()) return;
+    bool any_used = false;
+    for (const auto& gp : stages)
+        for (uint8_t u : gp->rbounce_used)
+            if (u) any_used = true;
+    if (any_used) {
+        for (auto& gp : stages) {
+            set_dev(gp->dev);
+            cudaStreamSynchronize(gp->cs);
+        }
+        reset_dev_cache();
+    }
+    bool any_restored = false;
+    {
+        RecordIo& r = *rio;
+        std::lock_guard<std::mutex> lk(r.mu);
+        for (auto& br : r.bounce_cache_slots) {
+            const int si = br.slot;
+            r.lent[(size_t) si] = 0;
+            const bool used = (size_t) br.stage < stages.size() &&
+                              (size_t) br.b < stages[(size_t) br.stage]->rbounce_used.size() &&
+                              stages[(size_t) br.stage]->rbounce_used[(size_t) br.b] != 0;
+            if (!used && br.saved_key >= 0 && !r.where.count(br.saved_key) &&
+                (br.saved_key >= (int64_t) resident.size() || resident[(size_t) br.saved_key] < 0)) {
+                RecordIo::Slot& c = r.cs[(size_t) si];
+                c.key = br.saved_key;
+                c.tick = br.saved_tick;
+                c.strong_tick = br.saved_strong_tick;
+                c.spec = false;
+                c.kept_share = 0;
+                r.where[br.saved_key] = si;
+                if ((size_t) br.saved_key < r.cached.size()) r.cached[(size_t) br.saved_key] = 1;
+                any_restored = true;
+            }
+            br.saved_key = -1;
+            br.saved_tick = 0;
+            br.saved_strong_tick = 0;
+        }
+    }
+    if (any_restored && route_pen) route_pen_update();
+}
+
 // moex (DSV41_PLAN §44, Impl::swap_cache): a VRAM-only victim's record into a cache slot of its own - the least recently used,
 // held and unpublished until the copy lands (ssd_publish); the incoming record's slot freed once its VRAM copy has landed
 int Engine::Impl::ssd_take_for(int64_t key) {
@@ -2502,7 +2659,7 @@ void Engine::Impl::ssd_warm(const std::vector<int64_t>& rank, size_t n_prof, con
                 !r.elastic_parked[(size_t) r.cs[(size_t) i].eblock])
                 free_slots[pi].push_back(i);
         for (const int i : r.pool_slots[pi])
-            if (!r.cs[(size_t) i].unpinned && r.cs[(size_t) i].key < 0 && !r.lent[(size_t) i] && !r.hold[(size_t) i])
+            if (!r.cs[(size_t) i].unpinned && !r.cs[(size_t) i].bounce && r.cs[(size_t) i].key < 0 && !r.lent[(size_t) i] && !r.hold[(size_t) i])
                 free_slots[pi].push_back(i);
     }
     // (moex §73: started before the load pass, the VRAM plan says which experts the slots will hold - the residency table is
@@ -2654,7 +2811,7 @@ void Engine::Impl::ssd_free_dup(int slot, int64_t key) {
     RecordIo& r = *rio;
     std::lock_guard<std::mutex> lk(r.mu);
     RecordIo::Slot& c = r.cs[(size_t) slot];
-    if (c.key != key || r.hold[(size_t) slot] || r.ppin[(size_t) slot] || (c.h && !c.h->done.load(std::memory_order_acquire))) return;
+    if (c.key != key || r.hold[(size_t) slot] || r.ppin[(size_t) slot] || r.dpin[(size_t) slot] || (c.h && !c.h->done.load(std::memory_order_acquire))) return;
     refund_elastic_kept(r, c, hp.n_expert);
     ctr('X', key);
     r.where.erase(key);
@@ -2692,6 +2849,7 @@ void Engine::Impl::prompt_keep_reset() {
         std::fill(r.ppin.begin(), r.ppin.end(), 0);
         std::fill(r.dpin.begin(), r.dpin.end(), 0);
         r.deep_n = r.deep_cap = 0;
+        r.deep_le = -1;
         std::fill(r.kept.begin(), r.kept.end(), 0);
         std::fill(r.kept_layer.begin(), r.kept_layer.end(), 0);
         std::fill(lent_key.begin(), lent_key.end(), 0);
@@ -2706,7 +2864,7 @@ int Engine::Impl::prompt_keep_pin(int64_t key) {
     std::lock_guard<std::mutex> lk(r.mu);
     const auto it = r.where.find(key);
     if (it == r.where.end()) return -1;
-    if (!r.cs[(size_t) it->second].unpinned) r.ppin[(size_t) it->second] = 1;
+    if (!r.cs[(size_t) it->second].unpinned && !r.dpin[(size_t) it->second]) r.ppin[(size_t) it->second] = 1;
     return it->second;
 }
 
@@ -2719,20 +2877,20 @@ bool Engine::Impl::prompt_keep_has_pinned(int64_t key) {
     const RecordIo::Slot& c = r.cs[(size_t) it->second];
     if (c.unpinned) return false;
     if (c.h && (!c.h->done.load(std::memory_order_acquire) || c.h->error.load())) return false;
-    r.ppin[(size_t) it->second] = 1;
+    if (!r.dpin[(size_t) it->second]) r.ppin[(size_t) it->second] = 1;
     if (prompt_lru()) r.cs[(size_t) it->second].tick = ++r.clock;
     ctr('t', key);
     return true;
 }
 
-int Engine::Impl::prompt_keep_ahead(int64_t key) {
+int Engine::Impl::prompt_keep_ahead(int64_t key, int64_t below, bool protect_unpinned) {
     RecordIo& r = *rio;
     std::lock_guard<std::mutex> lk(r.mu);
     if (auto it = r.where.find(key); it != r.where.end()) {
-        if (!r.cs[(size_t) it->second].unpinned) r.ppin[(size_t) it->second] = 1;
+        if (!r.cs[(size_t) it->second].unpinned && !r.dpin[(size_t) it->second]) r.ppin[(size_t) it->second] = 1;
         return -2;
     }
-    const int best = ssd_victim(key, -1, false, keep_own_pool());
+    const int best = ssd_victim(key, below, false, keep_own_pool());
     if (best < 0) return -1;
     RecordIo::Slot& c = r.cs[(size_t) best];
     if (r.cached.empty()) r.cached.assign((size_t) n_xl * hp.n_expert, 0);
@@ -2746,7 +2904,7 @@ int Engine::Impl::prompt_keep_ahead(int64_t key) {
     c.kept_share = 0;
     c.spec = false;
     c.tick = ++r.clock;
-    c.strong_tick = strong_prob_pct() > 0 ? 0 : ++r.strong_clock;
+    c.strong_tick = ((protect_unpinned && c.unpinned) || strong_prob_pct() == 0) ? ++r.strong_clock : 0;
     if (c.eblock >= 0) r.elastic_touched[(size_t) c.eblock] = 1;
     ctr('g', key);
     c.h = rec_io(il, e, c.p, dsv41::IoClass::Ahead);
@@ -2757,22 +2915,37 @@ int Engine::Impl::prompt_keep_ahead(int64_t key) {
     return best;
 }
 
-void Engine::Impl::prompt_keep_release(int64_t il) {
+void Engine::Impl::prompt_keep_release(int64_t il, bool dpin_only) {
     RecordIo& r = *rio;
     std::lock_guard<std::mutex> lk(r.mu);
     for (size_t i = 0; i < r.cs.size(); ++i) {
         const RecordIo::Slot& c = r.cs[i];
         if ((!r.ppin[i] && !r.dpin[i]) || c.key < 0 || c.key / hp.n_expert != il) continue;
-        if (!lent_key.empty() && lent_key[(size_t) c.key]) continue;   // the refill copies it back into its VRAM slot
-        r.ppin[i] = 0;
         if (r.dpin[i] && !r.hold[i]) {   // (§63: a one-window call's read-ahead slot back in its budget)
             r.dpin[i] = 0;
-            --r.deep_n;
+            if (r.deep_n > 0) --r.deep_n;
+        }
+        if (!lent_key.empty() && lent_key[(size_t) c.key]) continue;   // the refill copies it back into its VRAM slot
+        if (!dpin_only) r.ppin[i] = 0;
+    }
+}
+
+void Engine::Impl::prompt_keep_release_dpin(int64_t l0, int64_t l1) {
+    if (!rio) return;
+    RecordIo& r = *rio;
+    std::lock_guard<std::mutex> lk(r.mu);
+    for (size_t i = 0; i < r.cs.size(); ++i) {
+        if (!r.dpin[i] || r.hold[i]) continue;
+        const RecordIo::Slot& c = r.cs[i];
+        const int64_t il = c.key >= 0 ? c.key / hp.n_expert : -1;
+        if (c.key < 0 || (il >= l0 && il < l1)) {
+            r.dpin[i] = 0;
+            if (r.deep_n > 0) --r.deep_n;
         }
     }
 }
 
-void Engine::Impl::tail_ahead_start(int64_t l0, int64_t l1, bool pin_only) {
+void Engine::Impl::tail_ahead_start(int64_t l0, int64_t l1, bool pin_only, bool tail_opt) {
     tail_ahead_stop();
     std::vector<int64_t> keys;   // the tails' stream (prompt_tails): the layers' experts in no VRAM slot, by layer and id
     for (int64_t il = l0; il < l1 && il < n_xl; ++il) {
@@ -2786,12 +2959,13 @@ void Engine::Impl::tail_ahead_start(int64_t l0, int64_t l1, bool pin_only) {
         std::lock_guard<std::mutex> lk(rio->mu);
         rio->long_now = false;   // the last window's own reads are kept for no later window: their slots go to the tails
         rio->prefer_ge = -1;
+        tail_pf_l0 = tail_opt ? l0 : -1;
     }
     tail_pf_stop = false;
     tail_pf_read = 0;
     tail_pf_held = 0;
     tail_pf_slots.clear();
-    tail_pf = std::thread([this, keys, pin_only] {
+    tail_pf = std::thread([this, keys, pin_only, l0, tail_opt] {
         std::vector<int64_t> want;
         for (const int64_t key : keys) {   // 1. those the cache holds, pinned for the tails before anything evicts them
             if (prompt_keep_pin(key) >= 0) ++tail_pf_held;
@@ -2799,7 +2973,11 @@ void Engine::Impl::tail_ahead_start(int64_t l0, int64_t l1, bool pin_only) {
         }
         // When prompt_tails is gated with prompt route bias, skip speculative SSD reads of unrouted tail experts (pin-only).
         for (size_t i = 0; i < want.size() && !tail_pf_stop.load(std::memory_order_acquire);) {   // 2. the others, in order
-            const int ci = prompt_keep_ahead(want[i]);
+            if (tail_opt && eg_hold()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            const int ci = prompt_keep_ahead(want[i], tail_opt ? l0 : -1, tail_opt);
             if (ci == -1) {   // no slot free yet: the window releases each layer it has passed
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
@@ -2822,6 +3000,7 @@ void Engine::Impl::tail_ahead_stop() {
     tail_pf.join();
     {   // the reads still queued: the tails need them now
         std::lock_guard<std::mutex> lk(rio->mu);
+        tail_pf_l0 = -1;
         for (const int ci : tail_pf_slots) {
             const RecordIo::Slot& c = rio->cs[(size_t) ci];
             if (c.h && !c.h->done.load(std::memory_order_acquire)) rio->io->promote(c.h);
@@ -2980,7 +3159,7 @@ const uint8_t* Engine::Impl::ssd_cached(int64_t key, bool use, bool* unpinned_ou
                 held = sl;
                 *hold_slot_out = sl;
             }
-        } else if (r.keep_on) {
+        } else if (r.keep_on && !r.dpin[(size_t) sl]) {
             r.ppin[(size_t) sl] = 1;
         }
         if (prompt_lru()) r.cs[(size_t) sl].tick = ++r.clock;
@@ -3001,6 +3180,18 @@ const uint8_t* Engine::Impl::ssd_cached(int64_t key, bool use, bool* unpinned_ou
     }
     r.rec_cached.fetch_add(1, std::memory_order_relaxed);
     return ptr;
+}
+
+bool Engine::Impl::ssd_has_nonblocking(int64_t key, bool require_ready) const {
+    if (!rio) return false;
+    RecordIo& r = *rio;
+    std::lock_guard<std::mutex> lk(r.mu);
+    const auto it = r.where.find(key);
+    if (it == r.where.end()) return false;
+    const RecordIo::Slot& c = r.cs[(size_t) it->second];
+    if (c.eblock >= 0 && r.elastic_parked[(size_t) c.eblock]) return false;
+    if (require_ready && c.h && !c.h->done.load(std::memory_order_acquire)) return false;
+    return true;
 }
 
 bool Engine::Impl::ahead_from(int64_t il) const {
@@ -4456,7 +4647,612 @@ bool Engine::Impl::eg_split_ok(int T) const {
     return on && eg && eg->L >= 2 && eg->mx8 && eg->gfd >= 0 && eg_gguf_direct_on() && T >= kEgDirectMin;
 }
 
+bool Engine::Impl::eg_fast_on() const {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DSV41_EG_FAST");
+        return v && v[0] == '1';
+    }();
+    return on && eg && eg->mx8 && eg->gfd >= 0 && eg_gguf_direct_on();
+}
+
+namespace {
+struct EgMiss {
+    uint64_t at;
+    int64_t k;
+    int64_t row;
+    int j;
+};
+
+struct EgSpan {
+    uint64_t pg_off;
+    uint32_t pg_len;
+    uint32_t need;
+    uint32_t first_m;
+    uint32_t count_m;
+};
+
+constexpr size_t kEgSpanMax = 32768;       // max contiguous page coalesce window (32 KiB, 0 gap bytes read)
+constexpr int64_t kEgWindowMaxToks = 16384; // cap temporary window buffers per eg_rows_window batch
+
+#if defined(STRATA_HAS_IO_URING)
+struct EgUring {
+    int fd = -1;
+    void* sq_ptr = MAP_FAILED;
+    void* cq_ptr = MAP_FAILED;
+    void* sqes_ptr = MAP_FAILED;
+    size_t sq_sz = 0, cq_sz = 0, sqes_sz = 0;
+    bool single_mmap = false;
+    uint32_t *sq_head = nullptr, *sq_tail = nullptr, *sq_mask = nullptr, *sq_array = nullptr;
+    uint32_t *cq_head = nullptr, *cq_tail = nullptr, *cq_mask = nullptr;
+    struct io_uring_sqe* sqes = nullptr;
+    struct io_uring_cqe* cqes = nullptr;
+
+    bool init(uint32_t entries) {
+        struct io_uring_params p {};
+        fd = (int) syscall(__NR_io_uring_setup, entries, &p);
+        if (fd < 0) return false;
+        // Runtime kernel check: IORING_OP_READ and IORING_FEAT_RW_CUR_POS were added together in Linux 5.6.
+        if ((p.features & IORING_FEAT_RW_CUR_POS) == 0) return false;
+        sq_sz = (size_t) p.sq_off.array + (size_t) p.sq_entries * sizeof(uint32_t);
+        cq_sz = (size_t) p.cq_off.cqes + (size_t) p.cq_entries * sizeof(struct io_uring_cqe);
+        single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
+        if (single_mmap) {
+            sq_sz = std::max(sq_sz, cq_sz);
+            cq_sz = sq_sz;
+        }
+        sq_ptr = mmap(nullptr, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+        if (sq_ptr == MAP_FAILED) return false;
+        if (single_mmap) {
+            cq_ptr = sq_ptr;
+        } else {
+            cq_ptr = mmap(nullptr, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+            if (cq_ptr == MAP_FAILED) return false;
+        }
+        sqes_sz = (size_t) p.sq_entries * sizeof(struct io_uring_sqe);
+        sqes_ptr = mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+        if (sqes_ptr == MAP_FAILED) return false;
+        auto* sb = static_cast<uint8_t*>(sq_ptr);
+        auto* cb = static_cast<uint8_t*>(cq_ptr);
+        sq_head = reinterpret_cast<uint32_t*>(sb + p.sq_off.head);
+        sq_tail = reinterpret_cast<uint32_t*>(sb + p.sq_off.tail);
+        sq_mask = reinterpret_cast<uint32_t*>(sb + p.sq_off.ring_mask);
+        sq_array = reinterpret_cast<uint32_t*>(sb + p.sq_off.array);
+        cq_head = reinterpret_cast<uint32_t*>(cb + p.cq_off.head);
+        cq_tail = reinterpret_cast<uint32_t*>(cb + p.cq_off.tail);
+        cq_mask = reinterpret_cast<uint32_t*>(cb + p.cq_off.ring_mask);
+        sqes = static_cast<struct io_uring_sqe*>(sqes_ptr);
+        cqes = reinterpret_cast<struct io_uring_cqe*>(cb + p.cq_off.cqes);
+        return true;
+    }
+
+    ~EgUring() {
+        if (sqes_ptr != MAP_FAILED) munmap(sqes_ptr, sqes_sz);
+        if (!single_mmap && cq_ptr != MAP_FAILED) munmap(cq_ptr, cq_sz);
+        if (sq_ptr != MAP_FAILED) munmap(sq_ptr, sq_sz);
+        if (fd >= 0) close(fd);
+    }
+};
+#endif
+}  // namespace
+
+struct Engine::Impl::EgFastState {
+    std::mutex call_mu;   // serializes access to the persistent ring and worker pool
+
+    // Declare pool before ring so ~EgFastState() destroys ring (closing fd/unmapping) before freeing pool.
+#if defined(STRATA_HAS_IO_URING)
+    int uring_state = 0;   // 0: untried, 1: active, -1: disabled/fallback
+    int ring_slots = 0;
+    std::unique_ptr<uint8_t, decltype(&std::free)> pool{nullptr, &std::free};
+    std::unique_ptr<EgUring> ring;
+#endif
+
+    // Persistent worker pool reused for both parallel scatter and pread fallback.
+    std::mutex work_mu;
+    std::condition_variable work_cv, done_cv;
+    std::vector<std::thread> workers;
+    std::vector<uint8_t*> pread_bufs;
+    const std::function<void(int, int)>* cur_fn = nullptr;
+    uint64_t gen = 0;
+    int active_workers = 0;
+    int pending_workers = 0;
+    bool stopping = false;
+
+    void ensure_workers(int want) {
+        if (!workers.empty()) return;
+        const int n = std::clamp(want, 1, 16);
+        workers.reserve((size_t) n);
+        for (int w = 0; w < n; ++w) {
+            workers.emplace_back([this, w] {
+                uint64_t my_gen = 0;
+                for (;;) {
+                    const std::function<void(int, int)>* fn = nullptr;
+                    int nw = 0;
+                    {
+                        std::unique_lock<std::mutex> lk(work_mu);
+                        work_cv.wait(lk, [&] { return stopping || gen != my_gen; });
+                        if (stopping) return;
+                        my_gen = gen;
+                        if (w >= active_workers) continue;
+                        fn = cur_fn;
+                        nw = active_workers;
+                    }
+                    (*fn)(w, nw);
+                    {
+                        std::lock_guard<std::mutex> lk(work_mu);
+                        if (--pending_workers == 0) done_cv.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    bool ensure_pread_bufs() {
+        ensure_workers(16);
+        if (pread_bufs.size() == workers.size()) return true;
+        pread_bufs.assign(workers.size(), nullptr);
+        for (size_t i = 0; i < pread_bufs.size(); ++i) {
+            pread_bufs[i] = static_cast<uint8_t*>(std::aligned_alloc(4096, kEgSpanMax));
+            if (!pread_bufs[i]) {
+                for (uint8_t* p : pread_bufs) std::free(p);
+                pread_bufs.clear();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void parallel_for(int want, const std::function<void(int, int)>& fn) {
+        if (want <= 1) {
+            fn(0, 1);
+            return;
+        }
+        ensure_workers(16);
+        const int nw = std::min(want, (int) workers.size());
+        if (nw <= 1) {
+            fn(0, 1);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(work_mu);
+            cur_fn = &fn;
+            active_workers = nw;
+            pending_workers = nw;
+            ++gen;
+        }
+        work_cv.notify_all();
+        std::unique_lock<std::mutex> lk(work_mu);
+        done_cv.wait(lk, [&] { return pending_workers == 0; });
+        cur_fn = nullptr;
+    }
+
+    ~EgFastState() {
+        {
+            std::lock_guard<std::mutex> lk(work_mu);
+            stopping = true;
+        }
+        work_cv.notify_all();
+        for (auto& t : workers)
+            if (t.joinable()) t.join();
+        for (uint8_t* p : pread_bufs) std::free(p);
+    }
+};
+
+void Engine::Impl::EgFastStateDeleter::operator()(EgFastState* p) const { delete p; }
+
+namespace {
+static bool eg_read_spans_fast(Engine::Impl::EgFastState& st, int gfd, const std::vector<EgSpan>& spans,
+                               const std::vector<EgMiss>& misses, uint8_t* ub, size_t rb,
+                               const std::vector<uint8_t>& fill_flags, Engine::Impl::Engram& e,
+                               const dsv41::DriveGuard* gd, const std::atomic<int>& eg_need) {
+    if (spans.empty()) return true;
+    static const int cfg_qd = [] {
+        const char* v = std::getenv("STRATA_DSV41_EG_QD");
+        return v ? std::clamp(std::atoi(v), 1, 128) : 48;
+    }();
+    auto target_qd = [&]() -> int {
+        const bool urgent = eg_need.load(std::memory_order_relaxed) > 0;
+        if (gd && gd->engaged()) return urgent ? std::min(cfg_qd, 8) : 1;
+        return cfg_qd;
+    };
+#if defined(STRATA_HAS_IO_URING)
+    if (st.uring_state == 0) {
+        auto r = std::make_unique<EgUring>();
+        std::unique_ptr<uint8_t, decltype(&std::free)> p(
+            static_cast<uint8_t*>(std::aligned_alloc(4096, (size_t) cfg_qd * kEgSpanMax)), &std::free);
+        if (p && r->init(256u)) {
+            st.pool = std::move(p);
+            st.ring = std::move(r);
+            st.ring_slots = cfg_qd;
+            st.uring_state = 1;
+            static std::atomic<bool> said_uring{false};
+            if (!said_uring.exchange(true))
+                fprintf(stderr, "strata-x: engram: fast page-coalesced io_uring O_DIRECT reader active (STRATA_DSV41_EG_FAST=1, QD=%d)\n",
+                        cfg_qd);
+        } else {
+            st.uring_state = -1;
+        }
+    }
+    if (st.uring_state == 1 && st.ring && st.pool) {
+        EgUring& ring = *st.ring;
+        const int kSlots = st.ring_slots;
+        uint8_t* pool = st.pool.get();
+        std::vector<int> free_slots((size_t) kSlots);
+        for (int i = 0; i < kSlots; ++i) free_slots[(size_t) i] = kSlots - 1 - i;
+        const uint32_t smask = *ring.sq_mask, cmask = *ring.cq_mask;
+        uint32_t stail = *ring.sq_tail;
+        uint32_t chead = *ring.cq_head;
+        size_t next_sp = 0;
+        int inflight = 0;
+        bool bad = false;
+        bool enter_failed = false;
+        bool op_unsupported = false;
+        while ((next_sp < spans.size() && !bad) || inflight > 0) {
+            const int qd = target_qd();
+            uint32_t to_sub = 0;
+            while (!bad && next_sp < spans.size() && inflight + (int) to_sub < qd && !free_slots.empty()) {
+                const int sl = free_slots.back();
+                free_slots.pop_back();
+                const EgSpan& sp = spans[next_sp];
+                const uint32_t sqi = stail & smask;
+                struct io_uring_sqe& sqe = ring.sqes[sqi];
+                std::memset(&sqe, 0, sizeof(sqe));
+                sqe.opcode = IORING_OP_READ;
+                sqe.fd = gfd;
+                sqe.off = sp.pg_off;
+                sqe.addr = (uint64_t) (uintptr_t) (pool + (size_t) sl * kEgSpanMax);
+                sqe.len = sp.pg_len;
+                sqe.user_data = ((uint64_t) (uint32_t) sl << 32) | (uint64_t) (uint32_t) next_sp;
+                ring.sq_array[sqi] = sqi;
+                ++stail;
+                ++to_sub;
+                ++next_sp;
+            }
+            if (to_sub > 0) __atomic_store_n(ring.sq_tail, stail, __ATOMIC_RELEASE);
+            const int total_out = inflight + (int) to_sub;
+            uint32_t min_c = 0;
+            if (bad || next_sp >= spans.size() || total_out >= qd || free_slots.empty()) {
+                const int batch = std::max(1, qd / 4);
+                min_c = (uint32_t) std::min(total_out, (bad || next_sp >= spans.size()) ? total_out : batch);
+                if (min_c == 0 && total_out > 0) min_c = 1;
+            }
+            uint32_t rem_sub = to_sub;
+            for (;;) {
+                const long r = syscall(__NR_io_uring_enter, ring.fd, rem_sub, min_c,
+                                       min_c > 0 ? IORING_ENTER_GETEVENTS : 0u, nullptr, (size_t) 0);
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == ENOSYS || errno == EPERM || errno == EINVAL) op_unsupported = true;
+                    bad = true;
+                    enter_failed = true;
+                    break;
+                }
+                if (rem_sub > 0) {
+                    if (r == 0) {
+                        bad = true;
+                        enter_failed = true;
+                        break;
+                    }
+                    const uint32_t accepted = (uint32_t) std::min<long>(r, (long) rem_sub);
+                    inflight += (int) accepted;
+                    rem_sub -= accepted;
+                    if (rem_sub > 0) continue;
+                }
+                break;
+            }
+            const uint32_t ctail = __atomic_load_n(ring.cq_tail, __ATOMIC_ACQUIRE);
+            while (chead != ctail) {
+                const struct io_uring_cqe& cqe = ring.cqes[chead & cmask];
+                ++chead;
+                const int sl = (int) (cqe.user_data >> 32);
+                const size_t si = (size_t) (cqe.user_data & 0xFFFFFFFFu);
+                const EgSpan& sp = spans[si];
+                if (cqe.res < (int32_t) sp.need) {
+                    if (cqe.res == -EINVAL || cqe.res == -ENOSYS || cqe.res == -EOPNOTSUPP) op_unsupported = true;
+                    bad = true;
+                } else if (!bad) {
+                    const uint8_t* src_base = pool + (size_t) sl * kEgSpanMax;
+                    for (uint32_t mi = 0; mi < sp.count_m; ++mi) {
+                        const EgMiss& ms = misses[(size_t) sp.first_m + mi];
+                        std::memcpy(ub + (size_t) ms.k * rb, src_base + (ms.at - sp.pg_off), rb);
+                    }
+                }
+                free_slots.push_back(sl);
+                --inflight;
+            }
+            __atomic_store_n(ring.cq_head, chead, __ATOMIC_RELEASE);
+            if (enter_failed && (to_sub == 0 || inflight == 0)) break;
+        }
+        if (inflight > 0) {
+            // Fatal io_uring_enter error left submitted reads undrained: retain pool rather than freeing
+            // memory while in-flight kernel O_DIRECT reads may still write into it, and disable ring reuse.
+            (void) st.pool.release();
+            st.ring.reset();
+            st.uring_state = -1;
+        } else if (enter_failed || op_unsupported) {
+            st.ring.reset();
+            st.pool.reset();
+            st.uring_state = -1;
+        }
+        if (!bad) {
+            if (e.cache.on()) {
+                for (const EgMiss& ms : misses)
+                    if (fill_flags[(size_t) ms.k]) e.cache.put(Engine::Impl::Engram::ckey(ms.j, ms.row), ub + (size_t) ms.k * rb);
+            }
+            return true;
+        }
+        if (!op_unsupported) return false;
+        // Older kernel or seccomp rejected IORING_OP_READ / io_uring_enter: fall through to persistent pread pool.
+    }
+#endif
+    // Fallback if io_uring is unavailable or unsupported: persistent worker pool running pread over coalesced spans
+    if (!st.ensure_pread_bufs()) return false;
+    std::atomic<bool> bad{false};
+    std::atomic<size_t> next_sp{0};
+    const int nt = (int) std::min<size_t>(st.pread_bufs.size(), spans.size());
+    st.parallel_for(nt, [&](int w, int) {
+        uint8_t* buf = st.pread_bufs[(size_t) w];
+        for (;;) {
+            if (bad.load(std::memory_order_relaxed)) break;
+            if (w >= target_qd()) {
+                if (next_sp.load(std::memory_order_relaxed) >= spans.size()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            const size_t si = next_sp.fetch_add(1, std::memory_order_relaxed);
+            if (si >= spans.size()) break;
+            const EgSpan& sp = spans[si];
+            const ssize_t got = pread(gfd, buf, sp.pg_len, (off_t) sp.pg_off);
+            if (got < (ssize_t) sp.need) {
+                bad = true;
+                break;
+            }
+            for (uint32_t mi = 0; mi < sp.count_m; ++mi) {
+                const EgMiss& ms = misses[(size_t) sp.first_m + mi];
+                uint8_t* dst = ub + (size_t) ms.k * rb;
+                std::memcpy(dst, buf + (ms.at - sp.pg_off), rb);
+                if (e.cache.on() && fill_flags[(size_t) ms.k]) e.cache.put(Engine::Impl::Engram::ckey(ms.j, ms.row), dst);
+            }
+        }
+    });
+    return !bad;
+}
+}  // namespace
+
+bool Engine::Impl::eg_rows_window(const std::vector<EgChunkReq>& reqs, int j0, int j1, std::string& err) {
+    if (reqs.empty()) return true;
+    // Cap temporary buffers by splitting large multi-chunk requests into <= kEgWindowMaxToks slices (dedup runs per slice).
+    if (reqs.size() > 1) {
+        int64_t tot = 0;
+        for (const auto& q : reqs) tot += q.T;
+        if (tot > kEgWindowMaxToks) {
+            for (size_t c0 = 0; c0 < reqs.size();) {
+                int64_t batch_t = 0;
+                size_t c1 = c0;
+                while (c1 < reqs.size() && (c1 == c0 || batch_t + reqs[c1].T <= kEgWindowMaxToks)) {
+                    batch_t += reqs[c1].T;
+                    ++c1;
+                }
+                std::vector<EgChunkReq> sub(reqs.begin() + (ptrdiff_t) c0, reqs.begin() + (ptrdiff_t) c1);
+                if (!eg_rows_window(sub, j0, j1, err)) return false;
+                c0 = c1;
+            }
+            return true;
+        }
+    }
+    const auto t_eg = clk::now();
+    struct Acc {
+        std::atomic<int64_t>& us;
+        clk::time_point t0;
+        ~Acc() { us += (int64_t) (ms_since(t0) * 1000.0); }
+    } acc{us_eg_rows, t_eg};
+    struct Busy {
+        std::atomic<int>& n;
+        explicit Busy(std::atomic<int>& b) : n(b) { n.fetch_add(1, std::memory_order_acq_rel); }
+        ~Busy() { n.fetch_sub(1, std::memory_order_acq_rel); }
+    } busy{eg_busy};
+    Engram& e = *eg;
+    std::call_once(e.fast_once, [&] { e.fast.reset(new EgFastState()); });
+    std::lock_guard<std::mutex> fast_lk(e.fast->call_mu);
+    const int M = (int) hp.eg_ngram, H = (int) hp.eg_heads, C = e.cols, D = e.dim, SB = e.dim / 32;
+    if (j1 < 0 || j1 > e.L) j1 = e.L;
+    j0 = std::clamp(j0, 0, j1);
+    const int nj = j1 - j0;
+    if (nj <= 0) return true;
+    const size_t rb = e.rb;
+
+    // 1. Validate positions and hash every (chunk, t, j in [j0, j1), c) across the whole window
+    std::vector<int64_t> c_off(reqs.size() + 1, 0);
+    std::vector<uint8_t> c_fill(reqs.size(), 0);
+    const int64_t f_from = eg_fill_from.load(std::memory_order_relaxed);
+    const int64_t f_end = eg_fill_end.load(std::memory_order_relaxed);
+    for (size_t ci = 0; ci < reqs.size(); ++ci) {
+        const EgChunkReq& q = reqs[ci];
+        if (q.pos0 < 0 || q.pos0 + q.T > (int64_t) e.ids.size())
+            return fail(err, "engram rows for positions " + std::to_string(q.pos0) + ".." + std::to_string(q.pos0 + q.T - 1) +
+                                 " past the context");
+        c_off[ci + 1] = c_off[ci] + q.T;
+        c_fill[ci] = (q.pos0 >= f_from || q.pos0 + q.T >= f_end) ? 1 : 0;
+    }
+    const int64_t T_tot = c_off.back();
+    std::vector<int64_t> rows((size_t) T_tot * (size_t) nj * (size_t) C);
+    for (size_t ci = 0; ci < reqs.size(); ++ci) {
+        const EgChunkReq& q = reqs[ci];
+        const int64_t base_t = c_off[ci];
+        for (int t = 0; t < q.T; ++t) {
+            const int64_t p = q.pos0 + t;
+            int64_t slot[16];
+            bool blocked = false;
+            for (int sh = 0; sh < M; ++sh) {
+                const int32_t src = p >= sh ? e.ids[(size_t) (p - sh)] : e.ids[0];
+                blocked = blocked || p < sh || src == Engram::kDead;
+                slot[sh] = blocked ? hp.eg_pad : src;
+            }
+            for (int jj = 0; jj < nj; ++jj) {
+                const int j = j0 + jj;
+                const int64_t* mul = &hp.eg_mul[(size_t) j * M];
+                int64_t rolling = slot[0] * mul[0];
+                for (int g = 1; g < M; ++g) {
+                    rolling ^= slot[g] * mul[g];
+                    for (int h = 0; h < H; ++h) {
+                        const int c = (g - 1) * H + h;
+                        const int64_t pr = hp.eg_primes[(size_t) j * C + c];
+                        int64_t r = rolling % pr;
+                        if (r < 0) r += pr;
+                        const int64_t row = hp.eg_offsets[(size_t) j * C + c] + r;
+                        if (row < 0 || row >= hp.eg_rows[(size_t) j]) return fail(err, "engram row out of range");
+                        rows[((size_t) (base_t + t) * (size_t) nj + (size_t) jj) * (size_t) C + (size_t) c] = row;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Deduplicate distinct rows across ALL chunks of the window per layer j in [j0, j1)
+    std::vector<std::vector<int64_t>> uq((size_t) nj);
+    std::vector<std::vector<uint8_t>> ufill((size_t) nj);
+    std::vector<int64_t> ustart((size_t) nj + 1, 0);
+    for (int jj = 0; jj < nj; ++jj) {
+        std::vector<std::pair<int64_t, uint8_t>> tmp((size_t) T_tot * (size_t) C);
+        size_t p = 0;
+        for (size_t ci = 0; ci < reqs.size(); ++ci) {
+            const uint8_t fl = c_fill[ci];
+            for (int64_t t = c_off[ci]; t < c_off[ci + 1]; ++t)
+                for (int c = 0; c < C; ++c)
+                    tmp[p++] = {rows[((size_t) t * (size_t) nj + (size_t) jj) * (size_t) C + (size_t) c], fl};
+        }
+        std::sort(tmp.begin(), tmp.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first < b.first : a.second > b.second;   // fill=1 first for same row
+        });
+        auto& u = uq[(size_t) jj];
+        auto& uf = ufill[(size_t) jj];
+        u.reserve(tmp.size());
+        uf.reserve(tmp.size());
+        for (size_t i = 0; i < tmp.size(); ++i)
+            if (u.empty() || u.back() != tmp[i].first) {
+                u.push_back(tmp[i].first);
+                uf.push_back(tmp[i].second);
+            }
+        ustart[(size_t) jj + 1] = ustart[(size_t) jj] + (int64_t) u.size();
+    }
+    const int64_t nu = ustart[(size_t) nj];
+    std::vector<uint8_t> ub((size_t) nu * rb);
+    std::vector<uint8_t> fill_flags((size_t) nu, 0);
+    for (int jj = 0; jj < nj; ++jj)
+        std::memcpy(fill_flags.data() + ustart[(size_t) jj], ufill[(size_t) jj].data(), ufill[(size_t) jj].size());
+
+    // 3. Check row cache first, collect sorted uncached misses, coalesce overlapping/adjacent 4 KiB pages
+    std::vector<EgMiss> misses;
+    misses.reserve((size_t) nu);
+    uint64_t cached_cnt = 0;
+    for (int jj = 0; jj < nj; ++jj) {
+        const int j = j0 + jj;
+        const auto& u = uq[(size_t) jj];
+        const int64_t k0 = ustart[(size_t) jj];
+        const uint64_t goff = e.goff[(size_t) j];
+        for (size_t i = 0; i < u.size(); ++i) {
+            const int64_t k = k0 + (int64_t) i;
+            const int64_t row = u[i];
+            if (e.cache.on() && e.cache.get(Engram::ckey(j, row), ub.data() + (size_t) k * rb)) {
+                ++cached_cnt;
+                continue;
+            }
+            misses.push_back({goff + (uint64_t) row * rb, k, row, j});
+        }
+    }
+    if (nj > 1)
+        std::sort(misses.begin(), misses.end(), [](const EgMiss& a, const EgMiss& b) { return a.at < b.at; });
+    std::vector<EgSpan> spans;
+    spans.reserve(misses.size());
+    for (size_t mi = 0; mi < misses.size();) {
+        const uint64_t at0 = misses[mi].at;
+        const uint64_t pg0 = at0 & ~(uint64_t) 4095;
+        uint64_t pg1 = (at0 + rb + 4095ull) & ~(uint64_t) 4095;
+        uint32_t need = (uint32_t) (at0 + rb - pg0);
+        size_t mj = mi + 1;
+        while (mj < misses.size()) {
+            const uint64_t at = misses[mj].at;
+            const uint64_t r0 = at & ~(uint64_t) 4095;
+            const uint64_t r1 = (at + rb + 4095ull) & ~(uint64_t) 4095;
+            if (r0 > pg1 || r1 - pg0 > kEgSpanMax) break;   // strictly same or contiguous 4 KiB page only (0 gap bytes)
+            if (r1 > pg1) pg1 = r1;
+            const uint32_t nd = (uint32_t) (at + rb - pg0);
+            if (nd > need) need = nd;
+            ++mj;
+        }
+        spans.push_back({pg0, (uint32_t) (pg1 - pg0), need, (uint32_t) mi, (uint32_t) (mj - mi)});
+        mi = mj;
+    }
+
+    static const bool eg_guard = [] {
+        const char* ge = std::getenv("STRATA_DSV41_EG_GUARD");
+        return ge && ge[0] == '1';
+    }();
+    const dsv41::DriveGuard* gd = eg_guard ? dsv41::DriveGuard::get() : nullptr;
+    if (!eg_read_spans_fast(*e.fast, e.gfd, spans, misses, ub.data(), rb, fill_flags, e, gd, eg_need)) return false;
+
+    // 4. Scatter codes + scales into each chunk's destination buffer using the persistent worker pool
+    constexpr int kEgScatterThreads = 16;
+    const int64_t nrow = T_tot * (int64_t) nj;
+    const int nt = (int) std::min<int64_t>(kEgScatterThreads, std::max<int64_t>(1, nrow));
+    e.fast->parallel_for(nt, [&](int w, int nw) {
+        for (int64_t q = w; q < nrow; q += nw) {
+            const int64_t t_abs = q / nj;
+            const int jj = (int) (q % nj);
+            const int j = j0 + jj;
+            const size_t ci = (size_t) (std::upper_bound(c_off.begin(), c_off.end(), t_abs) - c_off.begin() - 1);
+            const EgChunkReq& rq = reqs[ci];
+            const int t_loc = (int) (t_abs - c_off[ci]);
+            const auto& u = uq[(size_t) jj];
+            uint8_t* base = rq.buf + (size_t) j * rq.cap * e.row_bytes();
+            for (int c = 0; c < C; ++c) {
+                const int64_t row = rows[((size_t) t_abs * (size_t) nj + (size_t) jj) * (size_t) C + (size_t) c];
+                const size_t i = (size_t) (std::lower_bound(u.begin(), u.end(), row) - u.begin());
+                const uint8_t* src = ub.data() + ((size_t) ustart[(size_t) jj] + i) * rb;
+                uint8_t* wd = base + ((size_t) (rq.r0 + t_loc) * C + c) * D;
+                uint8_t* sd = base + (size_t) rq.cap * C * D + ((size_t) (rq.r0 + t_loc) * C + c) * SB;
+                if (e.iq4nl) {
+                    std::memcpy(wd, src, rb);
+                    continue;
+                }
+                for (int b = 0; b < SB; ++b) {
+                    sd[b] = src[(size_t) b * 33];
+                    std::memcpy(wd + (size_t) b * 32, src + (size_t) b * 33 + 1, 32);
+                }
+            }
+        }
+    });
+    static const bool verify = [] {
+        const char* v = std::getenv("STRATA_DSV41_EG_VERIFY");
+        return v && v[0] == '1';
+    }();
+    if (verify) {
+        size_t bad = 0;
+        for (int jj = 0; jj < nj; ++jj) {
+            const int j = j0 + jj;
+            const auto& u = uq[(size_t) jj];
+            const int64_t k0 = ustart[(size_t) jj];
+            for (size_t i = 0; i < u.size(); ++i)
+                bad += std::memcmp(ub.data() + (size_t) (k0 + (int64_t) i) * rb, e.w[(size_t) j] + (size_t) u[i] * rb, rb) != 0;
+        }
+        fprintf(stderr, "strata-x: engram fast reader check (STRATA_DSV41_EG_VERIFY): engram tables %d..%d, %zu of %lld distinct rows unlike mapped table\n",
+                j0, j1 - 1, bad, (long long) nu);
+    }
+    eg_rows_asked += (uint64_t) T_tot * (uint64_t) nj * (uint64_t) C;
+    eg_rows_read += (uint64_t) nu;
+    eg_rows_cached += cached_cnt;
+    return true;
+}
+
 bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, std::string& err, int j0, int j1) {
+    if (eg_fast_on() && T >= kEgDirectMin) {
+        std::vector<EgChunkReq> one = {{pos0, T, buf, cap, r0}};
+        std::string ferr;
+        if (eg_rows_window(one, j0, j1, ferr)) return true;
+        if (!ferr.empty()) return fail(err, ferr);   // out-of-range / validation error (not O_DIRECT fallback)
+        static std::atomic<bool> said_gf{false};
+        if (!said_gf.exchange(true))
+            fprintf(stderr, "strata-x: fast O_DIRECT read of the GGUF engram table failed: falling back to default path\n");
+    }
     const auto t_eg = clk::now();
     struct Acc {
         std::atomic<int64_t>& us;

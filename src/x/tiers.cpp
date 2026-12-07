@@ -1360,6 +1360,63 @@ static bool slot_check_read(Engine::Impl& m, const Engine::Impl::PendingSwap& ps
 /// recorded; the caller ends the swap with the slot empty.  (moex, Maya #646: a failed fill used to read as "in flight", and
 /// its never-recorded event as landed, so the slot was made resident over bytes that were not the expert's - and a swap
 /// past its victim's copy-out went through that step again, looping in finalize_swaps(true).)
+static bool async_khash_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DSV41_ASYNC_KHASH");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
+uint64_t Engine::Impl::khash_submit(int32_t key, const uint8_t* rec, const Layer* lay) {
+    std::lock_guard<std::mutex> lk(khash_mu);
+    if (!khash_thr.joinable()) {
+        khash_stopping = false;
+        khash_thr = std::thread([this] {
+            for (;;) {
+                KhashJob job;
+                {
+                    std::unique_lock<std::mutex> ul(khash_mu);
+                    khash_cv.wait(ul, [&] { return khash_stopping || !khash_q.empty(); });
+                    if (khash_stopping && khash_q.empty()) return;
+                    job = khash_q.front();
+                    khash_q.pop_front();
+                }
+                uint64_t* out = &khash[(size_t) job.key * 3];
+                out[0] = slices_hash_host(job.rec, job.lay->sg);
+                out[1] = slices_hash_host(job.rec + job.lay->fmt.up_off, job.lay->su);
+                out[2] = slices_hash_host(job.rec + job.lay->fmt.down_off, job.lay->sd);
+                {
+                    std::lock_guard<std::mutex> ul(khash_mu);
+                    khash_done_seq = job.seq;
+                }
+                khash_done_cv.notify_all();
+            }
+        });
+    }
+    const uint64_t seq = ++khash_next_seq;
+    khash_q.push_back({seq, key, rec, lay});
+    khash_cv.notify_one();
+    return seq;
+}
+
+void Engine::Impl::khash_wait(uint64_t seq) {
+    if (seq == 0) return;
+    std::unique_lock<std::mutex> ul(khash_mu);
+    khash_done_cv.wait(ul, [&] { return khash_done_seq >= seq; });
+}
+
+void Engine::Impl::khash_stop() {
+    {
+        std::lock_guard<std::mutex> lk(khash_mu);
+        khash_stopping = true;
+    }
+    khash_cv.notify_all();
+    if (khash_thr.joinable()) khash_thr.join();
+    std::lock_guard<std::mutex> lk(khash_mu);
+    khash_q.clear();
+}
+
 static int issue_incoming(Engine::Impl& m, Engine::Impl::PendingSwap& ps) {
     Stage& g = *m.stages[(size_t) ps.di];
     const int64_t NE = m.hp.n_expert, il = ps.key / NE, e = ps.key % NE;
@@ -1370,11 +1427,16 @@ static int issue_incoming(Engine::Impl& m, Engine::Impl::PendingSwap& ps) {
         const auto& slc = m.rio->cs[(size_t) ps.cslot];
         const uint8_t* rec = slc.p;
         if (!m.khash_ok[(size_t) ps.key]) {   // its first fill: the hashes the slot check compares with from now on
-            const auto tk = clk::now();
-            record_hashes(m, rec, l, &m.khash[(size_t) ps.key * 3]);
-            m.khash_ok[(size_t) ps.key] = 1;
-            m.stages[0]->st.ms_up_khash += ms_since(tk);
-            m.stages[0]->st.up_khash++;
+            if (async_khash_on()) {
+                ps.khash_seq = m.khash_submit(ps.key, rec, &l);
+                m.stages[0]->st.up_khash++;
+            } else {
+                const auto tk = clk::now();
+                record_hashes(m, rec, l, &m.khash[(size_t) ps.key * 3]);
+                m.khash_ok[(size_t) ps.key] = 1;
+                m.stages[0]->st.ms_up_khash += ms_since(tk);
+                m.stages[0]->st.up_khash++;
+            }
         }
         cudaEventRecord(g.swap_ev, g.s);
         cudaStreamWaitEvent(g.cs, g.swap_ev, 0);
@@ -1456,6 +1518,13 @@ void Engine::Impl::finalize_swaps(bool wait) {
                 // moex (#143): the check that ran behind the copy - a slot that differs from the file never becomes resident
                 // (it stays empty, the expert keeps its RAM blob or cache record, and the CPU computes it)
                 bool good = true;
+                if (ps.khash_seq > 0) {
+                    const auto tk = clk::now();
+                    khash_wait(ps.khash_seq);
+                    khash_ok[(size_t) ps.key] = 1;
+                    stages[0]->st.ms_up_khash += ms_since(tk);
+                    ps.khash_seq = 0;
+                }
                 if (ps.vq >= 0) {
                     good = slot_check_read(*this, ps);
                     vq_free.push_back(ps.vq);

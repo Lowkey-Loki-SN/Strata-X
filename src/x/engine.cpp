@@ -25,6 +25,7 @@
 namespace strata::x {
 
 Engine::Impl::~Impl() {
+    khash_stop();              // stop async swap-hash worker before freeing rio or khash
     elastic_watchdog_stop();   // stop before freeing stages, rio, or lend_buf
     eg_help_stop();   // moex (DSV41_PLAN §42): the engram rows' helper (STRATA_DSV41_EG_LATE)
     if (eg && eg->pre.joinable()) {   // moex (DSV41_PLAN §18): the scale tables' pre-read ends first
@@ -48,17 +49,20 @@ Engine::Impl::~Impl() {
         cudaFree(draft_q4_hi_buf);
         draft_q4_hi_buf = nullptr;
     }
+    // Stop SSD background workers before stages.clear(), because STRATA_DSV41_BOUNCE_CACHE=1 aliases
+    // Stage::rbounce buffers inside rio->cs slots.
+    if (warm_submit.joinable()) warm_submit.join();   // (moex §73: a start stopped part way)
+    if (rio && rio->pin_thr.joinable()) rio->pin_thr.join();
+    if (rio) rio->io.reset();
     stages.clear();
+    if (eg) eg->fast.reset();   // stop persistent EG_FAST workers & io_uring before closing eg->gfd
     for (const auto& [p, len] : rec_maps) munmap(p, len);   // DeepSeek-V4.1's record files
     if (eg)   // ... its engram tables' O_DIRECT descriptors
         for (const auto* fds : {&eg->wfd, &eg->sfd})
             for (int fd : *fds)
                 if (fd >= 0) close(fd);
     if (eg && eg->gfd >= 0) close(eg->gfd);   // (moex §73: the GGUF table's)
-    if (warm_submit.joinable()) warm_submit.join();   // (moex §73: a start stopped part way)
-    if (rio && rio->pin_thr.joinable()) rio->pin_thr.join();
-    if (rio) {   // ... and its SSD tier: the readers first (they write into the staging slots)
-        rio->io.reset();
+    if (rio) {   // ... and its SSD tier: descriptors and staging blocks (readers stopped above)
         for (int fd : rio->fd)
             if (fd >= 0) close(fd);
         for (size_t k = 0; k < rio->blocks.size(); ++k)
