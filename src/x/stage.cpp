@@ -5,6 +5,7 @@
 #include "engine_impl.hpp"
 
 #include "strata/x/dsv41_kernels.hpp"
+#include "strata/x/inkling2_kernels.hpp"
 
 #include "ggml.h"
 
@@ -88,7 +89,9 @@ Stage::~Stage() {
     }
     for (void* p : {(void*) eg_win_h, (void*) eg_pr_h,
                     (void*) dsp_emb_h, (void*) dsp_tok_h, (void*) dsp_prob_h, (void*) dsp_conf_h, (void*) dsp_cell_h,
-                    (void*) dsp_pos_h})
+                    (void*) dsp_pos_h, (void*) ikd.anchor_h})
+        if (p) cudaFreeHost(p);
+    for (float* p : ikd.tap_h)
         if (p) cudaFreeHost(p);
     for (size_t i = 0; i < rbounce.size(); ++i) {   // DeepSeek-V4.1's SSD tier: the stream's bounce slots
         if (rbounce[i]) cudaFreeHost(rbounce[i]);
@@ -152,7 +155,7 @@ struct Lay {   // carves 256-byte aligned buffers out of a region (base null: on
 };
 
 void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, uint8_t* base, int rows, int sub, size_t* bytes,
-                bool cand_rows = true) {
+                bool cand_rows = true, int ik_chunks = 0, int ik_blks = -1, int b3_chunks = 1) {
     const int64_t n = hp.n_embd, H = hp.n_head, D = hp.hd_kda, din = H * D;
     const int64_t Lq = hp.q_lora, Lkv = hp.kv_lora, Dk = hp.k_mla, Dv = hp.v_mla, IH = hp.idx_heads, ID = hp.idx_dim;
     const int64_t max_in = max_proj_in(hp);
@@ -283,14 +286,43 @@ void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, ui
         }
     }
     if (ernie) x.ecnt = c.take<int32_t>((size_t) sub);
+    if (hp.arch == Arch::inkling2) {
+        const int n_blks = ik_blks >= 0 ? ik_blks : (int) hp.ik_max_blocks();
+        int64_t max_kv = 0;
+        for (int64_t il = 0; il < hp.n_layer; ++il) max_kv = std::max(max_kv, hp.n_kv(il));
+        const int64_t D = hp.hd_k, nr = hp.n_rel;
+        x.ik_blk_stride = n_blks;
+        x.ik_blk = n_blks > 0 ? c.take<float>((size_t) rows * (size_t) n_blks * (size_t) n) : nullptr;
+        x.ik_mix = c.take<float>((size_t) 3 * (size_t) sub * (size_t) n);
+        x.ik_q = c.take<float>((size_t) sub * (size_t) H * (size_t) D);
+        x.ik_k = c.take<float>((size_t) sub * (size_t) max_kv * (size_t) D);
+        x.ik_v = c.take<float>((size_t) sub * (size_t) max_kv * (size_t) D);
+        x.ik_r = c.take<float>((size_t) sub * (size_t) H * (size_t) nr);
+        x.ik_sinks = c.take<float>((size_t) sub * (size_t) H);
+        x.ik_dyn = c.take<float>((size_t) sub * (size_t) max_kv * (size_t) hp.d_conv);
+        x.ik_gate = c.take<float>((size_t) sub * (size_t) H * (size_t) D);
+        x.ik_att = c.take<float>((size_t) sub * (size_t) H * (size_t) D);
+        x.ik_part = (sub <= kTmax && ik_chunks > 1)
+                        ? c.take<float>(inkling2_attend_scratch_bytes((int) H, (int) D, ik_chunks, sub) / sizeof(float))
+                        : nullptr;
+    }
+    if (hp.arch == Arch::bailingmoe3) {
+        constexpr int64_t kRow = 576;   // [latent 512 | rope 64]
+        x.hqf = c.take<float>((size_t) sub * H * kRow);
+        x.hgate = c.take<float>((size_t) sub * H);
+        x.hkv = c.take<float>((size_t) sub * kRow);
+        x.hpart = (sub <= kTmax && b3_chunks > 1)
+                      ? c.take<float>(bailingmoe3_attend_scratch_bytes((int) H, b3_chunks, sub) / sizeof(float))
+                      : nullptr;
+    }
     if (bytes) *bytes = c.off + 256;
 }
 }  // namespace
 
-size_t Stage::scratch_bytes(const Engine::Impl& m, int rows, int sub, bool cand_rows) {
+size_t Stage::scratch_bytes(const Engine::Impl& m, int rows, int sub, bool cand_rows, int ik_blks) {
     Scratch x;
     size_t b = 0;
-    carve_into(m.hp, m.opt.n_ctx, m.gqa_chunks, x, nullptr, rows, sub, &b, cand_rows);
+    carve_into(m.hp, m.opt.n_ctx, m.gqa_chunks, x, nullptr, rows, sub, &b, cand_rows, m.ik_chunks, ik_blks, m.b3_chunks);
     return b;
 }
 
@@ -299,7 +331,7 @@ int64_t Stage::lendable() const {
 }
 
 int64_t Stage::lendable_lm() const {
-    static const int64_t keep = std::getenv("STRATA_DSV41_LM_KEEP") ? std::max(0, std::atoi(std::getenv("STRATA_DSV41_LM_KEEP"))) : -1;
+    static const int64_t keep = ssd_policy::ssd_env("LM_KEEP") ? std::max(0, std::atoi(ssd_policy::ssd_env("LM_KEEP"))) : -1;
     return keep < 0 ? lendable() : std::max<int64_t>(0, n_slots - keep);
 }
 
@@ -309,7 +341,7 @@ size_t Stage::lend_bytes(int64_t k) const {
 }
 
 void Stage::carve(Scratch& x, uint8_t* base, int rows, int sub) const {
-    carve_into(hp, opt.n_ctx, m.gqa_chunks, x, base, rows, sub, nullptr, cand_rows());
+    carve_into(hp, opt.n_ctx, m.gqa_chunks, x, base, rows, sub, nullptr, cand_rows(), m.ik_chunks, ik_blk_cap(), m.b3_chunks);
 }
 
 void Stage::use(const Scratch& x) {
@@ -327,6 +359,9 @@ void Stage::use(const Scratch& x) {
     dclist = x.dclist; dccount = x.dccount;
     hqf = x.hqf; hgate = x.hgate; hkv = x.hkv; hiv = x.hiv; hxl = x.hxl; hml = x.hml; hegr = x.hegr; hegkv = x.hegkv; hpart = x.hpart;
     ecnt = x.ecnt;
+    ik_blk = x.ik_blk; ik_mix = x.ik_mix; ik_q = x.ik_q; ik_k = x.ik_k; ik_v = x.ik_v;
+    ik_r = x.ik_r; ik_sinks = x.ik_sinks; ik_dyn = x.ik_dyn; ik_gate = x.ik_gate; ik_att = x.ik_att; ik_part = x.ik_part;
+    ik_blk_stride = x.ik_blk_stride;
     SB = x.sub;
 }
 
@@ -344,7 +379,7 @@ bool Stage::alloc(std::string& err) {
         cudaEventCreateWithFlags(&hand, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&swap_ev, cudaEventDisableTiming) != cudaSuccess)
         return m.fail(err, "streams/events on GPU " + std::to_string(dev));
-    const size_t wb = scratch_bytes(m, kTmax, kTmax, cand_rows());
+    const size_t wb = scratch_bytes(m, kTmax, kTmax, cand_rows(), ik_blk_cap());
     uint8_t* w = dalloc<uint8_t>(wb, err);
     if (!w) return false;
     carve(win, w, kTmax, kTmax);
@@ -441,9 +476,8 @@ bool Stage::mmq_ok(const DT& w) const {
 /// MMQ's launch modes).  STRATA_X_NO_DENSE_MMQ=1 is the A/B arm (MMVQ in groups of 8 columns).  NB: the 4-layer
 /// slice's long-prompt continuation sits on a near-tie (two logits 0.05 apart) that flips with the sub-batch size;
 /// every path stays within +-0.035 of llama.cpp's logits there (moex/docs/MOEX.md 7d) - compare logits, not tokens.
-void Stage::mmq_dense(const DT& w, const float* x, float* y_, int T) {
+void Stage::mmq_dense_q(const DT& w, float* y_, int T) {
     const int ni = (int) w.n_in(), no = (int) w.n_out();
-    mmq::quantize(x, nullptr, mb.xq, w.type, ni, ni, T, s);
     mmq::Product p;
     p.w = w.d;
     p.type = w.type;
@@ -461,10 +495,16 @@ void Stage::mmq_dense(const DT& w, const float* x, float* y_, int T) {
     mq->run(p, s);
 }
 
+void Stage::mmq_dense(const DT& w, const float* x, float* y_, int T) {
+    const int ni = (int) w.n_in();
+    mmq::quantize(x, nullptr, mb.xq, w.type, ni, ni, T, s);
+    mmq_dense_q(w, y_, T);
+}
+
 void Stage::pj(const DT& w, const float* x, const void* xqn, float* y_, int T) {
-    // moex (the GGUF set): a BF16 matrix - llama.cpp's lossless set keeps DeepSeek-V4.1's FP8 projections so, exactly - by
+    // moex (the GGUF set): an F32 / BF16 matrix - llama.cpp's lossless set keeps DeepSeek-V4.1's FP8 projections so, exactly - by
     // gemv_dt on the F32 input (the release's weights, F32 arithmetic); the quantized ones as before
-    if (w.type == GGML_TYPE_BF16 || w.type == kDtFP8) {   // (moex §70: or those FP8 values, STRATA_DSV41_DENSE_FP8)
+    if (w.type == 0 || w.type == GGML_TYPE_BF16 || w.type == kDtFP8) {   // (moex §70: or those FP8 values, STRATA_DSV41_DENSE_FP8)
         gemv_dt(w, x, y_, (int) w.n_in(), (int) w.n_out(), T);
         return;
     }
@@ -593,9 +633,9 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
 }
 
 void Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_in, int n_out, int T) {
-    if (w.type == GGML_TYPE_BF16 || w.type == kDtFP8) {   // moex (the GGUF set): each head's rows by gemv_dt on its F32 rows (head-major)
+    if (w.type == 0 || w.type == GGML_TYPE_BF16 || w.type == kDtFP8) {   // moex (the GGUF set): each head's rows by gemv_dt on its F32 rows (head-major)
         const bool f8 = w.type == kDtFP8;   // (§70: an FP8 head's values n_out x n_in bytes, its scales a 32nd of that)
-        const size_t hb = (size_t) n_out * n_in * (f8 ? 1 : sizeof(uint16_t));
+        const size_t hb = (size_t) n_out * n_in * (w.type == 0 ? sizeof(float) : f8 ? 1 : sizeof(uint16_t));
         // moex (DSV41_BACKLOG #138, DSV41_PLAN §75): the FP8 heads in one launch - the same rows, products and sums as the
         // loop below, which the eight separate launches of a decode layer cost ~14 us (§34's WOA_BATCH on Q8_0)
         if (f8 && T >= 1 && T <= 8 && n_in % 32 == 0) {
@@ -643,11 +683,18 @@ void Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_i
     quant(x_hm, xq, H * T * n_in, 1);
     if (w.type == 8) {   // Q8_0: every head in one launch
         heads_q8_0(w.d, xq, y_hm, H, n_in, n_out, T, s);
+    } else if (hp.arch == Arch::bailingmoe3 && (w.type == 20 || w.type == 2) && n_in % 32 == 0) {
+        // BailingMoE3 IQ4_NL / Q4_0 per-head projections: all H heads & T tokens in one launch.
+        bailingmoe3_heads_small(w.type, w.d, xq, y_hm, H, n_in, n_out, T, s);
     } else {
-        for (int hh = 0; hh < H; ++hh)
-            kn::native_mmvq(w.type, static_cast<const uint8_t*>(w.d) + hh * head_w,
-                            static_cast<const uint8_t*>(xq) + (size_t) hh * T * q8(n_in), y_hm + (size_t) hh * T * n_out,
-                            n_in, n_out, T, s);
+        for (int hh = 0; hh < H; ++hh) {
+            const uint8_t* hw = static_cast<const uint8_t*>(w.d) + hh * head_w;
+            const uint8_t* hx = static_cast<const uint8_t*>(xq) + (size_t) hh * T * q8(n_in);
+            float* hy = y_hm + (size_t) hh * T * n_out;
+            for (int c0 = 0; c0 < T; c0 += kTmax)
+                kn::native_mmvq(w.type, hw, hx + (size_t) c0 * q8(n_in), hy + (size_t) c0 * n_out,
+                                n_in, n_out, std::min(kTmax, T - c0), s);
+        }
     }
 }
 
@@ -705,10 +752,7 @@ void Stage::mhc_half(int il, int T, const float* Rr, float* cur_r, float* coef_r
         probe(attn ? "attn_norm" : "ffn_norm", il, cur_r, n);
         return;
     }
-    static const bool mix_side_w = [] {
-        const char* e = std::getenv("STRATA_DSV41_SPEC_OPT");
-        return e && e[0] == '1';
-    }();
+    static const bool mix_side_w = [] { return ssd_policy::ssd_env_flag("SPEC_OPT", false); }();
     if (mix_side && hp.v41 && fn.type == 0 && hc_split && hc_part && (T == 1 || (mix_side_w && T <= kTmax)) && n <= 5 * 1024 && !m.rec && il < hp.n_layer &&
         cpre_b && cpre == win.cpre && s3) {
         const int half = 2 * il + (attn ? 0 : 1);
@@ -950,6 +994,10 @@ void Stage::gqa(int il, int64_t pos0, int T, const float* in, float* out_r) {
 
 /// The front of a layer half, T tokens of the residual Rr: mHC's read and norm (GLM), or the pre-norm (MiMo).
 void Stage::mix_in(int il, int T, const float* Rr, float* cur_r, float* coef_r, bool attn) {
+    if (hp.arch == Arch::inkling2) {
+        inkling2_mix_in(il, T, Rr, cur_r, attn);
+        return;
+    }
     if (hp.hc > 1) {
         mhc_half(il, T, Rr, cur_r, coef_r, attn);
         return;
@@ -962,6 +1010,11 @@ void Stage::mix_in(int il, int T, const float* Rr, float* cur_r, float* coef_r, 
 /// The back of a layer half: mHC's write of x into the streams, or the residual add.
 void Stage::mix_out(int il, int T, const float* x, float* Rr, const float* coef_r, bool attn) {
     const int n = (int) hp.n_embd;
+    if (hp.arch == Arch::inkling2) {
+        inkling2_mix_out(il, T, x, Rr, attn);
+        if (attn) probe("ffn_inp", il, Rr, n);
+        return;
+    }
     if (hp.hc > 1) {
         if (mix_wait) {   // moex (#105): the half's coefficients from s3
             cudaStreamWaitEvent(s, mix_join, 0);
@@ -979,6 +1032,11 @@ void Stage::attention(int il, int64_t pos0, int T, const float* in, float* out_r
     if (hp.arch == Arch::mimo2) gqa(il, pos0, T, in, out_r);
     else if (hp.arch == Arch::hy4) hy4_attn(il, pos0, T, in, out_r);
     else if (hp.arch == Arch::ernie) ernie_attn(il, pos0, T, in, out_r);
+    else if (hp.arch == Arch::inkling2) inkling2_attn(il, pos0, T, in, out_r, keep);
+    else if (hp.arch == Arch::bailingmoe3) {
+        if (hp.is_bailing_mla(il)) bailingmoe3_mla(il, pos0, T, in, out_r);
+        else bailingmoe3_kda(il, T, in, out_r, keep);
+    }
     else if (hp.arch == Arch::dsv4 && hp.v41) dsv41(il, pos0, T, in, out_r);
     else if (hp.arch == Arch::dsv4) dsv4(il, pos0, T, in, out_r);
     else if (hp.is_dsa(il)) dsa(il, pos0, T, in, out_r);
@@ -988,14 +1046,25 @@ void Stage::attention(int il, int64_t pos0, int T, const float* in, float* out_r
 void Stage::swiglu_ffn(int il, int T, const DT& gate, const DT& up, const DT& down, float limit, const float* in,
                        float* out_r) {
     const int nf = (int) gate.n_out();
-    quant(in, xq, (int) hp.n_embd, T);
-    pj(up, in, xq, fu, T);
+    if (hp.arch == Arch::bailingmoe3 && T > kTmax && mmq_ok(up) && mmq_ok(gate) && up.type == gate.type) {
+        const int ni = (int) hp.n_embd;
+        mmq::quantize(in, nullptr, mb.xq, up.type, ni, ni, T, s);
+        mmq_dense_q(up, fu, T);
+        mmq_dense_q(gate, fg, T);
+    } else {
+        quant(in, xq, (int) hp.n_embd, T);
+        if (!(hp.arch == Arch::bailingmoe3 && T >= 2 && T <= kTmax && gate.type == 8 && up.type == 8 &&
+              kn::native_mmvq_pair(8, gate.d, up.d, xq, fg, fu, (int) hp.n_embd, nf, T, s))) {
+            pj(up, in, xq, fu, T);
+            pj(gate, in, xq, fg, T);
+        }
+    }
     probe("ffn_up", il, fu, nf);
-    pj(gate, in, xq, fg, T);
     probe("ffn_gate", il, fg, nf);
-    swiglu_clamp(fg, fu, fg, T * nf, limit, s);
+    if (hp.arch == Arch::bailingmoe3 && limit > 0.0f) bailingmoe3_swiglu_clamp(fg, fu, fg, (int64_t) T * nf, limit, s);
+    else swiglu_clamp(fg, fu, fg, T * nf, limit, s);
     probe(limit > 0.0f ? "ffn_swiglu_limited" : "ffn_swiglu", il, fg, nf);
-    quant(fg, xq2, nf, T);
+    if (!(hp.arch == Arch::bailingmoe3 && T > kTmax && mmq_ok(down))) quant(fg, xq2, nf, T);
     pj(down, fg, xq2, out_r, T);
 }
 
@@ -1006,8 +1075,9 @@ void Stage::gpu_expert(int il, int t, const uint8_t* slot, float* row_out) {
     const int n = (int) hp.ex(), nf = (int) hp.n_ff_exp;   // (Hy4-flash: the latent's columns, hy4_moe_in's)
     const uint8_t* xt = static_cast<const uint8_t*>(xq) + (size_t) t * q8(n);
     kn::native_mmvq(f.gu_type, slot, xt, eg, n, nf, 1, s);
-    kn::native_mmvq(f.gu_type, slot + f.up_off, xt, eu, n, nf, 1, s);
-    swiglu_clamp(eg, eu, eg, nf, f.swiglu_limit, s);
+    kn::native_mmvq(f.up_type(), slot + f.up_off, xt, eu, n, nf, 1, s);
+    if (f.post_silu_clamp && f.swiglu_limit > 0.0f) bailingmoe3_swiglu_clamp(eg, eu, eg, nf, f.swiglu_limit, s);
+    else swiglu_clamp(eg, eu, eg, nf, f.swiglu_limit, s);
     quant(eg, xq3, nf);
     kn::native_mmvq(f.d_type, slot + f.down_off, xq3, row_out, nf, n, 1, s);
 }
@@ -1132,11 +1202,16 @@ bool Stage::layer_window(int il, int T, int64_t pos0, bool keep, std::string& er
     const int n = (int) hp.n_embd;
     dspark_capture(il, 0, T);   // DSpark: the streams' mean at a target layer's input
     dflash_capture(il, 0, T, false);   // DFlash: the residual there
+    ik_dspark_capture(il, 0, T, false);   // Inkling 2 DSpark: intra-block partial residual before target layer
     if (m.eg_index(il) >= 0) engram(il, 0, T, eg_win_d, kTmax);   // DeepSeek-V4.1: the n-gram rows into the streams
     if (const int j = m.hy4_eg_index(il); j >= 0 && m.heg) hy4_engram(il, j, 0, T, hy_eg_rows, hy_eg_valid, kTmax);   // Hy4-flash's Engram
     mix_in(il, T, R, cur, coef, true);
-    attention(il, pos0, T, cur, out, keep);
-    mix_out(il, T, out, R, coef, true);
+    if (hp.arch == Arch::inkling2) {
+        inkling2_attn(il, pos0, T, cur, out, keep, R);
+    } else {
+        attention(il, pos0, T, cur, out, keep);
+        mix_out(il, T, out, R, coef, true);
+    }
     if (hp.hc > 1) probe(hp.arch == Arch::hy4 ? "hc_attn_out" : "hc_attn_post", il, R, n, hp.hc);   // (llama.cpp's names)
     mix_in(il, T, R, cur, coef, false);
     if (hp.is_moe(il)) {
@@ -1147,7 +1222,8 @@ bool Stage::layer_window(int il, int T, int64_t pos0, bool keep, std::string& er
         if (l.ffn_post_norm) rms_norm(out, l.ffn_post_norm.f(), out, T, n, hp.rms_eps, s);   // Hy4-flash's sandwich norm
         probe("ffn_out", il, out, n);
     }
-    mix_out(il, T, out, R, coef, false);
+    if (hp.arch == Arch::inkling2) inkling2_post_ffn_mix_out(il, T, out, R, keep);
+    else mix_out(il, T, out, R, coef, false);
     probe(hp.arch == Arch::dsv4 ? "l_last" : "l_out", il, R, n, hp.hc);   // llama.cpp's name for the layer's output streams
     return true;
 }
@@ -1155,7 +1231,10 @@ bool Stage::layer_window(int il, int T, int64_t pos0, bool keep, std::string& er
 /// The head over a window: the streams' mean, the norm, the logits (of the last token only, or every token).
 void Stage::head(int T, bool last_only) {
     const int n = (int) hp.n_embd;
-    if (hp.v41) {   // DeepSeek-V4.1: the streams collapsed with the last FFN's pre-mix (model.py: layer.hc_pre(h, pre_mix))
+    if (hp.arch == Arch::inkling2) {
+        inkling2_head_pre(T);
+        ik_dspark_capture((int) hp.n_layer, 0, T, false);   // tap n_layer: post-output_norm hidden state
+    } else if (hp.v41) {   // DeepSeek-V4.1: the streams collapsed with the last FFN's pre-mix (model.py: layer.hc_pre(h, pre_mix))
         mhc_pre_w(R, cpre, h, n, T, s);
         probe("hc_head", -1, h, n);
         rms_norm(h, m.output_norm.f(), h, T, n, hp.rms_eps, s);
@@ -1181,6 +1260,16 @@ void Stage::head(int T, bool last_only) {
         rms_norm(R, m.output_norm.f(), h, T, n, hp.rms_eps, s);
     }
     probe("result_norm", -1, h, n);
+    static const bool ik_head_mma = [] {
+        const char* e = std::getenv("STRATA_INKLING2_MMA_GEMV");
+        return !(e && e[0] == '0');
+    }();
+    auto head_mm_q = [&](Stage& stg, const DT& w, const void* xq_, float* dst, int ncols) {
+        if (hp.arch == Arch::inkling2 && ik_head_mma && ncols >= 2 && ncols <= kTmax && w.type == GGML_TYPE_Q6_K &&
+            inkling2_q6k_mma(w.d, xq_, dst, (int) w.n_in(), (int) w.n_out(), ncols, stg.s))
+            return;
+        stg.mm_t(w, xq_, dst, ncols);
+    };
     if (m.head_lo > 0) {
         // moex (DSV41_BACKLOG #140, DSV41_PLAN §76): the head's rows over both GPUs. The window's normed rows go to the first
         // GPU through mapped memory (an event of this stream lets its stream go on); it computes rows [0, head_lo) of the logits
@@ -1194,12 +1283,22 @@ void Stage::head(int T, bool last_only) {
         m.set_dev(g0.dev);
         cudaStreamWaitEvent(g0.s, hs_ev, 0);
         store_mapped(m.hs_x_d, g0.hs_h, (size_t) Rw * n, g0.s);
-        gemv_bf16_w(static_cast<const uint16_t*>(m.output_lo.d), g0.hs_h, g0.hs_lo, n, V0, Rw, g0.s);
+        if (m.output_lo.type == GGML_TYPE_BF16) {
+            gemv_bf16_w(static_cast<const uint16_t*>(m.output_lo.d), g0.hs_h, g0.hs_lo, n, V0, Rw, g0.s);
+        } else {
+            g0.quant(g0.hs_h, g0.hs_xq, n, Rw);
+            head_mm_q(g0, m.output_lo, g0.hs_xq, g0.hs_lo, Rw);
+        }
         store_mapped(g0.hs_lo, m.hs_lo_d, (size_t) Rw * V0, g0.s);
         cudaEventRecord(g0.hs_ev, g0.s);
         m.set_dev(dev);
         float* hi = Rw == 1 ? logits + V0 : hs_hi;   // (one row: straight to its place)
-        gemv_bf16_w(static_cast<const uint16_t*>(m.output_hi.d), hx, hi, n, V1, Rw, s);
+        if (m.output_hi.type == GGML_TYPE_BF16) {
+            gemv_bf16_w(static_cast<const uint16_t*>(m.output_hi.d), hx, hi, n, V1, Rw, s);
+        } else {
+            quant(hx, xq, n, Rw);
+            head_mm_q(*this, m.output_hi, xq, hi, Rw);
+        }
         cudaStreamWaitEvent(s, g0.hs_ev, 0);
         if (Rw == 1) {
             store_mapped(m.hs_lo_d, logits, (size_t) V0, s);
@@ -1210,12 +1309,15 @@ void Stage::head(int T, bool last_only) {
         m.logit_rows = Rw;
         // ERNIE-5.5: MultiMax on the joined logits (each logit's own piece-wise map: as below for the whole head)
         if (hp.arch == Arch::ernie) ernie_multimax_w(logits, hp.n_vocab, m.logit_rows, hp.n_vocab, m.mmax, s);
+        if (hp.arch == Arch::inkling2 && hp.final_logit_softcap > 0.0f)
+            inkling2_logit_softcap(logits, (int64_t) m.logit_rows * hp.n_vocab, hp.final_logit_softcap, s);
         probe("result_output", -1, logits, hp.n_vocab);
         return;
     }
-    // (moex, the GGUF set: a BF16 head by gemv_dt on the F32 rows)
+    // (moex, the GGUF set: a BF16/F32/FP8 head by gemv_dt on the F32 rows)
+    const bool head_dense = m.output.type == 0 || m.output.type == GGML_TYPE_BF16 || m.output.type == kDtFP8;
     if (last_only) {
-        if (m.output.type == GGML_TYPE_BF16) {
+        if (head_dense) {
             gemv_dt(m.output, h + (size_t) (T - 1) * n, logits, n, (int) hp.n_vocab, 1);
         } else {
             quant(h + (size_t) (T - 1) * n, xq, n, 1);
@@ -1223,16 +1325,18 @@ void Stage::head(int T, bool last_only) {
         }
         m.logit_rows = 1;
     } else {
-        if (m.output.type == GGML_TYPE_BF16) {
+        if (head_dense) {
             gemv_dt(m.output, h, logits, n, (int) hp.n_vocab, T);
         } else {
             quant(h, xq, n, T);
-            mm_t(m.output, xq, logits, T);
+            head_mm_q(*this, m.output, xq, logits, T);
         }
         m.logit_rows = T;
     }
     // ERNIE-5.5: MultiMax, the head's piece-wise temperature on the F32 logits
     if (hp.arch == Arch::ernie) ernie_multimax_w(logits, hp.n_vocab, m.logit_rows, hp.n_vocab, m.mmax, s);
+    if (hp.arch == Arch::inkling2 && hp.final_logit_softcap > 0.0f)
+        inkling2_logit_softcap(logits, (int64_t) m.logit_rows * hp.n_vocab, hp.final_logit_softcap, s);
     probe("result_output", -1, logits, hp.n_vocab);
 }
 
@@ -1276,12 +1380,22 @@ void Stage::lm_head_draft(const float* hx, float* out_logits, int T) {
         m.set_dev(g0.dev);
         cudaStreamWaitEvent(g0.s, hs_ev, 0);
         store_mapped(m.hs_x_d, g0.hs_h, (size_t) T * n, g0.s);
-        gemv_bf16_w(static_cast<const uint16_t*>(m.output_lo.d), g0.hs_h, g0.hs_lo, n, V0, T, g0.s);
+        if (m.output_lo.type == GGML_TYPE_BF16) {
+            gemv_bf16_w(static_cast<const uint16_t*>(m.output_lo.d), g0.hs_h, g0.hs_lo, n, V0, T, g0.s);
+        } else {
+            g0.quant(g0.hs_h, g0.hs_xq, n, T);
+            g0.mm_t(m.output_lo, g0.hs_xq, g0.hs_lo, T);
+        }
         store_mapped(g0.hs_lo, m.hs_lo_d, (size_t) T * V0, g0.s);
         cudaEventRecord(g0.hs_ev, g0.s);
         m.set_dev(dev);
         float* hi = T == 1 ? out_logits + V0 : hs_hi;
-        gemv_bf16_w(static_cast<const uint16_t*>(m.output_hi.d), hx, hi, n, V1, T, s);
+        if (m.output_hi.type == GGML_TYPE_BF16) {
+            gemv_bf16_w(static_cast<const uint16_t*>(m.output_hi.d), hx, hi, n, V1, T, s);
+        } else {
+            quant(hx, xq, n, T);
+            mm_t(m.output_hi, xq, hi, T);
+        }
         cudaStreamWaitEvent(s, g0.hs_ev, 0);
         if (T == 1) {
             store_mapped(m.hs_lo_d, out_logits, (size_t) V0, s);
@@ -1291,7 +1405,7 @@ void Stage::lm_head_draft(const float* hx, float* out_logits, int T) {
         }
         return;
     }
-    if (m.output.type == GGML_TYPE_BF16) {
+    if (m.output.type == 0 || m.output.type == GGML_TYPE_BF16 || m.output.type == kDtFP8) {
         gemv_dt(m.output, hx, out_logits, n, V, T);
     } else {
         quant(hx, xq, n, T);
@@ -1348,13 +1462,16 @@ bool Stage::mtp_forward(const float* h_rows, const int32_t* toks, int T, int64_t
         quant(mtp_cat, xq, 2 * n, T);
         pj(m.eh_proj, mtp_cat, xq, mtp_z, T);
         rms_norm(mtp_z, l.attn_norm.f(), cur, T, n, hp.rms_eps, s);
-        dsa(il, pos0, T, cur, out);
+        if (hp.arch == Arch::bailingmoe3) bailingmoe3_mla(il, pos0, T, cur, out);
+        else dsa(il, pos0, T, cur, out);
         add_f32(mtp_z, out, mtp_z, T * n, s);
         rms_norm(mtp_z, l.ffn_norm.f(), cur, T, n, hp.rms_eps, s);
         if (!moe_window(il, T, err)) return false;
         add_f32(mtp_z, out, mtp_z, T * n, s);
         rms_norm(mtp_z, m.shead_norm.f(), mtp_h, T, n, hp.rms_eps, s);
-        if (m.output.type == GGML_TYPE_BF16) {   // (moex: a BF16 head)
+        if (m.head_lo > 0) {
+            lm_head_draft(mtp_h, mtp_logits, T);
+        } else if (m.output.type == GGML_TYPE_BF16) {   // (moex: a BF16 head)
             gemv_dt(m.output, mtp_h, mtp_logits, n, (int) hp.n_vocab, T);
         } else {
             quant(mtp_h, xq, n, T);

@@ -19,7 +19,13 @@ Strata-X's kernels, quantization formats, tokenizer tables and model graphs foll
 operation for operation: for example `src/kernels/cpu/mx_avx2.cpp` and `src/kernels/cpu/mx_avx512.cpp` (ggml-cpu's
 dot products), `src/kernels/cuda/iq_kernels.cu`, `tools/strata_unicode_tables.py` (generated from llama.cpp's
 `unicode-data.cpp`), `tools/strata_tokenizer_families.py` (llama.cpp's pre-tokenizer patterns), `moex/ref/`,
-`include/strata/x/dsv4_kernels.hpp`, and the drafters and MTP blocks in `src/x/` that run as llama.cpp runs them.
+`include/strata/x/dsv4_kernels.hpp`, `include/strata/x/inkling2_kernels.hpp`, `src/x/inkling2.cpp`,
+`src/x/inkling2_kernels.cu`, `include/strata/x/inkling2_vision.hpp`, `src/x/inkling2_vision.cu`,
+`serve/vision_inkling2_plan.py`, `moex/tools/inkling2/dspark_to_gguf.py`, `src/x/bailingmoe3.cpp`,
+`include/strata/x/bailingmoe3_kernels.hpp`, `src/x/bailingmoe3_kernels.cu` (`inkling2` / `inkling2v` and
+`bailingmoe3` GGUF layouts, image preprocessing, ggml quant helpers, and graph conventions), `serve/family_parsers.py`
+(`Inkling2Syntax` block grammar docstring from `common/parsers/inkling.cpp`), and the drafters and MTP blocks in
+`src/x/` that run as llama.cpp runs them.
 
 ## Project Maya
 
@@ -86,6 +92,34 @@ https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview-FP8 - Apache License 2.0 (`
 - `serve/family_templates/ernie55.jinja`: the release's `encoding_ernie.py` (`render_chat`) as a chat template.
 - `serve/family_parsers.py`: the `ernie55` tool-call parser follows the release's `decoding_ernie.py` grammar.
 
+## Thinking Machines Lab (Inkling 2)
+
+https://huggingface.co/thinkingmachines/Inkling-2-Small - Apache License 2.0 (`LICENSES/Apache-2.0.txt`, as stated on the release's model card; it names no copyright line)
+
+- `serve/family_templates/inkling2.jinja`: adapted from the release's `chat_template.jinja` (modified to omit
+  training-only `{% generation %}` markers and parse JSON-string `tool_call` arguments via `from_json`, as noted at
+  the top of the file).
+- `serve/family_parsers.py`: the `inkling2` structured output and tool-call parser follows the release's token grammar.
+- `src/x/inkling2.cpp`, `src/x/inkling2_dspark.cpp`, `include/strata/x/inkling2_kernels.hpp`,
+  `src/x/inkling2_kernels.cu`, `include/strata/x/inkling2_vision.hpp`, `src/x/inkling2_vision.cu`,
+  `serve/vision_inkling2_plan.py`, `moex/tools/inkling2/dspark_to_gguf.py`: model architecture, vision tower /
+  image processor specification, and DSpark/DFlare drafter specification.
+
+## inclusionAI / Ant Group (Ling-3 / BailingMoE3)
+
+https://huggingface.co/inclusionAI/Ling-3.1-flash:
+- Model release and chat template: MIT License (per the release's model card; it names no copyright line).
+- `modeling_bailing_moe_v3.py` (architecture reference): Apache License 2.0 (`LICENSES/Apache-2.0.txt`):
+
+    Copyright 2025 Antgroup and The HuggingFace Inc. team. All rights reserved.
+
+- `serve/family_templates/ling3.jinja`: adapted from the release's `chat_template.jinja` (MIT; modified with
+  empty-message / `is string` guards, `content` local variable, and `from_json` for string `tool_calls[].arguments`,
+  as noted at the top of the file).
+- `src/x/bailingmoe3.cpp`, `include/strata/x/bailingmoe3_kernels.hpp`, `src/x/bailingmoe3_kernels.cu`: BailingMoE3
+  model architecture (KDA + Gated MLA + grouped top-k MoE + post-SiLU SwiGLU clamp + NextN MTP), following
+  `modeling_bailing_moe_v3.py` (Apache-2.0) and llama.cpp's `src/models/bailingmoe3.cpp` (MIT).
+
 ## vLLM and SGLang
 
 https://github.com/vllm-project/vllm and https://github.com/baidu/vLLM-ERNIE - Apache License 2.0
@@ -102,9 +136,13 @@ https://github.com/sgl-project/sglang - Apache License 2.0 (`LICENSES/Apache-2.0
   and SGLang's ERNIE code; `mhc_pre` and the other functions that cite vLLM or vLLM-ERNIE code at their definition
   follow it.
 - `serve/vision_hy4.py`, `include/strata/x/hy4_vision.hpp`, `src/x/hy4_vision.cu`: Hy4-flash's image encoder after
-  vLLM's; `serve/vision_hy4_plan.py`: `smart_resize`, `normalizer` and `to_rgb_array` follow vLLM's port of its image
-  processor.
+  vLLM's; `serve/vision_hy4_plan.py` (`smart_resize`, `normalizer` and `to_rgb_array`) and
+  `serve/vision_inkling2_plan.py` (`normalizer` and `to_rgb_array`, copied from `serve/vision_hy4_plan.py`) follow
+  vLLM's image processor helpers.
 - `src/x/hy4_dfly.cpp`: Hy4-flash's DFly2 drafter as vLLM runs it.
+- `src/x/inkling2_dspark.cpp`, `src/x/inkling2_kernels.cu`, `moex/tools/inkling2/dspark_to_gguf.py`: the Markov RNN
+  head gate update in Inkling 2's DSpark/DFlare drafter follows SGLang's Apache-2.0 `RNNHead` (`_rnn_step` in
+  `python/sglang/srt/models/dspark.py`, commit `f4284f2`).
 
 ## Xolotl and Delta
 
@@ -247,7 +285,7 @@ Pillow (https://github.com/python-pillow/Pillow) - MIT-CMU License (also known a
 
 ## The MIT License
 
-The MIT notices above (llama.cpp / ggml, Project Maya, DeepSeek, Z.AI, Xiaomi, Xolotl and Delta) refer to this text:
+The MIT notices above (llama.cpp / ggml, Project Maya, DeepSeek, Z.AI, Xiaomi, inclusionAI (Ling-3.1-flash), Xolotl and Delta) refer to this text:
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to deal

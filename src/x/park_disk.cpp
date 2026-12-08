@@ -605,6 +605,12 @@ bool Engine::Impl::disk_save(std::string& err) {
     for (const Item& it : items) {
         const std::vector<int32_t>& ids = *it.ids;
         const int64_t len = (int64_t) ids.size();
+        if (!it.p && kv_grow && len > kv_rows_mapped) {
+            std::fprintf(stderr, "strata-x serve: conversation cache: %lld tokens not saved (exceeds mapped KV rows %lld)\n",
+                         (long long) len, (long long) kv_rows_mapped);
+            all_ok = false;
+            continue;
+        }
         struct statvfs fs {};
         const uint64_t free_disk = ::statvfs(opt.conv_dir.c_str(), &fs) == 0 ? (uint64_t) fs.f_bavail * fs.f_frsize : 0;
         if (used + it.bytes > budget || free_disk < it.bytes + kMinFreeDisk) {

@@ -31,7 +31,8 @@ What a "no" costs:
 - An expert type without a GPU kernel stays in RAM, and the CPU computes it: decode slows with every such expert.
 - One MoE layer whose expert types have no batched prompt kernel switches that path off for the whole model. Prompts are then
   read in 8-token decode windows: about 25 tok/s on GLM-5.3, against 745-990 with it (`moex/docs/MOEX.md`, §7c and §7e).
-- A layer's gate and up experts must be one type.
+- A layer's gate and up experts must be one type (except Ling-3.1-flash / `bailingmoe3`, which also loads mixed gate and
+  up types sharing the same CPU `vec_dot` activation format, e.g. `IQ2_S` + `IQ4_XS`).
 - Q5_0 and Q5_1 get prompt tiles with the build options `STRATA_ORCA_Q4KS_MMQ` / `STRATA_MMQ_KQUANTS` (`CMakeLists.txt`);
   Q4_0 and Q4_1 have none.
 
@@ -39,8 +40,9 @@ Dense weights (attention, shared experts, routers, the head) run on the GPU only
 and BF16 where a model's section says so. F16 is refused by every model. The token embedding is read on the CPU and can be
 any type.
 
-Sets that mix expert types per layer (Unsloth's UD quantizations) load. Only DeepSeek-V4.1 sizes VRAM slots per expert
-(`STRATA_DSV41_SLOT_SIZES=1`); for the others the layers with the larger experts stay in RAM.
+Sets that mix expert types per layer (Unsloth's UD quantizations) load. SSD-streamed families (DeepSeek-V4.1, Inkling 2,
+and Ling-3.1-flash) size VRAM slots per expert (`STRATA_SSD_SLOT_SIZES=1`, or legacy `STRATA_DSV41_SLOT_SIZES=1`); for
+the others the layers with the larger experts stay in RAM.
 
 ## GLM-5.3-Flash
 
@@ -138,6 +140,40 @@ Two ways to give it the model:
   - IQ3_S gate / up, `IQ4_XS-IQ3_S/`: 143.5 GB, KLD 0.0389, the run-config template's set;
   - IQ3_XXS gate / up, `IQ4_XS-IQ3_XXS/`: 135.1 GB, KLD 0.0629, a little faster, and more of its experts fit in VRAM and
     the RAM copy.
+
+## Inkling 2 Small
+
+- **Files**: llama.cpp / Unsloth `inkling2` GGUF conversion (`general.architecture` `inkling2`), with fused
+  `ffn_gate_up_exps` and `ffn_down_exps`. Sets that exceed VRAM + RAM stream routed experts via `O_DIRECT` (requires a
+  drive with 512-byte logical sectors; a 4Kn drive is refused).
+- **Dense weights**: F32, BF16, or a GPU decode type; the router (`ffn_gate_inp`) F32 or BF16. **Experts**: any type supported on the GPU/CPU/prompt paths above
+  (mixed per-layer expert types such as Unsloth's `UD-Q2_K_XL` pack per-layer VRAM slots with `STRATA_SSD_SLOT_SIZES=1`).
+- **Tokenizer**: exported from the first GGUF shard:
+  `"$STRATA_PYTHON" tools/strata_tokenizer_families.py --gguf FIRST_SHARD.gguf --out "$STRATA_X_DATA/tokenizers/inkling2"`.
+- **DSpark drafter**: convert the release's `mtp.safetensors` and `config.json` with
+  `moex/tools/inkling2/dspark_to_gguf.py` (`--type q8_0` default, or `q4_0_mlp`, `q4_0`, `bf16`) and pass
+  `--draft-dspark FILE`.
+- **Run here**: Unsloth's `UD-Q2_K_XL` set (6 shards) with `dspark-inkling2-q8_0.gguf`
+  (`moex/configs/strata-inkling2-ud-q2kxl.json`, `launch-inkling2-small.sh`). Other quant sets have not been tested yet.
+  Inkling 2's on-GPU vision path (`mmproj-BF16.gguf` + `processor_config.json`, `"vision": {"gpu": true}`) is wired and
+  deterministic, but is left opt-in (off in the template) until reference-checked against llama.cpp `mtmd` embeddings.
+
+## Ling-3.1-flash
+
+- **Files**: llama.cpp `bailingmoe3` GGUF conversion (`general.architecture` `bailingmoe3`), with KDA safe-gate
+  (`kda.safe_gate=true`, `kda.gate_lower_bound < 0`) and plain NORM RoPE (YaRN scaling and M-RoPE / VL variants are
+  refused). Sets streamed from SSD via `--ssd-cache-gib` use `O_DIRECT` (requires a drive with 512-byte logical sectors;
+  a 4Kn drive is refused).
+- **Dense weights**: F32, BF16, or a GPU decode type; the router (`ffn_gate_inp`) F32 or BF16 (`STRATA_B3_BF16_ROUTER=1`
+  keeps exact BF16-valued F32 routers as BF16 and falls back to F32 otherwise). **Experts**: separate or fused
+  `ffn_gate_up_exps`, including mixed gate/up types sharing a CPU `vec_dot` activation format (`serve/quant_check.py`),
+  packed per-layer with `STRATA_SSD_SLOT_SIZES=1`.
+- **Tokenizer**: exported from the first GGUF shard:
+  `"$STRATA_PYTHON" tools/strata_tokenizer_families.py --gguf FIRST_SHARD.gguf --out "$STRATA_X_DATA/tokenizers/ling3"`.
+- **Builtin MTP drafter**: enabled with `--spec N` (e.g. `--spec 4`) when the GGUF carries the NextN layer (`blk.72`);
+  `STRATA_B3_MTP_CPU=1` keeps the drafter's experts off VRAM on the CPU pool.
+- **Template**: `moex/configs/strata-ling3-iq2m.json` (for an `IQ2_M` 6-shard set). End-to-end KLD against llama.cpp has
+  not been recorded yet.
 
 ## Qwen3.8-Flash-Next (upstream Strata's engine)
 

@@ -79,41 +79,78 @@ static bool recycling(const Engine::Impl& m) {
 /// The routed experts' formats and their place in the GGUF mapping - the file tier every expert has.  The RAM copy and the
 /// VRAM slots are built by init_cache, once the slots are sized.
 bool Engine::Impl::load_experts(std::string& err) {
-    // DeepSeek-V4.1: the pack's record files, or (moex, --experts-gguf) a GGUF set's virtual records (dsv41.cpp)
-    if (hp.v41) return opt.experts_gguf.empty() ? load_experts_records(err) : load_experts_gguf(err);
+    // SSD-streamed or packed MoE models: pack record files (DSV4.1) or GGUF virtual records (ssd_tier.cpp)
+    if (!opt.experts_gguf.empty() && !hp.v41 && hp.arch != Arch::inkling2 && hp.arch != Arch::bailingmoe3)
+        return fail(err, "--experts-gguf is supported for DeepSeek-V4.1, Inkling 2, and Ling-3 only");
+    if (hp.v41 || !opt.experts_gguf.empty())
+        return opt.experts_gguf.empty() ? load_experts_records(err) : load_experts_gguf(err);
     for (int64_t il = hp.n_dense; il < n_xl; ++il) {
+        if (!hp.is_moe(il)) continue;
         Layer& l = L[(size_t) il];
         auto n = [&](const char* sfx) { return "blk." + std::to_string(il) + "." + sfx; };
         size_t sg = 0, su = 0, sd = 0;
-        const strata::TensorInfo* g = gm->find(n("ffn_gate_exps.weight"), &sg);
-        const strata::TensorInfo* u = gm->find(n("ffn_up_exps.weight"), &su);
+        const strata::TensorInfo* gu = gm->find(n("ffn_gate_up_exps.weight"), &sg);
+        const strata::TensorInfo* g = gu ? nullptr : gm->find(n("ffn_gate_exps.weight"), &sg);
+        const strata::TensorInfo* u = gu ? nullptr : gm->find(n("ffn_up_exps.weight"), &su);
         const strata::TensorInfo* d = gm->find(n("ffn_down_exps.weight"), &sd);
-        if (!g || !u || !d) return fail(err, n("ffn_*_exps.weight missing"));
-        if (g->type != u->type) return fail(err, n("gate and up experts of different types"));
-        // (Hy4-flash: the experts' width is the latent's, hp.ex(); n_embd everywhere else)
-        if ((int64_t) g->shape[0] != hp.ex() || (int64_t) g->shape[1] != hp.n_ff_exp || (int64_t) g->shape[2] != hp.n_expert ||
-            (int64_t) d->shape[0] != hp.n_ff_exp || (int64_t) d->shape[1] != hp.ex())
-            return fail(err, n("expert shapes"));
-        if (!kc::native_fmt((int) g->type, (int) d->type, hp.ex(), hp.n_ff_exp, l.fmt, err)) return false;
-        l.fmt.swiglu_limit = hp.clamp_exp[(size_t) il];
-        l.eg = gm->shard(sg).tensor_data(*g);
-        l.eu = gm->shard(su).tensor_data(*u);
-        l.ed = gm->shard(sd).tensor_data(*d);
-        l.sg = l.su = l.fmt.gu_row * (size_t) hp.n_ff_exp;
-        l.sd = l.fmt.d_row * (size_t) hp.ex();
-        l.blob_contiguous = false;
-        l.f_shard[0] = sg;
-        l.f_shard[1] = su;
-        l.f_shard[2] = sd;
-        l.f_off[0] = gm->shard(sg).data_start() + g->offset;
-        l.f_off[1] = gm->shard(su).data_start() + u->offset;
-        l.f_off[2] = gm->shard(sd).data_start() + d->offset;
-        blob_max = std::max(blob_max, l.fmt.bytes);
-        if (mmq::built() && mmq::supported(l.fmt.gu_type) && mmq::supported(l.fmt.d_type)) {
-            gub_max = std::max(gub_max, mmq::matrix_bytes(l.fmt.gu_type, 2 * hp.n_ff_exp, hp.ex()));
-            db_max = std::max(db_max, mmq::matrix_bytes(l.fmt.d_type, hp.ex(), hp.n_ff_exp));
+        if (gu) {
+            if (!d) return fail(err, n("ffn_down_exps.weight missing"));
+            if ((int64_t) gu->shape[0] != hp.ex() || (int64_t) gu->shape[1] != 2 * hp.n_ff_exp ||
+                (int64_t) gu->shape[2] != hp.n_expert || (int64_t) d->shape[0] != hp.n_ff_exp ||
+                (int64_t) d->shape[1] != hp.ex())
+                return fail(err, n("fused expert shapes"));
+            if (!kc::native_fmt((int) gu->type, (int) d->type, hp.ex(), hp.n_ff_exp, l.fmt, err)) return false;
+            l.fmt.swiglu_limit = hp.clamp_exp[(size_t) il];
+            l.fmt.post_silu_clamp = (hp.arch == Arch::bailingmoe3);
+            l.sg = l.su = l.fmt.gu_row * (size_t) hp.n_ff_exp;
+            l.sd = l.fmt.d_row * (size_t) hp.ex();
+            l.eg = gm->shard(sg).tensor_data(*gu);
+            l.eu = l.eg + l.sg;
+            l.ed = gm->shard(sd).tensor_data(*d);
+            l.rec_fused = true;
+            l.blob_contiguous = false;
+            l.f_shard[0] = l.f_shard[1] = sg;
+            l.f_shard[2] = sd;
+            l.f_off[0] = gm->shard(sg).data_start() + gu->offset;
+            l.f_off[1] = l.f_off[0] + l.sg;
+            l.f_off[2] = gm->shard(sd).data_start() + d->offset;
         } else {
-            mmq_all = false;   // a layer without MMQ tiles: no prompt path (its MoE would have no product)
+            if (!g || !u || !d) return fail(err, n("ffn_*_exps.weight missing"));
+            // (Hy4-flash: the experts' width is the latent's, hp.ex(); n_embd everywhere else)
+            if ((int64_t) g->shape[0] != hp.ex() || (int64_t) g->shape[1] != hp.n_ff_exp ||
+                (int64_t) g->shape[2] != hp.n_expert || u->shape != g->shape ||
+                (int64_t) d->shape[0] != hp.n_ff_exp || (int64_t) d->shape[1] != hp.ex())
+                return fail(err, n("expert shapes"));
+            if (!kc::native_fmt((int) g->type, (int) u->type, (int) d->type, hp.ex(), hp.n_ff_exp, l.fmt, err)) return false;
+            l.fmt.swiglu_limit = hp.clamp_exp[(size_t) il];
+            l.fmt.post_silu_clamp = (hp.arch == Arch::bailingmoe3);
+            l.eg = gm->shard(sg).tensor_data(*g);
+            l.eu = gm->shard(su).tensor_data(*u);
+            l.ed = gm->shard(sd).tensor_data(*d);
+            l.sg = l.fmt.gu_row * (size_t) hp.n_ff_exp;
+            l.su = l.fmt.up_row() * (size_t) hp.n_ff_exp;
+            l.sd = l.fmt.d_row * (size_t) hp.ex();
+            l.rec_fused = false;
+            l.blob_contiguous = false;
+            l.f_shard[0] = sg;
+            l.f_shard[1] = su;
+            l.f_shard[2] = sd;
+            l.f_off[0] = gm->shard(sg).data_start() + g->offset;
+            l.f_off[1] = gm->shard(su).data_start() + u->offset;
+            l.f_off[2] = gm->shard(sd).data_start() + d->offset;
+        }
+        blob_max = std::max(blob_max, l.fmt.bytes);
+        if (il < hp.n_layer || hp.arch == Arch::glm5) {
+            if (mmq::built() && mmq::supported(l.fmt.gu_type) && mmq::supported(l.fmt.up_type()) && mmq::supported(l.fmt.d_type)) {
+                const size_t gu_need = l.fmt.mixed_gu()
+                                           ? mmq::matrix_bytes(l.fmt.gu_type, hp.n_ff_exp, hp.ex()) +
+                                                 mmq::matrix_bytes(l.fmt.up_type(), hp.n_ff_exp, hp.ex()) + 4096 + 256
+                                           : mmq::matrix_bytes(l.fmt.gu_type, 2 * hp.n_ff_exp, hp.ex());
+                gub_max = std::max(gub_max, gu_need);
+                db_max = std::max(db_max, mmq::matrix_bytes(l.fmt.d_type, hp.ex(), hp.n_ff_exp));
+            } else {
+                mmq_all = false;   // a layer without MMQ tiles: no prompt path (its MoE would have no product)
+            }
         }
     }
     // moex (2026-11-19): STRATA_POOL_TASKS=N for these experts too (DeepSeek-V4.1's record loader reads it, dsv41.cpp
@@ -242,6 +279,10 @@ Engine::Impl::Src Engine::Impl::src(int64_t key) const {
         const uint8_t* p = l.eg + (size_t) e * l.rec_stride;
         return {p, p + l.fmt.up_off, p + l.fmt.down_off, false};
     }
+    if (l.rec_fused) {   // fused ffn_gate_up_exps: [gate | up] back to back per expert
+        const uint8_t* gu = l.eg + (size_t) e * (2 * l.sg);
+        return {gu, gu + l.sg, l.ed + (size_t) e * l.sd, false};
+    }
     return {l.eg + (size_t) e * l.sg, l.eu + (size_t) e * l.su, l.ed + (size_t) e * l.sd, false};
 }
 
@@ -269,23 +310,23 @@ bool Engine::Impl::init_cache(std::string& err) {
     prior_count.assign((size_t) NK, 0.0);
     // moex, opt-in STRATA_DSV41_STRONG_LEARN=1 (Impl::strong_on): DeepSeek-V4.1 on its SSD tier only; its half-life
     // STRATA_DSV41_STRONG_HALF=N calls (a whole number, default 200)
-    const char* sl = std::getenv("STRATA_DSV41_STRONG_LEARN");
+    const char* sl = ssd_policy::ssd_env("STRONG_LEARN");
     const bool sl_on = sl && sl[0] == '1' && sl[1] == '\0';
     if (sl && *sl && !sl_on && std::strcmp(sl, "0") != 0)
-        fprintf(stderr, "strata-x: STRATA_DSV41_STRONG_LEARN=%s: 1 turns it on (its half-life: STRATA_DSV41_STRONG_HALF) - off\n", sl);
+        fprintf(stderr, "strata-x: STRATA_SSD_STRONG_LEARN=%s: 1 turns it on (its half-life: STRATA_SSD_STRONG_HALF) - off\n", sl);
     else if (sl_on) {
-        strong_on = hp.v41 && rio && hp.n_expert <= 1024 && hp.n_used < 32;
+        strong_on = rio && hp.n_expert <= 1024 && hp.n_used < 32;
         if (!strong_on) {
-            fprintf(stderr, "strata-x: STRATA_DSV41_STRONG_LEARN: DeepSeek-V4.1 on its SSD tier only - off\n");
+            fprintf(stderr, "strata-x: STRATA_SSD_STRONG_LEARN requires the SSD tier (E <= 1024, k < 32) - off\n");
         } else {
             strong_half = 200;
-            if (const char* hh = std::getenv("STRATA_DSV41_STRONG_HALF"); hh && *hh) {
+            if (const char* hh = ssd_policy::ssd_env("STRONG_HALF"); hh && *hh) {
                 char* end = nullptr;
                 const long long h = std::strtoll(hh, &end, 10);
                 if (h >= 1 && end && *end == '\0') strong_half = h;
-                else fprintf(stderr, "strata-x: STRATA_DSV41_STRONG_HALF=%s is not a whole number of calls, 1 or more - 200\n", hh);
+                else fprintf(stderr, "strata-x: STRATA_SSD_STRONG_HALF=%s is not a whole number of calls, 1 or more - 200\n", hh);
             }
-            const char* rb = std::getenv("STRATA_DSV41_ROUTE_BIAS");   // (route_bias_init's parse of it, which runs later)
+            const char* rb = ssd_policy::ssd_env("ROUTE_BIAS");   // (route_bias_init's parse of it, which runs later)
             strong_margin = rb && std::atof(rb) > 0.0 ? (float) std::atof(rb) : 0.3f;
             // (moex: the prompt's own margin when STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN gives one - the margin its routing uses)
             if (const float pm = prompt_margin_env(); pm > 0.0f) strong_margin = pm;
@@ -343,7 +384,8 @@ bool Engine::Impl::init_cache(std::string& err) {
         int64_t all = 0;
         for (int64_t il = hp.n_dense; il < hp.n_layer; ++il) {
             const kc::NativeFmt& f = L[(size_t) il].fmt;
-            if (!kn::native_mmvq_supported(f.gu_type) || !kn::native_mmvq_supported(f.d_type)) continue;   // CPU only
+            if (!kn::native_mmvq_supported(f.gu_type) || !kn::native_mmvq_supported(f.up_type()) ||
+                !kn::native_mmvq_supported(f.d_type)) continue;   // CPU only
             by_size[(f.bytes + 255) & ~(size_t) 255] += NE;
             all += NE;
         }
@@ -371,15 +413,132 @@ bool Engine::Impl::init_cache(std::string& err) {
     // THE DRAFTER'S REGION (Strata: "all 512 experts resident", allocated before the cache): the NextN layer's experts, all
     // of them, on the last GPU in an allocation of their own (their blob may not fit a trunk slot)
     nx_count = 0;
+    nx_requanted = false;
     if (mtp_on && hp.arch == Arch::mimo2) last_stage().mtp_resident = true;   // its MTP blocks have dense FFNs: nothing to place
-    if (mtp_on && hp.arch == Arch::glm5 && opt.expert_slots != 0) {
+    const bool b3_mtp_cpu = std::getenv("STRATA_B3_MTP_CPU") && std::getenv("STRATA_B3_MTP_CPU")[0] == '1';
+    if (mtp_on && (hp.arch == Arch::glm5 || (hp.arch == Arch::bailingmoe3 && !b3_mtp_cpu)) && opt.expert_slots != 0) {
         Stage& lg = last_stage();
-        const kc::NativeFmt& f = L[(size_t) hp.n_layer].fmt;
+        Layer& nl = L[(size_t) hp.n_layer];
+        kc::NativeFmt f = nl.fmt;
+        int dq_gu = -1, dq_d = -1;
+        std::string dq_err;
+        bool do_requant = false;
+        if (hp.arch == Arch::bailingmoe3 && parse_draft_exps_qtype(dq_gu, dq_d, dq_err)) {
+            kc::NativeFmt rf{};
+            if (!kc::native_fmt(dq_gu, dq_gu, dq_d, hp.n_embd, hp.n_ff_exp, rf, dq_err))
+                return fail(err, "bailingmoe3 draft requant: " + dq_err);
+            rf.swiglu_limit = f.swiglu_limit;
+            rf.post_silu_clamp = f.post_silu_clamp;
+            f = rf;
+            do_requant = true;
+        } else if (!dq_err.empty()) {
+            return fail(err, dq_err);
+        }
         const bool grouped = kn::native_mmvq_grouped_supported(f.gu_type, (int) hp.n_embd) &&
+                             kn::native_mmvq_grouped_supported(f.up_type(), (int) hp.n_embd) &&
                              kn::native_mmvq_grouped_supported(f.d_type, (int) hp.n_ff_exp);
         cudaSetDevice(lg.dev);
         nx_bytes = (f.bytes + 255) & ~(size_t) 255;
         if (grouped && cudaMalloc(&nx_base, (size_t) NE * nx_bytes) == cudaSuccess) {
+            if (do_requant) {
+                const auto trq = clk::now();
+                const size_t tot = (size_t) NE * nx_bytes;
+                std::vector<uint8_t> hbuf(tot, 0);
+                // Hash the source GGUF metadata (path + byte offsets + sizes + types) for cache invalidation
+                uint64_t sh = 14695981039346656037ull;
+                auto hmix = [&](const void* p, size_t n) {
+                    const uint8_t* b = static_cast<const uint8_t*>(p);
+                    for (size_t i = 0; i < n; ++i) { sh ^= b[i]; sh *= 1099511628211ull; }
+                };
+                for (int r = 0; r < 3; ++r) {
+                    const std::string& sp = nl.rec_gguf ? xg[nl.f_shard[r]]->path() : gm->shard(nl.f_shard[r]).path();
+                    hmix(sp.data(), sp.size());
+                    hmix(&nl.f_off[r], sizeof(nl.f_off[r]));
+                }
+                hmix(&nl.fmt.gu_type, sizeof(int));
+                hmix(&nl.fmt.d_type, sizeof(int));
+                hmix(&nl.rec_fused, sizeof(nl.rec_fused));
+                const char* cpath = ssd_policy::ssd_env("DRAFT_EXPS_CACHE");
+                bool hit = load_draft_exps_cache(cpath, sh, 1, NE, hp.n_embd, hp.n_ff_exp, dq_gu, dq_d,
+                                                 (uint64_t) nx_bytes, hbuf.data(), (uint64_t) tot);
+                if (!hit) {
+                    // Read blk.72's 3 expert tensors and requantize in parallel across 16 CPU threads
+                    const int src_t[3] = {nl.fmt.gu_type, nl.fmt.up_type(), nl.fmt.d_type};
+                    const int dst_t[3] = {dq_gu, dq_gu, dq_d};
+                    const size_t src_sz[3] = {nl.sg, nl.su, nl.sd};
+                    const uint64_t src_stride[3] = {nl.rec_fused ? (uint64_t) 2 * nl.sg : (uint64_t) nl.sg,
+                                                    nl.rec_fused ? (uint64_t) 2 * nl.sg : (uint64_t) nl.su,
+                                                    (uint64_t) nl.sd};
+                    const size_t dst_off[3] = {0, f.up_off, f.down_off};
+                    const int64_t rows3[3] = {hp.n_ff_exp, hp.n_ff_exp, hp.n_embd};
+                    const int64_t cols3[3] = {hp.n_embd, hp.n_embd, hp.n_ff_exp};
+                    int fds[3] = {-1, -1, -1};
+                    for (int r = 0; r < 3; ++r) {
+                        const std::string& sp = nl.rec_gguf ? xg[nl.f_shard[r]]->path() : gm->shard(nl.f_shard[r]).path();
+                        fds[r] = open(sp.c_str(), O_RDONLY);
+                        if (fds[r] < 0) {
+                            for (int j = 0; j < r; ++j) close(fds[j]);
+                            cudaFree(nx_base);
+                            nx_base = nullptr;
+                            return fail(err, "bailingmoe3 draft requant: cannot open " + sp);
+                        }
+                    }
+                    std::atomic<int64_t> next_e{0};
+                    std::atomic<bool> rq_bad{false};
+                    const int nthr = std::min<int>(16, std::max<int>(1, (int) std::thread::hardware_concurrency() / 2));
+                    std::vector<std::thread> rth;
+                    for (int ti = 0; ti < nthr; ++ti)
+                        rth.emplace_back([&] {
+                            std::vector<uint8_t> sbuf(std::max({src_sz[0], src_sz[1], src_sz[2]}));
+                            for (int64_t e; !rq_bad && (e = next_e.fetch_add(1)) < NE;) {
+                                uint8_t* dst_e = hbuf.data() + (size_t) e * nx_bytes;
+                                for (int r = 0; r < 3; ++r) {
+                                    const off_t off = (off_t) (nl.f_off[r] + (uint64_t) e * src_stride[r]);
+                                    size_t got = 0;
+                                    while (got < src_sz[r]) {
+                                        const ssize_t n = pread(fds[r], sbuf.data() + got, src_sz[r] - got, off + (off_t) got);
+                                        if (n <= 0) { rq_bad = true; break; }
+                                        got += (size_t) n;
+                                    }
+                                    if (rq_bad || !requant_expert_part(src_t[r], sbuf.data(), dst_t[r],
+                                                                       dst_e + dst_off[r], rows3[r], cols3[r])) {
+                                        rq_bad = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    for (auto& t : rth) t.join();
+                    for (int r = 0; r < 3; ++r) {
+                        if (!(nl.rec_fused && r == 1))
+                            posix_fadvise(fds[r], (off_t) nl.f_off[r], (off_t) ((uint64_t) NE * src_stride[r]), POSIX_FADV_DONTNEED);
+                        close(fds[r]);
+                    }
+                    if (rq_bad) {
+                        cudaFree(nx_base);
+                        nx_base = nullptr;
+                        return fail(err, "bailingmoe3 draft requant failed");
+                    }
+                    save_draft_exps_cache(cpath, sh, 1, NE, hp.n_embd, hp.n_ff_exp, dq_gu, dq_d,
+                                          (uint64_t) nx_bytes, hbuf.data(), (uint64_t) tot);
+                }
+                if (cudaMemcpy(nx_base, hbuf.data(), tot, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaFree(nx_base);
+                    nx_base = nullptr;
+                    return fail(err, "bailingmoe3 draft requant H2D copy failed");
+                }
+                nl.fmt = f;
+                nx_requanted = true;
+                if (opt.verbose) {
+                    const std::string qlabel = dq_gu == dq_d
+                        ? std::string(strata::ggml_type_name((uint32_t) dq_gu))
+                        : std::string(strata::ggml_type_name((uint32_t) dq_gu)) + ":" + strata::ggml_type_name((uint32_t) dq_d);
+                    fprintf(stderr, "strata-x: bailingmoe3 NextN drafter experts %s: %.2f GiB (%s) in %.1f s%s\n",
+                            hit ? "loaded from cache" : "requantized", (double) tot / 1073741824.0,
+                            qlabel.c_str(), ms_since(trq) / 1000.0,
+                            hit ? "" : (cpath && *cpath ? " (saved to cache)" : ""));
+                }
+            }
             nx_count = NE;
             lg.mtp_resident = true;
         } else {
@@ -410,10 +569,22 @@ bool Engine::Impl::init_cache(std::string& err) {
     // (the profile's lines, then expert e of every layer for e = 0, 1, ...) placed GPU by GPU while the next expert fits what
     // the GPU has left (its reserve kept) and --expert-slots: a uniform slot of the largest blob left GPU 0, whose layers
     // hold none that large, 8-24% of each slot empty (q3q2u: 11.1-13.4 MiB experts in 14.5 MiB slots)
-    if (const char* e = std::getenv("STRATA_DSV41_SLOT_SIZES"); e && e[0] == '1' && hp.v41 && nx_count == 0 && opt.expert_slots != 0 &&
-                                                                 slot_bytes > 0)
+    if (const char* e = ssd_policy::ssd_env("SLOT_SIZES"); e && e[0] == '1' &&
+        (hp.v41 || rio || hp.arch == Arch::bailingmoe3) && (nx_count == 0 || hp.arch == Arch::bailingmoe3) &&
+        opt.expert_slots != 0 && slot_bytes > 0)
         slot_sized = true;
     if (slot_sized) {
+        // Non-DSV4.1 exact-sized families (Inkling 2, BailingMoE3): let every GPU-supported layer use its own exact
+        // slot size even when wider than the uniform-slot density optimum. Keep DSV4.1's measured slot_bytes cap intact.
+        if (!hp.v41) {
+            for (int64_t il = hp.n_dense; il < hp.n_layer; ++il) {
+                const kc::NativeFmt& f = L[(size_t) il].fmt;
+                if (kn::native_mmvq_supported(f.gu_type) && kn::native_mmvq_supported(f.up_type()) &&
+                    kn::native_mmvq_supported(f.d_type))
+                    slot_bytes = std::max<size_t>(slot_bytes, (f.bytes + 255) & ~(size_t) 255);
+            }
+        }
+        const int64_t slot_xl = nx_count > 0 ? hp.n_layer : n_xl;
         std::vector<int64_t> order;
         std::vector<char> seen((size_t) NK, 0);
         if (!opt.expert_profile.empty())
@@ -423,7 +594,7 @@ bool Engine::Impl::init_cache(std::string& err) {
                     long long il, e2;
                     double c;
                     if (line[0] == '#' || sscanf(line, "%lld %lld %lf", &il, &e2, &c) != 3) continue;
-                    if (il < hp.n_dense || il >= n_xl || e2 < 0 || e2 >= NE) continue;
+                    if (il < hp.n_dense || il >= slot_xl || e2 < 0 || e2 >= NE) continue;
                     const int64_t key = il * NE + e2;
                     if (!seen[(size_t) key]) {
                         seen[(size_t) key] = 1;
@@ -433,7 +604,7 @@ bool Engine::Impl::init_cache(std::string& err) {
                 fclose(fp);
             }
         for (int64_t e2 = 0; e2 < NE; ++e2)
-            for (int64_t il = hp.n_dense; il < n_xl; ++il)
+            for (int64_t il = hp.n_dense; il < slot_xl; ++il)
                 if (!seen[(size_t) (il * NE + e2)]) order.push_back(il * NE + e2);
         for (auto& gp : stages) {
             Stage& g = *gp;
@@ -449,7 +620,8 @@ bool Engine::Impl::init_cache(std::string& err) {
                 const int64_t il = key / NE;
                 if (ldev[(size_t) il] != g.di) continue;
                 const kc::NativeFmt& f = L[(size_t) il].fmt;
-                if (!kn::native_mmvq_supported(f.gu_type) || !kn::native_mmvq_supported(f.d_type) || f.bytes > slot_bytes) continue;
+                if (!kn::native_mmvq_supported(f.gu_type) || !kn::native_mmvq_supported(f.up_type()) ||
+                    !kn::native_mmvq_supported(f.d_type) || f.bytes > slot_bytes) continue;
                 const size_t sz = (f.bytes + kSlotUnit - 1) / kSlotUnit * kSlotUnit;
                 if (g.slot_off.back() + sz > room || (int64_t) g.slot_off.size() - 1 >= cap) break;   // the order's next does not fit
                 plan_slot[(size_t) key] = (int32_t) (g.slot_base + (int64_t) g.slot_off.size() - 1);
@@ -458,6 +630,31 @@ bool Engine::Impl::init_cache(std::string& err) {
             g.n_slots = (int64_t) g.slot_off.size() - 1;
             if (g.n_slots == 0) {
                 g.slot_off.clear();
+            } else if (kv_grow) {
+                // Back exact-sized slots on VMM so top slots can retire cleanly as growable KV caches expand.
+                if (slot_vmm.size() < stages.size()) slot_vmm.resize(stages.size());
+                if (slot_floor.size() < stages.size()) slot_floor.assign(stages.size(), 0);
+                if (slot_n0.size() < stages.size()) slot_n0.assign(stages.size(), 0);
+                slot_n0[(size_t) g.di] = g.n_slots;
+                const size_t tot_slot_b = g.slot_off.back();
+                if (!vmm_reserve(slot_vmm[(size_t) g.di], g.dev, tot_slot_b, err) ||
+                    !vmm_map_to(slot_vmm[(size_t) g.di], tot_slot_b, err))
+                    return fail(err, "the expert slots on GPU " + std::to_string(g.dev) + ": " + err);
+                g.slots = reinterpret_cast<uint8_t*>(slot_vmm[(size_t) g.di].va);
+                uint64_t later = 0;
+                for (int64_t il = 0; il < n_load && il < (int64_t) kv_vmm.size(); ++il)
+                    if (kv_vmm[(size_t) il].va && kv_vmm[(size_t) il].dev == g.dev)
+                        later += (kv_vmm[(size_t) il].reserved - kv_vmm[(size_t) il].mapped) +
+                                 (pool_vmm[(size_t) il].va ? (pool_vmm[(size_t) il].reserved - pool_vmm[(size_t) il].mapped) : 0);
+                if (g.last && ik_dsp)
+                    for (size_t j = 0; j < ik_dsp->gl_k_vmm.size(); ++j)
+                        if (ik_dsp->gl_k_vmm[j].va && ik_dsp->gl_k_vmm[j].dev == g.dev)
+                            later += (ik_dsp->gl_k_vmm[j].reserved - ik_dsp->gl_k_vmm[j].mapped) +
+                                     (ik_dsp->gl_v_vmm[j].reserved - ik_dsp->gl_v_vmm[j].mapped);
+                int64_t fl = g.n_slots;
+                while (fl > 0 && tot_slot_b - g.slot_off[(size_t) fl] < later + (64ull << 20)) --fl;
+                slot_floor[(size_t) g.di] = fl;
+                cudaMemset(g.slots, 0, tot_slot_b);
             } else if (cudaMalloc(&g.slots, g.slot_off.back()) != cudaSuccess) {
                 return fail(err, "cannot allocate the expert slots on GPU " + std::to_string(g.dev));
             } else {
@@ -501,7 +698,12 @@ bool Engine::Impl::init_cache(std::string& err) {
                 for (int64_t il = 0; il < n_load && il < (int64_t) kv_vmm.size(); ++il)
                     if (kv_vmm[(size_t) il].va && kv_vmm[(size_t) il].dev == g.dev)
                         later += (kv_vmm[(size_t) il].reserved - kv_vmm[(size_t) il].mapped) +
-                                 (pool_vmm[(size_t) il].reserved - pool_vmm[(size_t) il].mapped);
+                                 (pool_vmm[(size_t) il].va ? (pool_vmm[(size_t) il].reserved - pool_vmm[(size_t) il].mapped) : 0);
+                if (g.last && ik_dsp)
+                    for (size_t j = 0; j < ik_dsp->gl_k_vmm.size(); ++j)
+                        if (ik_dsp->gl_k_vmm[j].va && ik_dsp->gl_k_vmm[j].dev == g.dev)
+                            later += (ik_dsp->gl_k_vmm[j].reserved - ik_dsp->gl_k_vmm[j].mapped) +
+                                     (ik_dsp->gl_v_vmm[j].reserved - ik_dsp->gl_v_vmm[j].mapped);
                 slot_floor[g.di] = std::max<int64_t>(0, want - (int64_t) ((later + (64ull << 20) + slot_bytes - 1) / slot_bytes));
                 if (opt.verbose)
                     fprintf(stderr, "strata-x: GPU %d: %lld of its expert slots give their memory to the caches as the context grows "
@@ -618,8 +820,8 @@ bool Engine::Impl::init_cache(std::string& err) {
     }
 
     // ---- 3. the RAM plan (pin_cache_complement): the complement, then the lend region, within the budget
-    if (hp.v41 && rio)
-        if (const char* xe = std::getenv("STRATA_DSV41_XBLOBS"); xe && xe[0])
+    if (rio)
+        if (const char* xe = ssd_policy::ssd_env("XBLOBS"); xe && xe[0])
             opt.exchange_blobs = std::max(0, std::atoi(xe));
     const uint64_t xblob = ((uint64_t) blob_max + 4095) & ~(uint64_t) 4095;
     const uint64_t xbytes = opt.experts_in_ram == 0 ? 0 : (uint64_t) std::max(0, opt.exchange_blobs) * xblob;
@@ -709,7 +911,7 @@ bool Engine::Impl::init_cache(std::string& err) {
         if (!opt.arena_thp && !huge_pin()) setenv("STRATA_NO_ARENA_THP", "1", 1);
         // moex (DSV41_PLAN §21): STRATA_DSV41_FAST_PIN=1 faults the RAM copy in before its registration too (PinnedArena's
         // STRATA_ARENA_PREFAULT), as it does the SSD cache's blocks (dsv41.cpp pin_blocks)
-        if (const char* e = std::getenv("STRATA_DSV41_FAST_PIN"); e && e[0] == '1') setenv("STRATA_ARENA_PREFAULT", "1", 1);
+        if (const char* e = ssd_policy::ssd_env("FAST_PIN"); e && e[0] == '1') setenv("STRATA_ARENA_PREFAULT", "1", 1);
         arena = std::make_unique<strata::core::PinnedArena>(ram_bytes, bounds);
         if (!arena->valid()) {
             if (opt.verbose) fprintf(stderr, "strata-x: the RAM copy could not be reserved (%s): every expert from the file\n", arena->note.c_str());
@@ -735,10 +937,8 @@ bool Engine::Impl::init_cache(std::string& err) {
 
     // Opt-in Elastic Tier-2b (STRATA_DSV41_ELASTIC_FLOOR_GIB): pageable unpinned cache blocks sized after PinnedArena and before
     // ssd_warm so the warm fill populates both Tier-2a (hottest) and Tier-2b (warm) right at startup
-    if (rio && hp.v41 && !elastic_cache_init(plan_slot, err)) return false;
-    // moex (DSV41_PLAN §69, §73): the SSD cache's warm fill - the profile's hottest experts that neither the VRAM plan nor the RAM
-    // copy holds - its reads started now, beside the pass below (rank's first entries are the profile's lines, hottest first)
-    if (rio && hp.v41) ssd_warm(rank, (size_t) std::count(ranked.begin(), ranked.end(), (char) 1), &plan_slot);
+    if (rio && !elastic_cache_init(plan_slot, err)) return false;
+    if (rio) ssd_warm(rank, (size_t) std::count(ranked.begin(), ranked.end(), (char) 1), &plan_slot);
     // ---- 5. one pass over the files: 16 experts per read per role, O_DIRECT, the slices to their RAM blobs and (through
     //         pinned bounce buffers) their VRAM slots
     const auto t0 = clk::now();
@@ -750,7 +950,8 @@ bool Engine::Impl::init_cache(std::string& err) {
     std::string bad_msg;
     size_t max_slice = 0;
     for (int64_t il = hp.n_dense; il < n_xl; ++il)
-        max_slice = std::max({max_slice, L[(size_t) il].sg, L[(size_t) il].sd, (size_t) L[(size_t) il].rec_stride});
+        max_slice = std::max({max_slice, L[(size_t) il].rec_fused ? 2 * L[(size_t) il].sg : L[(size_t) il].sg,
+                              L[(size_t) il].sd, (size_t) L[(size_t) il].rec_stride});
     const size_t bounce_bytes = 16 * max_slice + 8192;
     const int nth = std::max(1, std::min(8, (int) std::thread::hardware_concurrency() / 4));
     const dsv41::DriveGuard* gd = dsv41::DriveGuard::get();   // moex (DSV41_PLAN §18): DeepSeek-V4.1's drive guard, or null
@@ -774,6 +975,7 @@ bool Engine::Impl::init_cache(std::string& err) {
                 return true;
             };
             for (int64_t il; !bad && my_turn() && (il = next_l.fetch_add(1)) < n_xl;) {
+                if (nx_requanted && il == hp.n_layer) continue;   // already loaded/requantized directly into nx_base
                 const Layer& l = L[(size_t) il];
                 const int di = ldev[(size_t) il];
                 bool any_vram = false, any = false;
@@ -787,15 +989,20 @@ bool Engine::Impl::init_cache(std::string& err) {
                     cudaStreamCreateWithFlags(&cst[di], cudaStreamNonBlocking);
                     for (auto& ev : cev[di]) cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
                 }
-                // a GGUF: three roles (the gate / up / down tensors, an expert's slice of each); a pack's record file
-                // (DeepSeek-V4.1): one role, the whole record [gate | up | down] at e * stride, the blob copied once
-                const bool rec = l.rec_stride > 0 && !l.rec_gguf;   // (moex: a GGUF set's virtual record: its three slices)
-                const size_t slice[3] = {rec ? (size_t) l.rec_stride : l.sg, l.su, l.sd};   // the file's stride per expert
-                const size_t clen[3] = {rec ? l.fmt.bytes : l.sg, l.su, l.sd};             // the bytes copied per expert
-                const size_t part[3] = {0, l.fmt.up_off, l.fmt.down_off};
-                for (int r = 0; r < (rec ? 1 : 3) && !bad; ++r) {
+                // Pack record file: 1 role; fused GGUF gate_up/down: 2 roles; separate GGUF gate/up/down: 3 roles.
+                const bool rec = l.rec_stride > 0 && !l.rec_gguf;
+                const bool fused = !rec && l.rec_fused;
+                const int n_roles = rec ? 1 : fused ? 2 : 3;
+                const int sh_idx[3] = {0, fused ? 2 : 1, 2};
+                const size_t slice[3] = {rec ? (size_t) l.rec_stride : fused ? 2 * l.sg : l.sg,
+                                         fused ? l.sd : l.su, l.sd};
+                const size_t clen[3] = {rec ? l.fmt.bytes : fused ? 2 * l.sg : l.sg,
+                                        fused ? l.sd : l.su, l.sd};
+                const size_t part[3] = {0, fused ? l.fmt.down_off : l.fmt.up_off, l.fmt.down_off};
+                for (int r = 0; r < n_roles && !bad; ++r) {
+                    const int si = sh_idx[r];
                     const std::string path = rec ? opt.pack + "/" + hp.rec_file[(size_t) il]
-                                                 : l.rec_gguf ? xg[l.f_shard[r]]->path() : gm->shard(l.f_shard[r]).path();
+                                                 : l.rec_gguf ? xg[l.f_shard[si]]->path() : gm->shard(l.f_shard[si]).path();
                     bool direct = true;
                     int fd = open(path.c_str(), O_RDONLY | O_DIRECT);
                     if (fd < 0) {
@@ -835,7 +1042,7 @@ bool Engine::Impl::init_cache(std::string& err) {
                         t_wait += (int64_t) (ms_since(tq) * 1e6);
                         tq = clk::now();
                         const size_t len = (size_t) (ne - 1) * slice[r] + clen[r];
-                        const uint64_t foff = (rec ? 0 : l.f_off[r]) + (uint64_t) e0 * slice[r];
+                        const uint64_t foff = (rec ? 0 : l.f_off[si]) + (uint64_t) e0 * slice[r];
                         const uint64_t a0 = direct ? foff & ~(uint64_t) 4095 : foff;
                         const size_t want = direct ? (size_t) (((foff + len + 4095) & ~(uint64_t) 4095) - a0) : len;
                         const size_t needb = (size_t) (foff - a0) + len;
@@ -866,12 +1073,17 @@ bool Engine::Impl::init_cache(std::string& err) {
                                 khash[(size_t) (il * NE + e0 + i) * 3 + 0] = slices_hash_host(xb, l.sg);
                                 khash[(size_t) (il * NE + e0 + i) * 3 + 1] = slices_hash_host(xb + l.fmt.up_off, l.su);
                                 khash[(size_t) (il * NE + e0 + i) * 3 + 2] = slices_hash_host(xb + l.fmt.down_off, l.sd);
+                            } else if (fused) {
+                                if (r == 0) {
+                                    khash[(size_t) (il * NE + e0 + i) * 3 + 0] = slices_hash_host(xb, l.sg);
+                                    khash[(size_t) (il * NE + e0 + i) * 3 + 1] = slices_hash_host(xb + l.fmt.up_off, l.su);
+                                } else {
+                                    khash[(size_t) (il * NE + e0 + i) * 3 + 2] = slices_hash_host(xb, l.sd);
+                                }
                             } else {
                                 khash[(size_t) (il * NE + e0 + i) * 3 + r] = slices_hash_host(xb, slice[r]);
                             }
-                            // hashed: the record's three parts at once, a GGUF's with its last slice (a run is read for all
-                            // three roles or none, so its first two slices were hashed too)
-                            if (rec || r == 2) khash_ok[(size_t) (il * NE + e0 + i)] = 1;
+                            if (rec || r == n_roles - 1) khash_ok[(size_t) (il * NE + e0 + i)] = 1;
                         }
                         bool issued = false;
                         for (int64_t i = 0; i < ne; ++i) {
@@ -926,7 +1138,8 @@ bool Engine::Impl::init_cache(std::string& err) {
     {   // every slot read back on its GPU and compared with the file (Strata's verify_slot, at startup: a mismatch refuses the run)
         std::vector<std::pair<int32_t, int32_t>> sk;
         for (int64_t key = 0; key < NK; ++key)
-            if (plan_slot[(size_t) key] >= 0) sk.push_back({plan_slot[(size_t) key], (int32_t) key});
+            if (plan_slot[(size_t) key] >= 0 && !(nx_requanted && key / NE == hp.n_layer))
+                sk.push_back({plan_slot[(size_t) key], (int32_t) key});
         const auto tv = clk::now();
         if (!verify_slots(sk, true, err)) return false;
         if (opt.verbose)
@@ -958,9 +1171,9 @@ bool Engine::Impl::init_cache(std::string& err) {
     }
     // moex (DSV41_PLAN §69, §73): the warm fill's reads, started before the load pass, waited for and published here; the cache's
     // fault-in and registration joined (before READY: a GPU copies from these slots from now on)
-    if (rio && hp.v41) ssd_warm_finish();
+    if (rio) ssd_warm_finish();
     if (rio && rio->pin_thr.joinable()) rio->pin_thr.join();
-    if (rio && hp.v41) elastic_watchdog_start();
+    if (rio) elastic_watchdog_start();
     return true;
 }
 
@@ -971,12 +1184,7 @@ bool Engine::Impl::verify_slots(const std::vector<std::pair<int32_t, int32_t>>& 
     if (sk.empty()) return true;
     const int64_t NE = hp.n_expert;
     const size_t need = sk.size() * 3;
-    // moex (DSV41_PLAN §35), opt-in STRATA_DSV41_HASH_WIDE=1: a few slots' check (the swaps a token brought in) in kWideParts
-    // parts a slice, summed here - the same hashes; one launch of 3 blocks a slot held the host 1.9 ms between windows
-    static const bool wide = [] {
-        const char* e = std::getenv("STRATA_DSV41_HASH_WIDE");
-        return e && e[0] == '1';
-    }();
+    static const bool wide = [] { return ssd_policy::ssd_env_flag("HASH_WIDE", false); }();
     constexpr int kWideParts = 32;
     const bool wide_now = wide && sk.size() <= 64;   // (the load's check, ~2,000 slots, fills the GPUs as it is)
     if (need > vcap) {
@@ -1252,7 +1460,7 @@ void rec_hash_task(void* a, int t) {
 }
 void record_hashes(Engine::Impl& m, const uint8_t* rec, const Layer& l, uint64_t* out) {
     static const bool par = [] {
-        const char* e = std::getenv("STRATA_DSV41_HASH_POOL");
+        const char* e = ssd_policy::ssd_env("HASH_POOL");
         return e && e[0] == '1';
     }();
     if (!par || !m.pool) {
@@ -1295,7 +1503,7 @@ void record_hashes(Engine::Impl& m, const uint8_t* rec, const Layer& l, uint64_t
 /// buffers failed, or all kVq in flight) - then the old way.
 static void queue_slot_check(Engine::Impl& m, Engine::Impl::PendingSwap& ps, Stage& g, const Layer& l) {
     static const bool on = [] {
-        const char* e = std::getenv("STRATA_DSV41_SLOT_CHECK_ASYNC");
+        const char* e = ssd_policy::ssd_env("SLOT_CHECK_ASYNC");
         return !(e && e[0] == '0');
     }();
     ps.vq = -1;
@@ -1361,10 +1569,7 @@ static bool slot_check_read(Engine::Impl& m, const Engine::Impl::PendingSwap& ps
 /// its never-recorded event as landed, so the slot was made resident over bytes that were not the expert's - and a swap
 /// past its victim's copy-out went through that step again, looping in finalize_swaps(true).)
 static bool async_khash_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_DSV41_ASYNC_KHASH");
-        return e && e[0] == '1';
-    }();
+    static const bool on = [] { return ssd_policy::ssd_env_flag("ASYNC_KHASH", false); }();
     return on;
 }
 

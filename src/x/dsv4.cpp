@@ -433,6 +433,16 @@ void Stage::route(int il, int T, const int32_t* tok_d, const float* pen) {
         ernie_route_w(router, l.probs_b.f(), l.exp_scale.f(), E, k, ids, wts, T, s);
         return;
     }
+    if (hp.arch == Arch::inkling2) {
+        inkling2_route(router, l.probs_b ? l.probs_b.f() : nullptr, E, k, hp.ew_scale, ids, wts, T, s, pen);
+        return;
+    }
+    if (hp.arch == Arch::bailingmoe3) {
+        bailingmoe3_route_w(router, l.probs_b ? l.probs_b.f() : nullptr, E, k,
+                            (int) hp.n_exp_group, (int) hp.n_exp_group_used, hp.ew_norm, hp.ew_scale,
+                            ids, wts, T, s, pen);
+        return;
+    }
     if (hp.arch != Arch::dsv4) {
         moe_route_w(router, l.probs_b ? l.probs_b.f() : nullptr, E, k, hp.ew_norm, hp.ew_scale, ids, wts, T, s);
         return;
@@ -481,10 +491,26 @@ bool Stage::route_publish(int il, int T, const int32_t* tok_d, const float* pen)
         return ernie_route_publish_w(router, l.probs_b.f(), l.exp_scale.f(), (int) hp.E_of(il), (int) hp.k_of(il), ids, wts,
                                      lat ? hxl : cur, T * nx, dd_ids, dd_x, dd_seq, d_pub_cnt, T, s);
     }
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_DSV41_ROUTE_PUBLISH");
-        return e && e[0] == '1';
-    }();
+    static const bool on = [] { return ssd_policy::ssd_env_flag("ROUTE_PUBLISH", false); }();
+    if (hp.arch == Arch::inkling2) {
+        if (!on || T > 16) return false;
+        const Layer& l = L[(size_t) il];
+        const int E = (int) hp.E_of(il), k = (int) hp.k_of(il);
+        const bool strong_pub = m.strong_cache_on() && pen != nullptr && dd_strong != nullptr;
+        return inkling2_route_publish(router, l.probs_b ? l.probs_b.f() : nullptr, E, k, hp.ew_scale, ids, wts, T, s, pen,
+                                      cur, (int) hp.n_embd, dd_ids, dd_x, dd_seq, d_pub_cnt,
+                                      strong_pub ? dd_strong : nullptr, strong_pub ? m.route_margin : 0.0f);
+    }
+    if (hp.arch == Arch::bailingmoe3) {
+        if (!on || T > 16) return false;
+        const Layer& l = L[(size_t) il];
+        const int E = (int) hp.E_of(il), k = (int) hp.k_of(il);
+        const bool strong_pub = m.strong_cache_on() && pen != nullptr && dd_strong != nullptr;
+        return bailingmoe3_route_publish(router, l.probs_b ? l.probs_b.f() : nullptr, E, k,
+                                         (int) hp.n_exp_group, (int) hp.n_exp_group_used, hp.ew_norm, hp.ew_scale,
+                                         ids, wts, T, s, pen, cur, (int) hp.n_embd, dd_ids, dd_x, dd_seq, d_pub_cnt,
+                                         strong_pub ? dd_strong : nullptr, strong_pub ? m.route_margin : 0.0f);
+    }
     if (!on || hp.arch != Arch::dsv4 || !hp.v41 || image_batch || img_mix || T > 16) return false;
     const Layer& l = L[(size_t) il];
     const int E = (int) hp.E_of(il), k = (int) hp.k_of(il);

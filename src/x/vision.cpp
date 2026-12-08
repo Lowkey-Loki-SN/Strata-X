@@ -22,6 +22,7 @@ namespace {
 constexpr int32_t kSvp = 0x31505653;   // "SVP1": int32 {magic, n_vit_h, n_vit_w, n_llm_h, n_llm_w, kPatchIn}, then the bf16 patches
 constexpr int32_t kSve = 0x31455653;   // "SVE1": int32 {magic, rows, nx, ny, width}, then rows x width floats (read_images)
 constexpr int32_t kSvh = 0x31485653;   // "SVH1": int32 {magic, gh, gw, 768}, then Hy4-flash's gh x gw patches of 768 floats
+constexpr int32_t kSvi = 0x31495653;   // "SVI1": int32 {magic, gh, gw, 1200}, then Inkling 2's gh x gw patches of 1200 floats
 constexpr size_t kFreeMargin = 512ull << 20;   // free VRAM the encoder leaves untouched when it runs there (the desktop's, GPU 1)
 
 struct Picture {
@@ -92,6 +93,33 @@ bool read_hy_patches(const std::string& path, HyPicture& p, std::string& err) {
     return true;
 }
 
+/// moex: Inkling 2 Small's picture (serve/vision_inkling2_plan.py write_patches)
+bool read_ik_patches(const std::string& path, HyPicture& p, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "cannot open the picture's patches " + path;
+        return false;
+    }
+    int32_t h[4] = {};
+    const bool head = std::fread(h, sizeof(int32_t), 4, f) == 4;
+    if (!head || h[0] != kSvi || h[3] != Inkling2Vision::kPatchIn || Inkling2Vision::workspace_bytes(h[1], h[2]) == 0) {
+        std::fclose(f);
+        err = "the picture's patches " + path + " are not an SVI1 file the encoder takes";
+        return false;
+    }
+    p.gh = h[1], p.gw = h[2];
+    const size_t cnt = (size_t) p.gh * p.gw * Inkling2Vision::kPatchIn;
+    p.patches.resize(cnt);
+    const bool body = std::fread(p.patches.data(), sizeof(float), cnt, f) == cnt;
+    const bool end = body && std::fgetc(f) == EOF;
+    std::fclose(f);
+    if (!body || !end) {
+        err = "the picture's patches " + path + (body ? " run past their header's size" : " are short");
+        return false;
+    }
+    return true;
+}
+
 /// The rows file, written whole before its name appears (a reader never sees half of one): n rows of `width`, the record's grid
 /// nx x ny (n x 1: a span, DeepSeek-V4.1's)
 bool write_rows(const std::string& path, const float* rows, int64_t n, std::string& err, int64_t nx = 0, int64_t ny = 1,
@@ -125,9 +153,10 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
     if (opt.vision_manifest.empty()) return fail(err, "this engine was started without --vision-weights (no image encoder)");
     if (stages.empty() || files.empty()) return fail(err, "no picture to encode");
     // every picture read and checked before anything is borrowed: a bad file refuses the call as it is
-    const bool hy = hp.arch == Arch::hy4;   // Hy4-flash: SVH1 patches, Hy4Vision (the mmproj GGUF's weights)
-    std::vector<Picture> pics(hy ? 0 : files.size());
-    std::vector<HyPicture> hpics(hy ? files.size() : 0);
+    const bool hy = hp.arch == Arch::hy4;        // Hy4-flash: SVH1 patches, Hy4Vision (the mmproj GGUF's weights)
+    const bool ik = hp.arch == Arch::inkling2;   // Inkling 2: SVI1 patches, Inkling2Vision (the mmproj GGUF's weights)
+    std::vector<Picture> pics((hy || ik) ? 0 : files.size());
+    std::vector<HyPicture> hpics((hy || ik) ? files.size() : 0);
     size_t need = 0;
     int64_t most = 0;
     for (size_t i = 0; i < files.size(); ++i) {
@@ -137,13 +166,18 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
             most = std::max(most, Hy4Vision::rows_of(hpics[i].gh, hpics[i].gw));
             continue;
         }
+        if (ik) {
+            if (!read_ik_patches(files[i].first, hpics[i], err)) return false;
+            need = std::max(need, Inkling2Vision::workspace_bytes(hpics[i].gh, hpics[i].gw));
+            most = std::max(most, Inkling2Vision::rows_of(hpics[i].gh, hpics[i].gw));
+            continue;
+        }
         if (!read_patches(files[i].first, pics[i], err)) return false;
         need = std::max(need, Dsv41Vision::workspace_bytes(pics[i].nh, pics[i].nw));
         most = std::max(most, Dsv41Vision::cells(pics[i].nh, pics[i].nw));
     }
-    if (hy) {
-        if (!hvision) hvision = std::make_unique<Hy4Vision>([](size_t b) { return host_buf(b); }, [](void* p) { host_free(p); });
-        if (!hvision->loaded()) {
+    if (hy || ik) {
+        auto load_gguf = [&](auto& enc) -> bool {
             const auto tl = clk::now();
             try {
                 const strata::GgufFile g(opt.vision_manifest);
@@ -156,12 +190,26 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
                     data = g.tensor_data(*t);
                     return true;
                 };
-                if (!hvision->load(src, err)) return false;
+                if (!enc->load(src, err)) return false;
             } catch (const std::exception& e) {
                 return fail(err, "the image encoder's weights: " + opt.vision_manifest + ": " + e.what());
             }
             fprintf(stderr, "strata-x: the image encoder's weights read in %.0f ms (%.0f MiB, pinned)\n", ms_since(tl),
-                    hvision->host_bytes() / 1048576.0);
+                    enc->host_bytes() / 1048576.0);
+            return true;
+        };
+        if (hy) {
+            if (!hvision) hvision = std::make_unique<Hy4Vision>([](size_t b) { return host_buf(b); }, [](void* p) { host_free(p); });
+            if (!hvision->loaded() && !load_gguf(hvision)) return false;
+        } else {
+            if (!ivision)
+                ivision = std::make_unique<Inkling2Vision>(
+                    [this](size_t b) {
+                        elastic_ensure_room(b);
+                        return host_buf(b);
+                    },
+                    [](void* p) { host_free(p); });
+            if (!ivision->loaded() && !load_gguf(ivision)) return false;
         }
     } else {
         if (!vision)
@@ -185,7 +233,7 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
     std::string frees;     // each GPU's free VRAM, for a refusal's message
     for (size_t k = stages.size(); k-- > 0 && !gw && !force_lend;) {
         Stage& c = *stages[k];
-        cudaSetDevice(c.dev);
+        set_dev(c.dev);
         size_t fr = 0, tot = 0;
         if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
             cudaGetLastError();
@@ -201,7 +249,7 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
         gw = &c;
     }
     Stage& g = gw ? *gw : *stages[0];
-    cudaSetDevice(g.dev);
+    set_dev(g.dev);
     if (cudaStreamSynchronize(g.s) != cudaSuccess || cudaStreamSynchronize(g.cs) != cudaSuccess) {
         if (gw) cudaFree(ws);
         return fail(err, "a stream of GPU " + std::to_string(g.dev) + " failed before the image encoder");
@@ -228,18 +276,29 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
             return failed ? false : fail(err, room + "lendable slots");
         }
     }
-    std::vector<float> cells((size_t) most * (hy ? Hy4Vision::kOut : Dsv41Vision::kOut)), span;
+    std::vector<float> cells((size_t) most * (ik ? Inkling2Vision::kOut : hy ? Hy4Vision::kOut : Dsv41Vision::kOut)), span;
     bool ok = true;
-    for (size_t i = 0; i < hpics.size() && ok; ++i) {   // Hy4-flash: the rows are the record, its grid (ow + 1) x oh
+    for (size_t i = 0; i < hpics.size() && ok; ++i) {
         const HyPicture& p = hpics[i];
         const auto tp = clk::now();
-        ok = hvision->encode(g.blas, g.s, g.cs, ws, need, p.patches.data(), p.gh, p.gw, cells.data(), err);
-        if (!ok) break;
-        const int64_t n = Hy4Vision::rows_of(p.gh, p.gw);
-        ok = write_rows(files[i].second, cells.data(), n, err, p.gw / Hy4Vision::kMerge + 1, p.gh / Hy4Vision::kMerge, Hy4Vision::kOut);
-        rows.push_back(n);
-        fprintf(stderr, "strata-x: a picture of %d x %d patches -> %lld rows on GPU %d in %.0f ms\n", p.gh, p.gw, (long long) n, g.dev,
-                ms_since(tp));
+        if (ik) {
+            ok = ivision->encode(g.blas, g.s, g.cs, ws, need, p.patches.data(), p.gh, p.gw, cells.data(), err);
+            if (!ok) break;
+            const int64_t n = Inkling2Vision::rows_of(p.gh, p.gw);
+            ok = write_rows(files[i].second, cells.data(), n, err, p.gw / Inkling2Vision::kMerge, p.gh / Inkling2Vision::kMerge,
+                            Inkling2Vision::kOut);
+            rows.push_back(n);
+            fprintf(stderr, "strata-x: a picture of %d x %d patches -> %lld rows on GPU %d in %.0f ms\n", p.gh, p.gw, (long long) n,
+                    g.dev, ms_since(tp));
+        } else {   // Hy4-flash: the rows are the record, its grid (ow + 1) x oh
+            ok = hvision->encode(g.blas, g.s, g.cs, ws, need, p.patches.data(), p.gh, p.gw, cells.data(), err);
+            if (!ok) break;
+            const int64_t n = Hy4Vision::rows_of(p.gh, p.gw);
+            ok = write_rows(files[i].second, cells.data(), n, err, p.gw / Hy4Vision::kMerge + 1, p.gh / Hy4Vision::kMerge, Hy4Vision::kOut);
+            rows.push_back(n);
+            fprintf(stderr, "strata-x: a picture of %d x %d patches -> %lld rows on GPU %d in %.0f ms\n", p.gh, p.gw, (long long) n,
+                    g.dev, ms_since(tp));
+        }
     }
     for (size_t i = 0; i < pics.size() && ok; ++i) {
         const Picture& p = pics[i];

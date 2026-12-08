@@ -2847,6 +2847,108 @@ void launch_grouped_iq(const uint8_t* base, size_t slot_bytes, size_t off_w, siz
     if (rows == 8) go(std::integral_constant<int, 8>{});
     else go(std::integral_constant<int, 4>{});
 }
+#ifdef STRATA_COALESCED_GROUPED
+template<int TY, int MC, bool STAGE_GRID = kStageIqGrid<TY>>
+__device__ __forceinline__ void iq_coalesced_row(const uint8_t* __restrict__ wr, const block_q8_1* __restrict__ x,
+                                                 const int32_t* __restrict__ gp, int pairs_per_col, int m, int nb,
+                                                 int x_stride, int lane, float* __restrict__ ybase, size_t ystride,
+                                                 int row, const uint32_t* __restrict__ s_grid) {
+    using F = Fmt<TY>;
+    int pid[MC], col[MC];
+    float acc[MC];
+#pragma unroll
+    for (int c = 0; c < MC; ++c) {
+        const int p = c < m ? gp[c] : 0;
+        pid[c] = p;
+        col[c] = p / pairs_per_col;
+        acc[c] = 0.0f;
+    }
+    for (int k = lane; k < nb * F::ipb; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const int xoff = kbx * (F::qk / 32);
+        if constexpr (kSplit<TY>) {
+            const typename Split<TY>::W wv = Split<TY>::template load<STAGE_GRID>(wr, kbx, iqs, s_grid);
+#pragma unroll
+            for (int c = 0; c < MC; ++c)
+                if (c < m) acc[c] += Split<TY>::apply(wv, x + (size_t) col[c] * x_stride + xoff, iqs);
+        } else {
+#pragma unroll
+            for (int c = 0; c < MC; ++c)
+                if (c < m) acc[c] += F::dot(wr, x + (size_t) col[c] * x_stride + xoff, kbx, iqs);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < MC; ++c) {
+        if (c < m) {
+            const float v = warp_sum(acc[c]);
+            if (lane == 0) ybase[(size_t) pid[c] * ystride + row] = v;
+        }
+    }
+}
+
+template<int TY, bool PAIR, int RB = 4, bool STAGE_GRID = kStageIqGrid<TY>>
+__global__ void __launch_bounds__(32 * RB)
+mmvq_grouped_coalesced_kernel(const uint8_t* __restrict__ base, size_t slot_bytes, size_t off_w, size_t off_w2,
+                              const int32_t* __restrict__ grp_slot, const int32_t* __restrict__ grp_cnt,
+                              const int32_t* __restrict__ grp_pairs, int pairs_per_col, size_t row_bytes,
+                              const block_q8_1* __restrict__ x, float* __restrict__ y, size_t y_pair,
+                              float* __restrict__ y2, size_t y2_pair, int n_in, int n_out) {
+    const int g = blockIdx.y;
+    const int sl = grp_slot[g];
+    if (sl < 0) return;
+    const int m = grp_cnt[g];
+    if (m <= 0) return;
+    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TY, STAGE_GRID>::value);
+    const uint32_t* s_grid = stage_iq_grid<TY, STAGE_GRID>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, 32 * RB);
+    int bx = blockIdx.x;
+    size_t off = off_w;
+    float* ybase = y;
+    size_t ystride = y_pair;
+    if constexpr (PAIR) {
+        const int nbx = (n_out + RB - 1) / RB;
+        if (bx >= nbx) {
+            bx -= nbx;
+            off = off_w2;
+            ybase = y2;
+            ystride = y2_pair;
+        }
+    }
+    const int row = bx * RB + threadIdx.y;
+    if (row >= n_out) return;
+    const uint8_t* wr = base + (size_t) sl * slot_bytes + off + (size_t) row * row_bytes;
+    const int nb = n_in / Fmt<TY>::qk;
+    const int x_stride = n_in / 32;
+    const int32_t* gp = grp_pairs + (size_t) g * 8;
+    const int lane = threadIdx.x;
+    if (m == 1) iq_coalesced_row<TY, 1, STAGE_GRID>(wr, x, gp, pairs_per_col, 1, nb, x_stride, lane, ybase, ystride, row, s_grid);
+    else if (m == 2) iq_coalesced_row<TY, 2, STAGE_GRID>(wr, x, gp, pairs_per_col, 2, nb, x_stride, lane, ybase, ystride, row, s_grid);
+    else if (m <= 4) iq_coalesced_row<TY, 4, STAGE_GRID>(wr, x, gp, pairs_per_col, m, nb, x_stride, lane, ybase, ystride, row, s_grid);
+    else iq_coalesced_row<TY, 8, STAGE_GRID>(wr, x, gp, pairs_per_col, m, nb, x_stride, lane, ybase, ystride, row, s_grid);
+}
+
+template<int TY>
+void launch_grouped_iq_coalesced(const uint8_t* base, size_t slot_bytes, size_t off_w, size_t off_w2,
+                                 const int32_t* grp_slot, const int32_t* grp_cnt, const int32_t* grp_pairs,
+                                 const block_q8_1* x, int pairs_per_col, float* y, size_t y_pair, float* y2,
+                                 size_t y2_pair, int n_in, int n_out, int max_groups, cudaStream_t s) {
+    const size_t rb = iq_row_bytes(TY, n_in);
+    static const int rows = [] {
+        const char* e = std::getenv("STRATA_IQ_GROUPED_ROWS");
+        return e && std::atoi(e) == 8 ? 8 : 4;
+    }();
+    auto go = [&](auto rb_tag) {
+        constexpr int RB = decltype(rb_tag)::value;
+        const unsigned nbx = (unsigned) ((n_out + RB - 1) / RB);
+        const dim3 block(32, RB);
+        if (y2) mmvq_grouped_coalesced_kernel<TY, true, RB><<<dim3(2 * nbx, (unsigned) max_groups), block, 0, s>>>(
+            base, slot_bytes, off_w, off_w2, grp_slot, grp_cnt, grp_pairs, pairs_per_col, rb, x, y, y_pair, y2, y2_pair, n_in, n_out);
+        else mmvq_grouped_coalesced_kernel<TY, false, RB><<<dim3(nbx, (unsigned) max_groups), block, 0, s>>>(
+            base, slot_bytes, off_w, off_w2, grp_slot, grp_cnt, grp_pairs, pairs_per_col, rb, x, y, y_pair, y2, y2_pair, n_in, n_out);
+    };
+    if (rows == 8) go(std::integral_constant<int, 8>{});
+    else go(std::integral_constant<int, 4>{});
+}
+#endif  // STRATA_COALESCED_GROUPED
 }  // namespace
 
 bool iq_mmvq_grouped_supported(int t, int n_in) noexcept {
@@ -2868,6 +2970,33 @@ void iq_mmvq_grouped(int t, const uint8_t* base, size_t slot_bytes, size_t off_w
         default: std::fprintf(stderr, "iq_mmvq_grouped: type %d is not supported\n", t); std::exit(1);
     }
     check("iq_mmvq_grouped");
+}
+
+void iq_mmvq_grouped_coalesced(int t, const uint8_t* base, size_t slot_bytes, size_t off_w, size_t off_w2,
+                               const int32_t* grp_slot, const int32_t* grp_cnt, const int32_t* grp_pairs,
+                               const void* x_q8_1, int pairs_per_col, float* y, size_t y_pair, float* y2, size_t y2_pair,
+                               int n_in, int n_out, int max_groups, void* stream) {
+#ifdef STRATA_COALESCED_GROUPED
+    cudaStream_t s = (cudaStream_t) stream;
+    const auto* X = (const block_q8_1*) x_q8_1;
+    switch (t) {
+        case 16: launch_grouped_iq_coalesced<16>(base, slot_bytes, off_w, off_w2, grp_slot, grp_cnt, grp_pairs, X, pairs_per_col, y, y_pair, y2, y2_pair, n_in, n_out, max_groups, s); break;
+        case 17: launch_grouped_iq_coalesced<17>(base, slot_bytes, off_w, off_w2, grp_slot, grp_cnt, grp_pairs, X, pairs_per_col, y, y_pair, y2, y2_pair, n_in, n_out, max_groups, s); break;
+        case 18: launch_grouped_iq_coalesced<18>(base, slot_bytes, off_w, off_w2, grp_slot, grp_cnt, grp_pairs, X, pairs_per_col, y, y_pair, y2, y2_pair, n_in, n_out, max_groups, s); break;
+        case 21: launch_grouped_iq_coalesced<21>(base, slot_bytes, off_w, off_w2, grp_slot, grp_cnt, grp_pairs, X, pairs_per_col, y, y_pair, y2, y2_pair, n_in, n_out, max_groups, s); break;
+        case 22: launch_grouped_iq_coalesced<22>(base, slot_bytes, off_w, off_w2, grp_slot, grp_cnt, grp_pairs, X, pairs_per_col, y, y_pair, y2, y2_pair, n_in, n_out, max_groups, s); break;
+        case 29: launch_grouped_iq_coalesced<29>(base, slot_bytes, off_w, off_w2, grp_slot, grp_cnt, grp_pairs, X, pairs_per_col, y, y_pair, y2, y2_pair, n_in, n_out, max_groups, s); break;
+        case 19: launch_grouped_iq_coalesced<19>(base, slot_bytes, off_w, off_w2, grp_slot, grp_cnt, grp_pairs, X, pairs_per_col, y, y_pair, y2, y2_pair, n_in, n_out, max_groups, s); break;
+        default: std::fprintf(stderr, "iq_mmvq_grouped_coalesced: type %d is not supported\n", t); std::exit(1);
+    }
+    check("iq_mmvq_grouped_coalesced");
+#else
+    (void) t; (void) base; (void) slot_bytes; (void) off_w; (void) off_w2;
+    (void) grp_slot; (void) grp_cnt; (void) grp_pairs; (void) x_q8_1; (void) pairs_per_col;
+    (void) y; (void) y_pair; (void) y2; (void) y2_pair; (void) n_in; (void) n_out; (void) max_groups; (void) stream;
+    std::fprintf(stderr, "iq_mmvq_grouped_coalesced: not built (-DSTRATA_COALESCED_GROUPED=ON)\n");
+    std::exit(1);
+#endif
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {

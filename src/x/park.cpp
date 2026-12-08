@@ -1,4 +1,4 @@
-// src/x/park.cpp - moex (DSV41_PLAN §57): PARKED CONVERSATIONS (DeepSeek-V4 / V4.1, --conversation-cache-mib).
+// src/x/park.cpp - moex (DSV41_PLAN §57): PARKED CONVERSATIONS (DeepSeek-V4 / V4.1, Inkling 2, --conversation-cache-mib).
 //
 // The engine holds one conversation's state.  A request that leaves the live conversation - its prompt parts from the live
 // tokens before their last prompt's final turn: another session, a subagent, a client's side request - would overwrite its
@@ -88,18 +88,20 @@ uint64_t Engine::Impl::parked_bytes() const {
 }
 
 void Engine::Impl::park_note_turn(const std::vector<int32_t>& prompt) {
-    int64_t pos = (int64_t) prompt.size();   // no turn token: the prompt's end
-    for (int64_t i = (int64_t) prompt.size() - 1; i >= 1; --i)
-        if (std::find(turn_tokens.begin(), turn_tokens.end(), prompt[(size_t) i]) != turn_tokens.end()) {
-            pos = i;
-            break;
-        }
-    live_turn_pos = pos;
+    // Inkling 2's template closes the final user/tool block with <|end_message|> and appends no trailing
+    // <|message_model|> opener; scanning backwards over turn_tokens would land at the preceding user/tool opener.
+    live_turn_pos = park::turn_pos_of(prompt, turn_tokens, hp.arch == Arch::inkling2);
 }
 
 bool Engine::Impl::park_live(const std::vector<int32_t>& prompt, const std::vector<ImageKey>& keys, const Parked* keep) {
     const auto t0 = clk::now();
     const int64_t len = (int64_t) live.size();
+    if (kv_grow && len > kv_rows_mapped) {
+        std::fprintf(stderr, "strata-x serve: conversation cache: skipped %lld tokens (exceeds mapped KV rows %lld); "
+                             "parked=%zu bytes=%llu\n",
+                     (long long) len, (long long) kv_rows_mapped, parked.size(), (unsigned long long) parked_bytes());
+        return false;
+    }
     // a record that extends the live conversation holds it already; the records it extends are superseded
     for (const auto& p : parked)
         if ((int64_t) p->ids.size() >= len && prefix_of(live, p->ids, (size_t) len) && below(p->imgs, len) == live_imgs) {
@@ -240,6 +242,8 @@ void Engine::Impl::unpark(size_t i) {
     parked.erase(parked.begin() + (std::ptrdiff_t) i);
     const int64_t len = (int64_t) P->ids.size();
     bool ok = true;
+    std::string kerr;
+    if (kv_grow && !hy4_kv_ensure(len, kerr)) ok = false;
     for (size_t si = 0; si < stages.size() && ok; ++si) {
         Stage& g = *stages[si];
         std::vector<std::pair<void*, size_t>> reg;
@@ -260,9 +264,10 @@ void Engine::Impl::unpark(size_t i) {
         live_imgs.clear();
         live_valid = false;
         checks.clear();
-        std::fprintf(stderr, "strata-x serve: conversation cache: the restore of %lld tokens failed - the state is reset; parked=%zu "
+        std::fprintf(stderr, "strata-x serve: conversation cache: the restore of %lld tokens failed%s%s - the state is reset; parked=%zu "
                              "bytes=%llu\n",
-                     (long long) len, parked.size(), (unsigned long long) parked_bytes());
+                     (long long) len, kerr.empty() ? "" : " (", kerr.empty() ? "" : (kerr + ")").c_str(), parked.size(),
+                     (unsigned long long) parked_bytes());
         return;
     }
     restore(*P->snap);   // the running state at its live end, and the engram's ids for [0, len)

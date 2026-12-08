@@ -24,6 +24,24 @@
 
 namespace strata::x {
 
+namespace {
+bool fast_grouped_on() {
+    static const bool on = [] {
+        bool want = false;
+        const char* e = std::getenv("STRATA_MMVQ_GROUPED_FAST");
+        if (e && *e) want = e[0] == '1';
+        else if ((e = std::getenv("STRATA_X_MMVQ_GROUPED_FAST")) && *e) want = e[0] == '1';
+        else want = ssd_policy::ssd_env_flag("MMVQ_GROUPED_FAST", false);
+        if (want && !kn::native_mmvq_grouped_coalesced_built()) {
+            std::fprintf(stderr, "strata-x: STRATA_MMVQ_GROUPED_FAST=1 ignored (build with -DSTRATA_COALESCED_GROUPED=ON)\n");
+            return false;
+        }
+        return want;
+    }();
+    return on;
+}
+}  // namespace
+
 bool Stage::alloc_decode(std::string& err) {
     cudaSetDevice(dev);
     const int64_t n = hp.n_embd, k = hp.n_used, nf = hp.n_ff_exp, E = hp.n_expert;
@@ -63,6 +81,10 @@ bool Stage::alloc_decode(std::string& err) {
         !(hit_parts = dalloc<float>((size_t) kTmax * k * n, err)) ||
         !(hit_xq = dalloc<uint8_t>(kn::native_q8_1_bytes((int) (kTmax * k * nf)), err)))
         return false;
+    if (fast_grouped_on() &&
+        (!(d_cslot = dalloc<int32_t>((size_t) kTmax * k, err)) || !(d_ccnt = dalloc<int32_t>((size_t) kTmax * k, err)) ||
+         !(d_cpairs = dalloc<int32_t>((size_t) kTmax * k * 8, err))))
+        return false;
     cudaMemset(d_res, 0xFF, (size_t) m.n_load * E * sizeof(int32_t));   // -1: nothing resident
     if (m.rio && m.rio->ahead_on) {   // DeepSeek-V4.1's read-ahead: the next layer's router on this layer's FFN rows
         void* hp_ = nullptr;
@@ -89,11 +111,12 @@ bool Stage::alloc_decode(std::string& err) {
         std::memset(*hp_, 0, bytes);
         return cudaHostGetDevicePointer(dp_, *hp_, 0) == cudaSuccess;
     };
+    const size_t extra_out = hp.v41 ? 24 : hp.arch == Arch::inkling2 ? (size_t) hp.ik_blocks_before(le) * (size_t) n : 0;
     if (!mapped(sizeof(int64_t), (void**) &in_pos_h, (void**) &in_pos_d) ||
         !mapped((size_t) kTmax * n * sizeof(float), (void**) &in_rows_h, (void**) &in_rows_d) ||
         !mapped((size_t) m.n_load * E * sizeof(int32_t), (void**) &in_res_h, (void**) &in_res_d) ||
-        // (DeepSeek-V4.1: the residuals, then the rows' carried pre-mix at kTmax * hc * n)
-        !mapped((size_t) kTmax * (hp.hc * n + (hp.v41 ? 24 : 0)) * sizeof(float), (void**) &out_rows_h, (void**) &out_rows_d))
+        // (DeepSeek-V4.1: carried pre-mix after residuals; Inkling 2: AttnRes blocks after residuals)
+        !mapped((size_t) kTmax * ((size_t) hp.hc * (size_t) n + extra_out) * sizeof(float), (void**) &out_rows_h, (void**) &out_rows_d))
         return m.fail(err, "the step's mapped input blocks");
     if (hp.arch == Arch::dsv4 && di == 0 && !mapped((size_t) kTmax * sizeof(int32_t), (void**) &in_tok_h, (void**) &in_tok_d))
         return m.fail(err, "the window's mapped token ids");
@@ -157,6 +180,7 @@ void Stage::layer_graph_body(int il, int T, bool keep) {
     const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used, nf = (int) hp.n_ff_exp;
     dspark_capture(il, 0, T);   // DSpark: the streams' mean at a target layer's input (in the graph)
     dflash_capture(il, 0, T, false);   // DFlash: the residual there (an earlier stage's: into its mapped block)
+    ik_dspark_capture(il, 0, T, false);   // Inkling 2 DSpark: intra-block partial residual (in the graph)
     if (m.eg_index(il) >= 0) {   // DeepSeek-V4.1's engram (the rows: mapped)
         // (moex, §42: the host's copies first; with eg_ring, §76, the wait is in the layer before, below)
         if (m.eg_late && il == m.eg_late_layer && !m.eg_ring) doorbell_wait(dd_egf, dd_abort, d_eg_cnt, s);
@@ -166,8 +190,12 @@ void Stage::layer_graph_body(int il, int T, bool keep) {
     // Hy4-flash's Engram: its rows were uploaded to hy_eg_rows on this stream before the launch (forward_graph)
     if (const int j = m.hy4_eg_index(il); j >= 0 && m.heg) hy4_engram(il, j, 0, T, hy_eg_rows, hy_eg_valid, kTmax);
     mix_in(il, T, R, cur, coef, true);
-    attention(il, 0, T, cur, out, keep);
-    mix_out(il, T, out, R, coef, true);
+    if (hp.arch == Arch::inkling2) {
+        inkling2_attn(il, 0, T, cur, out, keep, R);
+    } else {
+        attention(il, 0, T, cur, out, keep);
+        mix_out(il, T, out, R, coef, true);
+    }
     mix_in(il, T, R, cur, coef, false);
     if (!hp.is_moe(il)) {
         swiglu_ffn(il, T, l.ffn_gate, l.ffn_up, l.ffn_down, hp.clamp_sh[(size_t) il], cur, out);
@@ -201,18 +229,49 @@ void Stage::layer_graph_body(int il, int T, bool keep) {
         if (lat) quant(hxl, xq, nx, T);   // the hits' columns: the latent's
         const kc::NativeFmt& f = l.fmt;
         const bool hits = n_slots > 0 && kn::native_mmvq_grouped_supported(f.gu_type, nx) &&
+                          kn::native_mmvq_grouped_supported(f.up_type(), nx) &&
                           kn::native_mmvq_grouped_supported(f.d_type, nf);
         hit_ok[(size_t) il] = hits ? 1 : 0;
         if (hits) {
             hit_slots(ids, d_res + (size_t) il * E, d_hslot, T * k, s);
             // (moex, §24: with sized slots the residency table holds the slots' offsets in kSlotUnit units)
             const size_t sstride = m.slot_sized ? Engine::Impl::kSlotUnit : m.slot_bytes;
-            kn::native_mmvq_grouped(f.gu_type, slots, sstride, 0, f.up_off, d_hslot, xq, k, hit_g, (size_t) nf, hit_u,
-                                    (size_t) nf, nx, nf, T * k, s);
-            swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
-            quant(hit_g, hit_xq, T * k * nf, 1);
-            kn::native_mmvq_grouped(f.d_type, slots, sstride, f.down_off, 0, d_hslot, hit_xq, 1, hit_parts, (size_t) nx,
-                                    nullptr, 0, nf, nx, T * k, s);
+            if (fast_grouped_on() && T >= 4 && T * k <= 128 && d_cslot && d_ccnt && d_cpairs) {
+                kn::native_mmvq_coalesce_slots(d_hslot, T * k, d_cslot, d_ccnt, d_cpairs, s);
+                if (f.mixed_gu()) {
+                    kn::native_mmvq_grouped_coalesced(f.gu_type, slots, sstride, 0, 0, d_cslot, d_ccnt, d_cpairs,
+                                                      xq, k, hit_g, (size_t) nf, nullptr, 0, nx, nf, T * k, s);
+                    kn::native_mmvq_grouped_coalesced(f.up_type(), slots, sstride, f.up_off, 0, d_cslot, d_ccnt, d_cpairs,
+                                                      xq, k, hit_u, (size_t) nf, nullptr, 0, nx, nf, T * k, s);
+                } else {
+                    kn::native_mmvq_grouped_coalesced(f.gu_type, slots, sstride, 0, f.up_off, d_cslot, d_ccnt, d_cpairs,
+                                                      xq, k, hit_g, (size_t) nf, hit_u, (size_t) nf, nx, nf, T * k, s);
+                }
+                if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
+                    bailingmoe3_swiglu_clamp(hit_g, hit_u, hit_g, (int64_t) T * k * nf, f.swiglu_limit, s);
+                else
+                    swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
+                quant(hit_g, hit_xq, T * k * nf, 1);
+                kn::native_mmvq_grouped_coalesced(f.d_type, slots, sstride, f.down_off, 0, d_cslot, d_ccnt, d_cpairs,
+                                                  hit_xq, 1, hit_parts, (size_t) nx, nullptr, 0, nf, nx, T * k, s);
+            } else {
+                if (f.mixed_gu()) {
+                    kn::native_mmvq_grouped(f.gu_type, slots, sstride, 0, 0, d_hslot, xq, k, hit_g, (size_t) nf, nullptr,
+                                            0, nx, nf, T * k, s);
+                    kn::native_mmvq_grouped(f.up_type(), slots, sstride, f.up_off, 0, d_hslot, xq, k, hit_u, (size_t) nf,
+                                            nullptr, 0, nx, nf, T * k, s);
+                } else {
+                    kn::native_mmvq_grouped(f.gu_type, slots, sstride, 0, f.up_off, d_hslot, xq, k, hit_g, (size_t) nf, hit_u,
+                                            (size_t) nf, nx, nf, T * k, s);
+                }
+                if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
+                    bailingmoe3_swiglu_clamp(hit_g, hit_u, hit_g, (int64_t) T * k * nf, f.swiglu_limit, s);
+                else
+                    swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
+                quant(hit_g, hit_xq, T * k * nf, 1);
+                kn::native_mmvq_grouped(f.d_type, slots, sstride, f.down_off, 0, d_hslot, hit_xq, 1, hit_parts, (size_t) nx,
+                                        nullptr, 0, nf, nx, T * k, s);
+            }
         }
         // moex (DSV41_BACKLOG #140, DSV41_PLAN §75): the next layer's engram rows' half (the dequant and wkv: they read the
         // window's rows, nothing of the streams) here, where the GPU would only spin until the CPU's rows are in - the same
@@ -231,7 +290,8 @@ void Stage::layer_graph_body(int il, int T, bool keep) {
             moe_combine_pairs(hit_parts, dd_rows, dd_mask, wts, hp.shexp ? shared : nullptr, out, n, k, T, s);
         }
     }
-    mix_out(il, T, out, R, coef, false);
+    if (hp.arch == Arch::inkling2) inkling2_post_ffn_mix_out(il, T, out, R, keep);
+    else mix_out(il, T, out, R, coef, false);
 }
 
 bool Stage::capture_window(int T, bool keep, std::string& err) {
@@ -257,6 +317,16 @@ bool Stage::capture_window(int T, bool keep, std::string& err) {
             if (di == 0) v41_pre_reset(T);
             else store_mapped(m.stages[(size_t) di - 1]->out_rows_d + (size_t) kTmax * hcn, cpre, (size_t) T * 24, s);
         }
+        if (hp.arch == Arch::inkling2) {
+            if (di == 0) {
+                inkling2_tok_norm(T, -1);
+            } else {
+                const int n_cross = (int) hp.ik_blocks_before(m.stages[(size_t) di - 1]->le);
+                if (n_cross > 0)
+                    rows_copy_ld(m.stages[(size_t) di - 1]->out_rows_d + (size_t) kTmax * hcn, n_cross * n,
+                                 ik_blk, ik_blk_stride * n, n_cross * n, T, s);
+            }
+        }
         const int64_t pen_le = std::min<int64_t>(le, hp.n_layer);   // moex (§33): the route bias's rows, once a window
         if (!m.route_pen_dev.empty() && m.route_pen_dev[(size_t) di] && pen_le > lb)
             store_mapped(m.route_pen + lb * hp.n_expert, m.route_pen_dev[(size_t) di] + lb * hp.n_expert, (size_t) (pen_le - lb) * hp.n_expert, s);
@@ -264,6 +334,10 @@ bool Stage::capture_window(int T, bool keep, std::string& err) {
         if (!last) {
             store_mapped(R, out_rows_d, (size_t) T * hcn, s);   // the residuals for the next GPU
             if (hp.v41) store_mapped(cpre, out_rows_d + (size_t) kTmax * hcn, (size_t) T * 24, s);
+            if (hp.arch == Arch::inkling2) {
+                const size_t n_cross = (size_t) hp.ik_blocks_before(le);
+                if (n_cross > 0) store_mapped(ik_blk, out_rows_d + (size_t) kTmax * hcn, (size_t) T * n_cross * (size_t) n, s);
+            }
         }
         else {
             dspark_capture((int) hp.n_layer, 0, T);                      // DSpark: the trunk's output
@@ -306,7 +380,8 @@ bool Stage::graph_ready(int T, bool keep, std::string& err) {
 
 /// The host's half of MoE layer il for a window of T tokens: the doorbell, the pairs classified by the residency table,
 /// the misses on the CPU pool (rows straight into the mapped block), the flag.
-bool Stage::service_moe(int il, int T, std::string& err) {
+bool Stage::service_moe(int il, int T, std::string& err, std::atomic<bool>* notify_after_doorbell,
+                        const std::atomic<bool>* wait_before_release, const std::atomic<bool>* abort_wait) {
     const Layer& l = L[(size_t) il];
     const int E = (int) hp.n_expert, k = (int) hp.n_used;
     const int n = l.r_down ? (int) hp.ex() : (int) hp.n_embd;   // the experts' width (Hy4-flash, ERNIE-5.5: the latent)
@@ -316,11 +391,13 @@ bool Stage::service_moe(int il, int T, std::string& err) {
     while ((int32_t) (*db_seq - want) < 0) {   // memory only: no driver call
         _mm_pause();
         if ((++spins & 1023u) == 0 && ms_since(tw) > 30000.0) {
+            if (notify_after_doorbell) notify_after_doorbell->store(true, std::memory_order_release);
             release_gpu_waits();
             return m.fail(err, "the GPU never published layer " + std::to_string(il) + "'s routing (30 s)");
         }
     }
     std::atomic_thread_fence(std::memory_order_acquire);
+    if (notify_after_doorbell) notify_after_doorbell->store(true, std::memory_order_release);
     st.ms_wait += ms_since(tw);
     m.trace_route(il, T, k, db_ids);
     struct Miss {
@@ -331,6 +408,14 @@ bool Stage::service_moe(int il, int T, std::string& err) {
     std::vector<Miss> misses;
     const bool strong_on = m.strong_cache_on() && db_strong != nullptr && strong_pub_ok[(size_t) il] != 0;
     const bool hits_on = hit_ok[(size_t) il] != 0;
+    const bool pipe = m.pipe_active;
+    const int row_off = pipe ? pipe_row_off : 0;
+    std::vector<Engine::Impl::SpecPick> local_picks;
+    std::vector<int32_t> local_misses;
+    if (pipe) {
+        if (m.spec_filter_tier || m.spec_filter_ssd) local_picks.reserve((size_t) T * k);
+        if (!m.spec_filter_tier) local_misses.reserve((size_t) T * k);
+    }
     // DeepSeek-V4.1's read-ahead: the next layer's guessed experts (published with this layer's routing) - their reads queue
     // behind this layer's demand reads, which run_cpu_jobs submits below
     std::vector<int32_t> pred;
@@ -361,13 +446,24 @@ bool Stage::service_moe(int il, int T, std::string& err) {
             if (hits_on && m.n_slots && m.resident[key] >= 0) {
                 db_mask[t * k + j] = 0;
                 st.hits++;
-                if (m.spec_filter_tier || m.spec_filter_ssd) m.spec_picks.push_back({(int32_t) key, (uint8_t) t, 0u, is_str});
+                if (m.spec_filter_tier || m.spec_filter_ssd) {
+                    const Engine::Impl::SpecPick pk{(int32_t) key, (uint8_t) (t + row_off), 0u, is_str};
+                    if (pipe) local_picks.push_back(pk);
+                    else m.spec_picks.push_back(pk);
+                }
                 continue;
             }
             db_mask[t * k + j] = 1;
             st.misses++;
-            if (!m.spec_filter_tier) m.token_misses.push_back((int32_t) key);
-            if (m.spec_filter_tier || m.spec_filter_ssd) m.spec_picks.push_back({(int32_t) key, (uint8_t) t, 1u, is_str});
+            if (!m.spec_filter_tier) {
+                if (pipe) local_misses.push_back((int32_t) key);
+                else m.token_misses.push_back((int32_t) key);
+            }
+            if (m.spec_filter_tier || m.spec_filter_ssd) {
+                const Engine::Impl::SpecPick pk{(int32_t) key, (uint8_t) (t + row_off), 1u, is_str};
+                if (pipe) local_picks.push_back(pk);
+                else m.spec_picks.push_back(pk);
+            }
             auto it = std::find_if(misses.begin(), misses.end(), [&](const Miss& x) { return x.e == e && x.nt < kc::MAXT; });
             if (it == misses.end()) {
                 misses.push_back(Miss{e, 0, 0, {}, {}});
@@ -378,10 +474,21 @@ bool Stage::service_moe(int il, int T, std::string& err) {
             it->j[it->nt] = j;
             it->nt++;
         }
+    if (pipe && (!local_picks.empty() || !local_misses.empty())) {
+        std::lock_guard<std::mutex> lk(m.pipe_spec_mu);
+        if (!local_picks.empty()) m.spec_picks.insert(m.spec_picks.end(), local_picks.begin(), local_picks.end());
+        if (!local_misses.empty()) m.token_misses.insert(m.token_misses.end(), local_misses.begin(), local_misses.end());
+    }
     const auto t1 = clk::now();
     if (!misses.empty()) {
+        uint8_t* act_buf = m.act_q.data();
+        if (pipe) {
+            if (stage_act_q.size() < (size_t) kTmax * kc::kNativeActBytes)
+                stage_act_q.resize((size_t) kTmax * kc::kNativeActBytes);
+            act_buf = stage_act_q.data();
+        }
         for (int t = 0; t < T; ++t)
-            kc::native_quant_act(l.fmt, db_x + (size_t) t * n, m.act_q.data() + (size_t) t * kc::kNativeActBytes);
+            kc::native_quant_act(l.fmt, db_x + (size_t) t * n, act_buf + (size_t) t * kc::kNativeActBytes);
         std::vector<kc::ExpertJobMulti> jobs(misses.size());
         std::vector<int64_t> keys(misses.size());
         std::vector<uint8_t> strong_flags;
@@ -400,7 +507,7 @@ bool Stage::service_moe(int il, int T, std::string& err) {
             jb.down = one_blob ? nullptr : sr.d;
             jb.nt = misses[mi].nt;
             for (int i = 0; i < jb.nt; ++i) {
-                jb.nact[i] = m.act_q.data() + (size_t) misses[mi].t[i] * kc::kNativeActBytes;
+                jb.nact[i] = act_buf + (size_t) misses[mi].t[i] * kc::kNativeActBytes;
                 jb.out[i] = db_rows + ((size_t) misses[mi].t[i] * k + misses[mi].j[i]) * n;
             }
         }
@@ -415,6 +522,18 @@ bool Stage::service_moe(int il, int T, std::string& err) {
     }
     if (!pred.empty()) m.ssd_ahead(il + m.ahead_d, pred.data(), (int) pred.size());   // no CPU experts here: the guesses at once
     st.ms_pool += ms_since(t1);
+    if (wait_before_release) {
+        const auto tw_rel = clk::now();
+        uint32_t sp_rel = 0;
+        while (!wait_before_release->load(std::memory_order_acquire)) {
+            if (abort_wait && abort_wait->load(std::memory_order_acquire)) break;
+            _mm_pause();
+            if ((++sp_rel & 1023u) == 0 && ms_since(tw_rel) > 30000.0) {
+                release_gpu_waits();
+                return m.fail(err, "pipelined handoff wait timed out on layer " + std::to_string(il));
+            }
+        }
+    }
     std::atomic_thread_fence(std::memory_order_release);
     *db_flag = ++host_flag;   // the GPU's wait kernel sees it and the combine reads the rows
     return true;

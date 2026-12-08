@@ -55,11 +55,14 @@ public:
     /// floor this drive took 3.01 ms a read in a slow mode, 340 reads a second (2026-11-09: 43 MB/s); the slow mode's own limit
     /// is ~1,000-2,000 reads a second at depth, so a level of 4-16 requests in flight (1: one 512 KB call, 2: two 1 MB calls)
     /// reads more of it while another program's read still waits behind no more than those few, not the ~1,000 of no guard
+    static int read_slow_level() {
+        const char* e = std::getenv("STRATA_SSD_GUARD_FLOOR");
+        if (!e || !e[0]) e = std::getenv("STRATA_DSV41_GUARD_FLOOR");
+        return (e && e[0]) ? std::clamp(std::atoi(e), 0, kTop - 1) : 0;
+    }
+
     static int slow_level() {
-        static const int l = [] {
-            const char* e = std::getenv("STRATA_DSV41_GUARD_FLOOR");
-            return e ? std::clamp(std::atoi(e), 0, kTop - 1) : 0;
-        }();
+        static const int l = read_slow_level();
         return l;
     }
 

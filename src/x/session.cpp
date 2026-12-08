@@ -49,7 +49,7 @@ int64_t Engine::Impl::short_read_limit() const {
     // moex (upstream dfd1b0f2): DeepSeek-V4.1 picks the way by the segment's length alone (--short-read, 96 in its config).
     // The timings moved the limit between runs - a drive episode, a cheap chunk - so a 32-95-token follow-up went through
     // decode windows one time and the prompt path (MMQ, other rounding) the next: the same request, other bits
-    if (hp.v41) return prompt_short;
+    if (hp.v41 || rio) return prompt_short;
     if (rw_ms_tok <= 0.0 || chunk_ms <= 0.0) return prompt_short;
     return std::min<int64_t>(prompt_short, std::max<int64_t>(32, (int64_t) (chunk_ms / rw_ms_tok)));
 }
@@ -68,6 +68,15 @@ void Stage::state_regions_layer(int64_t il, std::vector<std::pair<void*, size_t>
     if (l.k_cache && hp.is_swa(il)) {
         out.push_back({l.k_cache, (size_t) l.kv_rows * hp.n_kv(il) * hp.hd_k * 2});
         out.push_back({l.v_cache, (size_t) l.kv_rows * hp.n_kv(il) * hp.hd_v * 2});
+    }
+    // Inkling 2: four causal short-conv states per layer (ik_conv_fo last so LM_SPLIT half-2 updates only the tail)
+    if (l.ik_conv_k) {
+        const size_t P = (size_t) (hp.d_conv - 1);
+        const size_t k_gqa = (size_t) (hp.n_kv(il) * hp.hd_k);
+        out.push_back({l.ik_conv_k, k_gqa * P * sizeof(float)});
+        out.push_back({l.ik_conv_v, k_gqa * P * sizeof(float)});
+        out.push_back({l.ik_conv_ao, (size_t) hp.n_embd * P * sizeof(float)});
+        out.push_back({l.ik_conv_fo, (size_t) hp.n_embd * P * sizeof(float)});
     }
     // DeepSeek-V4: the raw window's ring and the compressors' state rings hold only the last positions (running state);
     // the compressed and indexer rows are positional (row = block), rewritten as positions return
@@ -126,6 +135,15 @@ void Stage::state_regions(std::vector<std::pair<void*, size_t>>& out) const {
             out.push_back({b.kc, bytes});
             out.push_back({b.vc, bytes});
         }
+    if (last && m.ik_dsp) {   // Inkling 2 DSpark: its SWA K/V rings and Markov f_rnn context
+        for (const auto& b : m.ik_dsp->b) {
+            if (!b.is_swa) continue;
+            const size_t bytes = (size_t) m.ik_dsp->ring * (size_t) m.ik_dsp->nkv * (size_t) m.ik_dsp->hd * 2;
+            out.push_back({b.kc, bytes});
+            out.push_back({b.vc, bytes});
+        }
+        if (ikd.f_rnn) out.push_back({ikd.f_rnn, (size_t) hp.n_embd * sizeof(float)});
+    }
 }
 
 void Engine::Impl::snapshot(Checkpoint& c, int si) {
@@ -145,8 +163,9 @@ void Engine::Impl::snapshot(Checkpoint& c, int si) {
         c.bytes[(size_t) si] = 0;
         return;
     }
-    if (snap_src && snap_src_si == si) {   // moex (#76): a layer-major window's copy of the state at this chunk end
-        cudaMemcpyAsync(c.blob[(size_t) si], snap_src, total, cudaMemcpyDeviceToHost, g.s);
+    const uint8_t* src_d = g.lm_snap_src ? g.lm_snap_src : (snap_src && snap_src_si == si ? snap_src : nullptr);
+    if (src_d) {   // moex (#76): a layer-major window's copy of the state at this chunk end
+        cudaMemcpyAsync(c.blob[(size_t) si], src_d, total, cudaMemcpyDeviceToHost, g.s);
     } else {
         size_t off = 0;
         for (const auto& r : reg) {
@@ -565,7 +584,9 @@ bool Engine::run_request(const std::vector<int32_t>& prompt, int max_new, const 
     rs.reused = resume;
     // moex (STRATA_HY4_KV_GROW): a request that keeps far fewer positions than the caches hold mapped gives the rest back, and
     // the expert slots they took return to the tier (the rows it keeps: the reused prefix, within its read)
-    if ((m.hp.arch == Arch::hy4 || m.hp.arch == Arch::ernie) && m.kv_grow && !m.hy4_kv_release(n + kTmax + 16, err)) return false;
+    if ((m.hp.arch == Arch::hy4 || m.hp.arch == Arch::ernie || m.hp.arch == Arch::inkling2 || m.hp.arch == Arch::bailingmoe3) &&
+        m.kv_grow && !m.hy4_kv_release(n + kTmax + 16, err))
+        return false;
     if (hooks.resume) hooks.resume(resume);
 
     // DeepSeek-V4.1's route bias is the decode's: while the prompt is read (windows included, up to and with the first
@@ -640,28 +661,24 @@ bool Engine::run_request(const std::vector<int32_t>& prompt, int max_new, const 
             made.push_back(std::move(c));
         };
         if (ckpt && m.ck_keep > 0) {
-            int64_t first_turn_after_root = -1, last_turn = -1, first_turns[2] = {-1, -1};
-            for (int64_t i = 1; i < n; ++i)
-                if (std::find(m.turn_tokens.begin(), m.turn_tokens.end(), prompt[(size_t) i]) != m.turn_tokens.end()) {
-                    if (first_turn_after_root < 0 && i >= m.ck_root) first_turn_after_root = i;
-                    if (first_turns[0] < 0) first_turns[0] = i;
-                    else if (first_turns[1] < 0) first_turns[1] = i;
-                    last_turn = i;
-                }
+            const ssd_policy::RootTurnBounds tb = ssd_policy::scan_root_turn_bounds(
+                prompt, m.turn_tokens, m.ck_root, m.hp.arch == Arch::inkling2);
+            int64_t first_turn_after_root = tb.first_after_root;
+            const int64_t last_turn = tb.last_turn;
             // moex (DSV41_BACKLOG #42), opt-in: STRATA_DSV41_ROOT_AT_SYSTEM=1 takes the root only where the prompt's first message
-            // ends (its system prompt: the first or second turn boundary), the prefix later conversations share, or where the
-            // read is cut anyway (the last turn token).  Further in, the root is one conversation's and its cut costs the SSD
-            // tier a streaming pass: 3,570 fresh tokens read in 62.7 s as 2,873 + 697 at the root, 3,261 in one part in 35.4 s
+            // ends (its system prompt: the first or second turn boundary, or the leading system-turn preamble on Inkling 2),
+            // the prefix later conversations share, or where the read is cut anyway (the last turn token).  Further in, the root
+            // is one conversation's and its cut costs the SSD tier a streaming pass: 3,570 fresh tokens read in 62.7 s as 2,873
+            // + 697 at the root, 3,261 in one part in 35.4 s
             static const bool root_at_system = [] {
-                const char* e = std::getenv("STRATA_DSV41_ROOT_AT_SYSTEM");
+                const char* e = ssd_policy::ssd_env("ROOT_AT_SYSTEM");
                 return e && std::atoi(e) != 0;
             }();
-            if (root_at_system && first_turn_after_root > 0 && first_turn_after_root != first_turns[0] &&
-                first_turn_after_root != first_turns[1] && first_turn_after_root != last_turn) {
+            if (root_at_system && first_turn_after_root > 0 && !ssd_policy::root_at_system_allows(tb)) {
                 if (first_turn_after_root > resume && first_turn_after_root <= n - 1)
                     std::fprintf(stderr, "strata-x serve: no root checkpoint at %lld, inside the conversation (its first message "
-                                         "ends at %lld; STRATA_DSV41_ROOT_AT_SYSTEM)\n",
-                                 (long long) first_turn_after_root, (long long) first_turns[1]);
+                                         "ends at %lld; ROOT_AT_SYSTEM)\n",
+                                 (long long) first_turn_after_root, (long long) (tb.sys_end > 0 ? tb.sys_end : tb.first_turns[1]));
                 first_turn_after_root = -1;
             }
             bool have_root = false;
@@ -682,10 +699,10 @@ bool Engine::run_request(const std::vector<int32_t>& prompt, int max_new, const 
                 // any follow-up of its length computes.  STRATA_DSV41_MARK_MIN=N: reads of N new tokens or more cut at the
                 // mark as before (4,096 by default; 0: every read)
                 static const int64_t mark_min = [] {
-                    const char* e = std::getenv("STRATA_DSV41_MARK_MIN");
+                    const char* e = ssd_policy::ssd_env("MARK_MIN");
                     return e ? std::max<int64_t>(0, std::atoll(e)) : 4096;
                 }();
-                const bool at_turn = deep && m.hp.v41 && n - 1 - resume < mark_min;
+                const bool at_turn = deep && (m.hp.v41 || m.rio != nullptr) && n - 1 - resume < mark_min;
                 for (int64_t pos = deep ? (resume / m.ck_every + 1) * m.ck_every : resume + m.ck_every; pos < n - 1; pos += m.ck_every) {
                     if (!at_turn) want(pos, false, deep);
                     else if (last_turn > pos && last_turn <= n - 1) want(last_turn, false, true);   // the planned cut, kept deep
@@ -780,7 +797,7 @@ bool Engine::run_request(const std::vector<int32_t>& prompt, int max_new, const 
         const int64_t short_lim = req_short >= 0 ? req_short : m.short_read_limit();
         const bool ictl_on = m.hp.v41;
         static const bool pic_merge_env = std::getenv("STRATA_DSV41_PIC_MERGE") && std::getenv("STRATA_DSV41_PIC_MERGE")[0] == '1';
-        const bool nextn_on = m.mtp_on && !m.dsp && !m.dfl && !m.dfy;
+        const bool nextn_on = m.mtp_on && !m.dsp && !m.dfl && !m.dfy && !m.ik_dsp;
         const bool pic_merge = pic_merge_env && m.hp.v41 && !nextn_on && !m.dmtp && !m.dfl && !m.dfy && m.opt.prefill_chunk != -1 &&
                                m.gub_max > 0 && m.mmq_all && mmq::built();
         cuts_off_pics = pic_merge;

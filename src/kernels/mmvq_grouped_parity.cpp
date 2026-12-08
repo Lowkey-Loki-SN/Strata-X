@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -131,6 +132,48 @@ int main(int argc, char** argv) {
         std::printf("%-7s grouped vs single-column: %ld values differ, %ld skipped outputs touched, %ld NaN: %s\n", ty.name,
                     diff, touched, finite_bad, ok ? "PASS" : "FAIL");
         failures += !ok;
+        if (kn::native_mmvq_grouped_coalesced_built()) {
+            const bool is_iq = ty.type == 16 || ty.type == 17 || ty.type == 18 || ty.type == 19 ||
+                               ty.type == 21 || ty.type == 22 || ty.type == 29;
+            int32_t *dcslot = nullptr, *dccnt = nullptr, *dcpairs = nullptr;
+            if (!ck(cudaMalloc(&dcslot, (size_t) P * 4), "malloc") || !ck(cudaMalloc(&dccnt, (size_t) P * 4), "malloc") ||
+                !ck(cudaMalloc(&dcpairs, (size_t) P * 8 * 4), "malloc"))
+                return 1;
+            cudaMemset(dyg, 0x7f, (size_t) P * n_out * 4);
+            cudaMemset(dyu, 0x7f, (size_t) P * n_out * 4);
+            kn::native_mmvq_coalesce_slots(dslot, P, dcslot, dccnt, dcpairs, s);
+            kn::native_mmvq_grouped_coalesced(ty.type, dw, slot_bytes, 0, mat, dcslot, dccnt, dcpairs, dxq, k,
+                                              dyg, n_out, dyu, n_out, n_in, n_out, P, s);
+            if (!ck(cudaStreamSynchronize(s), "sync")) return 1;
+            cudaMemcpy(g.data(), dyg, g.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(u.data(), dyu, u.size() * 4, cudaMemcpyDeviceToHost);
+            long cdiff = 0, ctouched = 0, cnan = 0;
+            double max_rel = 0.0, ref_l2 = 0.0, err_l2 = 0.0;
+            for (int p = 0; p < P; ++p)
+                for (int o = 0; o < n_out; ++o) {
+                    const float gv = g[(size_t) p * n_out + o], uv = u[(size_t) p * n_out + o];
+                    if (slot[p] < 0) {
+                        uint32_t a, b;
+                        std::memcpy(&a, &gv, 4);
+                        std::memcpy(&b, &uv, 4);
+                        if (a != 0x7f7f7f7fu || b != 0x7f7f7f7fu) ++ctouched;
+                        continue;
+                    }
+                    const float rg = r[(size_t) p * n_out + o], ru = r[(size_t) (P + p) * n_out + o];
+                    if (!(gv == gv) || !(uv == uv)) ++cnan;
+                    if (std::memcmp(&gv, &rg, 4) != 0) ++cdiff;
+                    if (std::memcmp(&uv, &ru, 4) != 0) ++cdiff;
+                    const double dg = (double) gv - (double) rg, du = (double) uv - (double) ru;
+                    err_l2 += dg * dg + du * du;
+                    ref_l2 += (double) rg * rg + (double) ru * ru;
+                }
+            max_rel = ref_l2 > 0.0 ? std::sqrt(err_l2 / ref_l2) : std::sqrt(err_l2);
+            const bool cok = ctouched == 0 && cnan == 0 && (is_iq ? cdiff == 0 : max_rel <= 1e-5);
+            std::printf("%-7s coalesced vs single-column: %ld bit-diffs, rel_l2=%.2e, %ld touched, %ld NaN: %s\n",
+                        ty.name, cdiff, max_rel, ctouched, cnan, cok ? "PASS" : "FAIL");
+            failures += !cok;
+            cudaFree(dcslot); cudaFree(dccnt); cudaFree(dcpairs);
+        }
         cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dyg); cudaFree(dyu); cudaFree(dref); cudaFree(dslot);
     }
     std::printf("mmvq_grouped_parity: %s\n", failures ? "FAILED" : "ALL PASS");

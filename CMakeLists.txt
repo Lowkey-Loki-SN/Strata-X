@@ -81,6 +81,12 @@ option(STRATA_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6_
 if(STRATA_Q6K_EXPERTS)
   add_compile_definitions(STRATA_Q6K_EXPERTS=1)
 endif()
+# CUDA: slot-coalesced grouped MMVQ kernels for STRATA_MMVQ_GROUPED_FAST=1 (81 kernel instances, +2.00 MiB eager VRAM
+# on RTX 3080). Off by default so upstream strata pays zero VRAM regression; enable with -DSTRATA_COALESCED_GROUPED=ON.
+option(STRATA_COALESCED_GROUPED "Build the opt-in slot-coalesced grouped MMVQ kernels (STRATA_MMVQ_GROUPED_FAST)" OFF)
+if(STRATA_COALESCED_GROUPED)
+  add_compile_definitions(STRATA_COALESCED_GROUPED=1)
+endif()
 option(STRATA_ORCA_Q4KS_MMQ "Build the GGML Q5_0 MMQ instance for OrcaRouter Q4_K_S" OFF)
 if(STRATA_PREFILL_MMQ AND NOT STRATA_ENABLE_HIP)
   message(FATAL_ERROR "STRATA_PREFILL_MMQ requires STRATA_ENABLE_HIP=ON")
@@ -400,6 +406,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                 src/x/hy4_vision.cu src/x/ernie_kernels.cu)
     target_include_directories(strata_dsv4_kernels PUBLIC include)
     target_link_libraries(strata_dsv4_kernels PUBLIC CUDA::cudart CUDA::cublas)
+    # moex: Inkling 2 kernels kept in a separate static library so existing model SASS stays unchanged
+    add_library(strata_inkling2_kernels STATIC src/x/inkling2_kernels.cu src/x/inkling2_vision.cu)
+    target_include_directories(strata_inkling2_kernels PUBLIC include)
+    target_link_libraries(strata_inkling2_kernels PUBLIC CUDA::cudart CUDA::cublas)
+    # moex: BailingMoE3 / Ling-3 kernels in a separate static library so existing model SASS stays unchanged
+    add_library(strata_bailingmoe3_kernels STATIC src/x/bailingmoe3_kernels.cu)
+    target_include_directories(strata_bailingmoe3_kernels PUBLIC include)
+    target_link_libraries(strata_bailingmoe3_kernels PUBLIC CUDA::cudart)
   endif()
   # perf-review D-1: the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
   # the tests, or alone with -DSTRATA_PARITY_PROMPT_ATTN=ON.  CUDA only: HIP compiles the tensor-core kernel out.
@@ -800,6 +814,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(mmvq_grouped_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(mmvq_grouped_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME mmvq_grouped_parity COMMAND mmvq_grouped_parity)
+    add_test(NAME mmvq_grouped_parity_1280 COMMAND mmvq_grouped_parity 1280)
+    add_test(NAME mmvq_grouped_parity_1536 COMMAND mmvq_grouped_parity 1536)
     # moex: the MXFP4 decode MMVQ (DeepSeek-V4 / MiMo native-FP4 experts) against ggml's dequantizer (GPU, synthetic)
     add_executable(mxfp4_parity src/kernels/mxfp4_parity.cpp)
     target_include_directories(mxfp4_parity PRIVATE ${_strata_gpu_include_directories})
@@ -1403,17 +1419,28 @@ if(STRATA_NATIVE_EXPERTS)
   # moex: strata-x, the fork's engine (moex/README.md; strata-glm until 2026-11-26): GLM-5.3, DeepSeek-V4 / V4.1, MiMo-V2.6, Hy4, ERNIE-5.5
   if(STRATA_ENABLE_CUDA)
     add_executable(strata-x src/x/engine.cpp src/x/tiers.cpp src/x/stage.cpp src/x/prompt.cpp src/x/decode.cpp src/x/mtp.cpp src/x/spec.cpp src/x/session.cpp src/x/serve.cpp src/x/main.cpp src/x/expert_check.cpp
-                   src/x/dsv4.cpp src/x/dsv41.cpp src/x/dspark.cpp src/x/dsv4_mtp.cpp src/x/dflash.cpp
-                   src/x/hy4.cpp src/x/hy4_dfly.cpp src/x/ernie.cpp
+                   src/x/dsv4.cpp src/x/dsv41.cpp src/x/ssd_tier.cpp src/x/dspark.cpp src/x/dsv4_mtp.cpp src/x/dflash.cpp
+                   src/x/hy4.cpp src/x/hy4_dfly.cpp src/x/ernie.cpp src/x/inkling2.cpp src/x/inkling2_dspark.cpp
+                   src/x/bailingmoe3.cpp
                    src/x/vision.cpp src/x/park.cpp src/x/park_disk.cpp moex/ref/recorder.cpp)
     target_include_directories(strata-x PRIVATE include moex/ref moex/tools/dsv41 ${_strata_gpu_include_directories})
-    target_link_libraries(strata-x PRIVATE strata_x_kernels strata_dsv4_kernels strata_kernels strata_kernels_cpu strata_artifact
+    target_link_libraries(strata-x PRIVATE strata_x_kernels strata_dsv4_kernels strata_inkling2_kernels strata_bailingmoe3_kernels strata_kernels strata_kernels_cpu strata_artifact
                           strata_mmq strata_core strata_spec ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     # moex (DSV41_PLAN §57): the parked conversations' rules, by hand (no GPU)
     add_executable(x_park_policy_test src/x/park_policy_test.cpp)
     add_test(NAME x_park_policy_test COMMAND x_park_policy_test)
     add_executable(x_dsv41_policy_test src/x/dsv41_policy_test.cpp)
     add_test(NAME x_dsv41_policy_test COMMAND x_dsv41_policy_test)
+    if(STRATA_BUILD_TESTS)
+      add_executable(inkling2_kernels_parity src/x/inkling2_kernels_parity.cpp)
+      target_include_directories(inkling2_kernels_parity PRIVATE include ${_strata_gpu_include_directories})
+      target_link_libraries(inkling2_kernels_parity PRIVATE strata_inkling2_kernels CUDA::cudart)
+      add_test(NAME inkling2_kernels_parity COMMAND inkling2_kernels_parity)
+      set_tests_properties(inkling2_kernels_parity PROPERTIES SKIP_RETURN_CODE 77)
+      add_executable(inkling2_vision_parity src/x/inkling2_vision_parity.cpp)
+      target_include_directories(inkling2_vision_parity PRIVATE include ${_strata_gpu_include_directories})
+      target_link_libraries(inkling2_vision_parity PRIVATE strata_inkling2_kernels ggml-base ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    endif()
   endif()
   if(STRATA_BUILD_TESTS)
     # the Q5_1 block dequantizer (a Q5_1 PLE table) against ggml's, synthetic blocks: no model, no GPU

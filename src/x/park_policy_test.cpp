@@ -35,6 +35,17 @@ int main() {
     check(fits(1000 * MiB, 600 * MiB, 4096 * MiB, 20000 * MiB, 8192 * MiB), "600 MiB into a 4 GiB budget with 20 GB free fits");
     check(!fits(3600 * MiB, 600 * MiB, 4096 * MiB, 20000 * MiB, 8192 * MiB), "... over the budget does not");
     check(!fits(0, 600 * MiB, 4096 * MiB, 8500 * MiB, 8192 * MiB), "... nor below the free-RAM floor after the copy");
+    // turn_pos_of: DeepSeek-V4.1 trailing assistant opener vs Inkling 2 closed <|end_message|> prompt
+    const std::vector<int32_t> ik_turns = {200000, 200001, 200002, 200003};
+    std::vector<int32_t> ik_prompt(1163, 42);
+    ik_prompt[0] = 200002;    // <|message_system|>
+    ik_prompt[23] = 200000;   // <|message_user|>
+    check(turn_pos_of(ik_prompt, ik_turns, false) == 23, "non-closed prompt stops at last turn token");
+    check(turn_pos_of(ik_prompt, ik_turns, true) == 1163, "Inkling 2 closed prompt places turn_pos at prompt.size()");
+    check(worth_parking(1178, 25, turn_pos_of(ik_prompt, ik_turns, true), 1024),
+          "Inkling 2 unrelated conversation sharing system+<|message_user|> parks A");
+    check(!leaves(1164, turn_pos_of(ik_prompt, ik_turns, true)),
+          "Inkling 2 follow-up parting after prompt_1 stays (even if reasoning stripped)");
     std::printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

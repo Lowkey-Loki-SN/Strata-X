@@ -32,6 +32,12 @@ bool iq_mmvq_grouped_supported(int ggml_type, int n_in) noexcept;
 void iq_mmvq_grouped(int ggml_type, const uint8_t* base, size_t slot_bytes, size_t off_w, size_t off_w2, const int32_t* slot,
                      const void* x_q8_1, int pairs_per_col, float* y, size_t y_pair, float* y2, size_t y2_pair, int n_in, int n_out,
                      int n_pairs, void* stream);
+/// Slot-coalesced grouped launch (opt-in STRATA_MMVQ_GROUPED_FAST=1): groups duplicate slot hits across a multi-token
+/// window so each resident expert's weights are loaded and dequantized once per group (bit-exact with iq_mmvq_grouped).
+void iq_mmvq_grouped_coalesced(int ggml_type, const uint8_t* base, size_t slot_bytes, size_t off_w, size_t off_w2,
+                               const int32_t* grp_slot, const int32_t* grp_cnt, const int32_t* grp_pairs,
+                               const void* x_q8_1, int pairs_per_col, float* y, size_t y_pair, float* y2, size_t y2_pair,
+                               int n_in, int n_out, int max_groups, void* stream);
 
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32.
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream);

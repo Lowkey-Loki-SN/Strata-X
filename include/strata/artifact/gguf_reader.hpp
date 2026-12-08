@@ -416,6 +416,28 @@ public:
         }
         return out;
     }
+    /// moex: a metadata array of floats, every item (past the 64-item inline sample) - read from the mapped header.
+    std::vector<float> floats(const MetaValue& v) const {
+        std::vector<float> out;
+        if (v.type != MetaType::ARRAY) return out;
+        size_t sz = 0;
+        switch (v.elem) {
+        case MetaType::F32: sz = 4; break;
+        case MetaType::F64: sz = 8; break;
+        default: return out;
+        }
+        if (v.at + v.count * sz > size_) return out;
+        out.resize((size_t)v.count);
+        const uint8_t* p = base_ + v.at;
+        for (uint64_t i = 0; i < v.count; ++i, p += sz) {
+            if (v.elem == MetaType::F32) {
+                float x; std::memcpy(&x, p, 4); out[i] = x;
+            } else {
+                double x; std::memcpy(&x, p, 8); out[i] = (float)x;
+            }
+        }
+        return out;
+    }
 
 private:
     void open() {

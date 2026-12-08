@@ -128,6 +128,37 @@ void unit_tests() {
         check(d.propose(3, out) == 0, "propose after propose_after");
         check(d.propose_after(nullptr, 0, 3, out) == d.propose(3, out), "propose_after with no drafts == propose");
     }
+    {
+        // STRATA_SSD_SUFFIX_POOL: cross-turn pool with kSep turn barriers, incremental LCP sync, and compaction
+        SuffixDrafter d(3, 32, 128);
+        const std::vector<int32_t> t1 = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+        d.sync_context(t1.data(), t1.size());
+        // Follow-up turn extending t1 only appends the delta (LCP bridge)
+        std::vector<int32_t> t2 = t1;
+        t2.insert(t2.end(), {20, 21, 22, 10, 11, 12});
+        d.sync_context(t2.data(), t2.size());
+        int32_t out[8] = {};
+        const int n1 = d.propose(4, out);
+        check(n1 == 4 && out[0] == 13 && out[3] == 16, "sync_context LCP delta proposes from turn 1");
+
+        // Unrelated turn inserts a kSep barrier: matching {22, 10, 11} at the end of t2 must propose only {12} and stop at kSep
+        const std::vector<int32_t> t3 = {30, 31, 32, 22, 10, 11};
+        d.sync_context(t3.data(), t3.size());
+        const int n2 = d.propose(5, out);
+        check(n2 == 1 && out[0] == 12, "sync_context stops at turn barrier");
+        for (int i = 0; i < n2; ++i) check(out[i] >= 0, "pool proposals never emit separator sentinel");
+
+        // Compaction across many turns preserves index integrity and never emits negative sentinels
+        for (int turn = 0; turn < 20; ++turn) {
+            std::vector<int32_t> u;
+            for (int j = 0; j < 24; ++j) u.push_back(100 + ((turn * 7 + j) % 30));
+            d.sync_context(u.data(), u.size());
+        }
+        const std::vector<int32_t> probe = {500, 501, 502, 503, 504, 505, 500, 501, 502};
+        d.sync_context(probe.data(), probe.size());
+        const int n3 = d.propose(3, out);
+        check(n3 == 3 && out[0] == 503 && out[1] == 504 && out[2] == 505, "pool works after compaction");
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace

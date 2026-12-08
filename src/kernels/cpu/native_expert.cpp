@@ -102,12 +102,20 @@ bool iq256_supported(int type) noexcept {
 
 bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
 
-bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
+bool native_fmt(int g_type, int u_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
-    const ggml_type_traits_cpu* tg = traits(gu_type);
+    const ggml_type_traits_cpu* tg = traits(g_type);
+    const ggml_type_traits_cpu* tu = traits(u_type);
     const ggml_type_traits_cpu* td = traits(d_type);
-    if (tg == nullptr || tg->vec_dot == nullptr || td == nullptr || td->vec_dot == nullptr) {
-        err = "native experts: ggml-cpu has no dot product for type " + std::to_string(tg && tg->vec_dot ? d_type : gu_type);
+    if (tg == nullptr || tg->vec_dot == nullptr || tu == nullptr || tu->vec_dot == nullptr ||
+        td == nullptr || td->vec_dot == nullptr) {
+        const int bad = !(tg && tg->vec_dot) ? g_type : !(tu && tu->vec_dot) ? u_type : d_type;
+        err = "native experts: ggml-cpu has no dot product for type " + std::to_string(bad);
+        return false;
+    }
+    if (tg->vec_dot_type != tu->vec_dot_type) {
+        err = "native experts: gate type " + std::to_string(g_type) + " and up type " + std::to_string(u_type) +
+              " need different activation formats";
         return false;
     }
     const ggml_type_traits_cpu* ag = traits(tg->vec_dot_type);
@@ -116,29 +124,37 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         err = "native experts: ggml-cpu cannot quantize an activation for this layer";
         return false;
     }
-    if (n_embd % ggml_blck_size((ggml_type) gu_type) || n_ff % ggml_blck_size((ggml_type) d_type) ||
+    if (n_embd % ggml_blck_size((ggml_type) g_type) || n_embd % ggml_blck_size((ggml_type) u_type) ||
+        n_ff % ggml_blck_size((ggml_type) d_type) ||
         n_embd % ggml_blck_size(tg->vec_dot_type) || n_ff % ggml_blck_size(td->vec_dot_type)) {
         err = "native experts: expert geometry is not whole blocks";
         return false;
     }
-    f.gu_type = gu_type;
+    f.gu_type = g_type;
+    f.u_type = u_type;
     f.d_type = d_type;
     f.gu_act = (int) tg->vec_dot_type;
     f.d_act = (int) td->vec_dot_type;
     f.n_embd = n_embd;
     f.n_ff = n_ff;
-    f.gu_row = ggml_row_size((ggml_type) gu_type, n_embd);
+    f.gu_row = ggml_row_size((ggml_type) g_type, n_embd);
+    f.u_row = ggml_row_size((ggml_type) u_type, n_embd);
     f.d_row = ggml_row_size((ggml_type) d_type, n_ff);
     f.up_off = f.gu_row * (size_t) n_ff;
-    f.down_off = 2 * f.up_off;
+    f.down_off = f.up_off + f.u_row * (size_t) n_ff;
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
     f.act_bytes = ggml_row_size(tg->vec_dot_type, n_embd);
     f.h_bytes = ggml_row_size(td->vec_dot_type, n_ff);
+    f.post_silu_clamp = false;
     if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
         err = "native experts: activation larger than the pool's buffers";
         return false;
     }
     return true;
+}
+
+bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
+    return native_fmt(gu_type, gu_type, d_type, n_embd, n_ff, f, err);
 }
 
 namespace {
@@ -184,6 +200,16 @@ static bool iq512_rows_ok() {
     return ok;
 }
 
+/// Opt-in STRATA_IQ512_BW_MIN=N (default 1, unchanged): minimum token-group size to prefer the AVX-512 iq512 kernel
+/// over the AVX2 iq256 kernel on any AVX-512 host (changes rounding by group size when set > 1).
+static int iq512_nt_min() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_IQ512_BW_MIN");
+        return e && e[0] ? std::max(1, std::atoi(e)) : 1;
+    }();
+    return v;
+}
+
 bool iq_one_token(int type);
 
 int native_gu_mt_min(int gu_type) {
@@ -218,8 +244,118 @@ bool iq_one_token(int type) {
     return on && (type == 18 || type == 21 || type == 16);
 }
 
+namespace {
+/// Matrix-vector rows for an arbitrary single weight tensor (used for mixed gate/up types or post-SiLU clamped SwiGLU).
+void native_dot_rows(int type, const uint8_t* w, size_t row_bytes, int n_cols, const void* const* act, int nt,
+                     float* const* out, int r0, int r1) {
+    static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
+    static const char* mt_env = std::getenv("STRATA_IQ_MT_MIN");
+    static const int mt_min_all = mt_env ? std::atoi(mt_env) : 2;
+    const int mt_min = mt_env == nullptr && iq_one_token(type) ? 1 : mt_min_all;
+    static const bool q2k_mt = [] {
+        const char* v = std::getenv("STRATA_Q2K_MT");
+        return cpu_avx512bw_ok() && v != nullptr && v[0] == '1';
+    }();
+    if (q2k_mt && type == 10) {
+        q2k512_rows(w, row_bytes, n_cols, act, nt, out, r0, r1);
+        return;
+    }
+    static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
+    if (cpu_avx2_ok() && kq && nt >= 2 && (type == 7 || type == 8 || type == 12)) {
+        kq256_rows(type, w, row_bytes, n_cols, act, nt, out, r0, r1);
+        return;
+    }
+    if (cpu_avx2_ok() && nt >= mt_min && type == 20 && iq4nl_mt) {
+        iq4nl256_down_rows(w, row_bytes, n_cols, act, nt, out, r0, r1);
+        return;
+    }
+    static const bool avx512 = iq512_rows_ok();
+    if (avx512 && nt >= std::max(mt_min, iq512_nt_min()) && iq512_supported(type)) {
+        iq512_rows(type, w, row_bytes, n_cols, act, nt, out, r0, r1);
+        return;
+    }
+    static const bool avx2 = cpu_avx2_ok() && std::getenv("STRATA_NO_IQ256") == nullptr;
+    if (avx2 && nt >= mt_min && iq256_supported(type) && (iq512_supported(type) || !cpu_avx512_ok())) {
+        iq256_rows(type, w, row_bytes, n_cols, act, nt, out, r0, r1);
+        return;
+    }
+    if (mx256_on(type, nt)) {
+        mx_rows(w, row_bytes, n_cols, act, nt, out, r0, r1);
+        return;
+    }
+    static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr;
+    if (avx1 && iq128_down_supported(type)) {
+        iq128_down_rows(type, w, row_bytes, n_cols, act, nt, out, r0, r1);
+        return;
+    }
+    const ggml_vec_dot_t dot = traits(type)->vec_dot;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* wr = w + (size_t) r * row_bytes;
+        for (int t = 0; t < nt; ++t) {
+            float s = 0.f;
+            dot(n_cols, &s, 0, wr, 0, act[t], 0, 1);
+            out[t][r] = s;
+        }
+    }
+}
+
+void native_gu_rows_separate(const NativeFmt& f, const uint8_t* gate, const uint8_t* up, const void* const* act,
+                             int nt, float* const* ff, int r0, int r1) {
+    constexpr int kChunk = 64;
+    constexpr int kT = 8;
+    const int n = (int) f.n_embd;
+    const int ut = f.up_type();
+    const size_t ur = f.up_row();
+    float gbuf[kT][kChunk], ubuf[kT][kChunk];
+    for (int t0 = 0; t0 < nt; t0 += kT) {
+        const int mt = std::min(kT, nt - t0);
+        float* gp[kT];
+        float* up_p[kT];
+        for (int t = 0; t < mt; ++t) {
+            gp[t] = gbuf[t];
+            up_p[t] = ubuf[t];
+        }
+        for (int rc = r0; rc < r1; rc += kChunk) {
+            const int mr = std::min(kChunk, r1 - rc);
+            native_dot_rows(f.gu_type, gate + (size_t) rc * f.gu_row, f.gu_row, n, act + t0, mt, gp, 0, mr);
+            native_dot_rows(ut, up + (size_t) rc * ur, ur, n, act + t0, mt, up_p, 0, mr);
+            for (int t = 0; t < mt; ++t) {
+                float* dst = ff[t0 + t] + rc;
+                if (f.swiglu_limit < 0.0f) {
+                    for (int i = 0; i < mr; ++i) dst[i] = strata::kernels::situ_glu(gbuf[t][i], ubuf[t][i]);
+                } else if (f.swiglu_limit > 0.0f && f.post_silu_clamp) {
+                    const float lim = f.swiglu_limit;
+                    for (int i = 0; i < mr; ++i) {
+                        const float gv = gbuf[t][i];
+                        const float sv = std::min(gv / (1.f + std::exp(-gv)), lim);
+                        const float uv = std::clamp(ubuf[t][i], -lim, lim);
+                        dst[i] = sv * uv;
+                    }
+                } else if (f.swiglu_limit > 0.0f) {
+                    const float lim = f.swiglu_limit;
+                    for (int i = 0; i < mr; ++i) {
+                        const float gv = std::min(gbuf[t][i], lim);
+                        const float uv = std::clamp(ubuf[t][i], -lim, lim);
+                        dst[i] = (gv / (1.f + std::exp(-gv))) * uv;
+                    }
+                } else {
+                    for (int i = 0; i < mr; ++i) {
+                        const float gv = gbuf[t][i];
+                        dst[i] = (gv / (1.f + std::exp(-gv))) * ubuf[t][i];
+                    }
+                }
+            }
+        }
+    }
+}
+}  // namespace
+
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.mixed_gu() || (f.post_silu_clamp && f.swiglu_limit > 0.0f)) {
+        native_gu_rows_separate(f, blob, blob + f.up_off, act, nt, ff, r0, r1);
+        return;
+    }
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
     // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  STRATA_NO_IQ512 drops an AVX-512 CPU to the
@@ -265,7 +401,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // through an empty switch would leave ff unwritten instead of falling back to ggml-cpu.
     static const bool cpu512 = cpu_avx512_ok();
     // moex: both multi-token kernels apply the SwiGLU limit too (GLM's experts clamp at 10, as the scalar path below)
-    if (nt >= mt_min && avx512 && iq512_supported(f.gu_type)) {
+    if (nt >= std::max(mt_min, iq512_nt_min()) && avx512 && iq512_supported(f.gu_type)) {
         iq512_gu_rows_lim(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, f.swiglu_limit);
         return;
     }
@@ -336,7 +472,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     // each row decoded once for all the expert's tokens (#152's rule: groups of mt_min or more)
     // (the gate/up rows' kernel rule: AVX-512 first, then AVX-2 - which an AVX-512 CPU takes only for the formats both have)
     static const bool avx512_d = iq512_rows_ok();
-    if (avx512_d && nt >= mt_min && iq512_supported(f.d_type)) {
+    if (avx512_d && nt >= std::max(mt_min, iq512_nt_min()) && iq512_supported(f.d_type)) {
         iq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
@@ -369,6 +505,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
 
 void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                           float* const* ff, int r0, int r1) {
+    if (f.mixed_gu() || (f.post_silu_clamp && f.swiglu_limit > 0.0f)) {
+        native_gu_rows_separate(f, gate, up, act, nt, ff, r0, r1);
+        return;
+    }
     if (mx256_on(f.gu_type, nt)) {   // moex: MXFP4 in place in a mapping too (bit-exact)
         mx_gu_rows(f, gate, up, act, nt, ff, r0, r1);
         return;

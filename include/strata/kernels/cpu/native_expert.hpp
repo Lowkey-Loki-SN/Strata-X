@@ -22,10 +22,11 @@ inline constexpr size_t kNativeHBytes = 4096;
 
 /// One layer's native expert geometry.
 struct NativeFmt {
-    int gu_type = -1, d_type = -1;      ///< ggml types of gate/up and of down
+    int gu_type = -1, d_type = -1;      ///< ggml types of gate (and up when u_type < 0) and of down
+    int u_type = -1;                    ///< ggml type of up when distinct from gu_type (-1 -> same as gu_type)
     int gu_act = -1, d_act = -1;        ///< their vec_dot_type (the activation formats)
     int64_t n_embd = 0, n_ff = 0;
-    size_t gu_row = 0, d_row = 0;       ///< bytes per weight row
+    size_t gu_row = 0, u_row = 0, d_row = 0;   ///< bytes per weight row (u_row == 0 -> same as gu_row)
     size_t up_off = 0, down_off = 0;    ///< inside the blob
     size_t bytes = 0;                   ///< the whole blob
     size_t act_bytes = 0, h_bytes = 0;  ///< quantized activation sizes (n_embd of gu_act, n_ff of d_act)
@@ -33,12 +34,20 @@ struct NativeFmt {
     /// as ggml's swiglu_clamp.  0 (every upstream pack): silu(g) * u.  Set after native_fmt; a layer with a clamp
     /// takes the AVX-512 multi-token kernel (it applies the clamp) or ggml-cpu's rows (the AVX-2 kernels have none).
     float swiglu_limit = 0.0f;
+    /// moex (BailingMoE3): clamp AFTER silu (`min(silu(g), L) * clamp(u, -L, L)`) rather than before silu.
+    bool post_silu_clamp = false;
+
+    int up_type() const noexcept { return u_type >= 0 ? u_type : gu_type; }
+    size_t up_row() const noexcept { return u_row ? u_row : gu_row; }
+    bool mixed_gu() const noexcept { return u_type >= 0 && u_type != gu_type; }
 };
 
 /// Whether this build has the ggml-cpu path.
 bool native_experts_available() noexcept;
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
+/// Fills `f` when gate and up use distinct ggml types sharing the same vec_dot activation type.
+bool native_fmt(int g_type, int u_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 
 /// x (n_embd floats) -> the gate/up activation (act_bytes).
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);

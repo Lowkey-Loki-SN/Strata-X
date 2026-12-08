@@ -129,6 +129,23 @@ bool native_mmvq_grouped_supported(int ggml_type, int n_in) noexcept;
 void native_mmvq_grouped(int ggml_type, const uint8_t* slot_base, std::size_t slot_bytes, std::size_t w_off,
                          std::size_t w2_off, const int32_t* slot, const void* x_q8_1, int pairs_per_col, float* y,
                          std::size_t y_pair, float* y2, std::size_t y2_pair, int n_in, int n_out, int n_pairs, void* stream);
+/// Opt-in (STRATA_MMVQ_GROUPED_FAST=1): group duplicate resident slots across a multi-token window on the device
+/// (capturable in CUDA graphs; batching an expert's tokens up to 8 at a time follows llama.cpp's MoE MMVQ design)
+/// and run one-warp-per-row slot-coalesced grouped MMVQ so each shared VRAM expert is loaded and dequantized once
+/// per group with zero shared-memory barriers.
+/// Buffer contract: grp_slot >= n_pairs, grp_cnt >= n_pairs, grp_pairs >= 8 * n_pairs, max_groups = n_pairs (callers
+/// should fall back to native_mmvq_grouped when n_pairs > 128).
+/// Rounding: bitwise equal to native_mmvq_grouped on IQ formats (routed to iq_mmvq_grouped_coalesced); on K/Q/FP4
+/// formats, one warp per row accumulates in a different order than the 4-warp grouped kernel whenever a row exceeds
+/// one pass (n_in > 2048 for Q4_0/Q5_0/IQ4_NL/MXFP4/Q2_K..Q5_K, > 1024 for Q8_0/Q6_K, > 4096 for IQ4_XS/NVFP4/Q2_0).
+bool native_mmvq_grouped_coalesced_built() noexcept;
+void native_mmvq_coalesce_slots(const int32_t* slot, int n_pairs, int32_t* grp_slot, int32_t* grp_cnt,
+                                int32_t* grp_pairs, void* stream);
+void native_mmvq_grouped_coalesced(int ggml_type, const uint8_t* slot_base, std::size_t slot_bytes, std::size_t w_off,
+                                   std::size_t w2_off, const int32_t* grp_slot, const int32_t* grp_cnt,
+                                   const int32_t* grp_pairs, const void* x_q8_1, int pairs_per_col, float* y,
+                                   std::size_t y_pair, float* y2, std::size_t y2_pair, int n_in, int n_out,
+                                   int max_groups, void* stream);
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);
 /// moex: MXFP4 (ggml's block_mxfp4) - the same contract as native_iq4_nl_mmvq.

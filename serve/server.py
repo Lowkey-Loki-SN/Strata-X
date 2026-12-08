@@ -2458,6 +2458,9 @@ def start_vision(cfg: dict, log=None, env: dict | None = None, lazy: bool = Fals
     try:
         if cfg.get("gpu") and getattr(family, "vision_engine", False):
             return EngineVision(cfg, log=log, env=env, lazy=lazy, early=early, family=family), None
+        if not cfg.get("exe") and getattr(family, "vision_engine", False):
+            suffix = "" if getattr(family, "key", "") == "inkling2" else ' (or configure "exe" for a subprocess encoder)'
+            raise RuntimeError(f'in-engine vision requires "gpu": true{suffix}')
         return Vision(cfg, log=log, env=env, lazy=lazy, early=early), None
     except (OSError, RuntimeError) as e:
         if not getattr(family, "vision_optional", False):
@@ -2855,10 +2858,10 @@ class EngineVision(Vision):
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False, early: bool = False, family=None):
         from serve import vision_dsv41_plan as plan
-        # moex: Hy4-flash's pictures - planned and patched by serve/vision_hy4_plan.py (no torch: its resize is torch's, byte
-        # for byte), the engine reading the mmproj GGUF itself (no manifest); the vision block's "model" is the release's
-        # processor_config.json
+        # moex: Hy4-flash / Inkling 2 pictures - planned and patched without torch, the engine reading the mmproj GGUF
+        # directly (no manifest); the vision block's "model" is the release's processor_config.json
         self.hy = getattr(family, "key", None) == "hy4"
+        self.ik = getattr(family, "key", None) == "inkling2"
         self.dir = self.work_dir()
         self.cfg = dict(cfg)
         self.spawn = ([], log, env)
@@ -2871,9 +2874,12 @@ class EngineVision(Vision):
         self.engine = None
         self.ensure = None
         try:
-            if self.hy:
-                from serve import vision_hy4_plan as hplan
-                self.limits = hplan.processor_limits(cfg.get("model"))
+            if self.hy or self.ik:
+                if self.ik:
+                    from serve import vision_inkling2_plan as vplan
+                else:
+                    from serve import vision_hy4_plan as vplan
+                self.limits = vplan.processor_limits(cfg.get("model"))
                 self.max_n = int(cfg.get("max_tokens") or 0)
                 self.manifest = Path(os.path.abspath(cfg["mmproj"]))
                 with open(self.manifest, "rb") as f:
@@ -2947,7 +2953,10 @@ class EngineVision(Vision):
                     continue
                 try:
                     data = self.normalize(raw)
-                    if self.hy:
+                    if self.ik:
+                        from serve import vision_inkling2_plan as iplan
+                        patches, vh, vw = iplan.patches_of(data, self.limits, self.max_n)
+                    elif self.hy:
                         from serve import vision_hy4_plan as hplan
                         patches, vh, vw = hplan.patches_of(data, self.limits, self.max_n)
                     else:
@@ -2964,7 +2973,9 @@ class EngineVision(Vision):
                     out.append(err)
                     continue
                 svp = self.dir / f"{key}.svp"
-                if self.hy:
+                if self.ik:
+                    iplan.write_patches(svp, patches, vh, vw)
+                elif self.hy:
                     hplan.write_patches(svp, patches, vh, vw)
                 else:
                     plan.write_patches(svp, patches, vh, vw, lh, lw)
@@ -5096,7 +5107,7 @@ class Service:
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
-                                    elif parser.state == "content" and not parser.buf and not detok.pending():
+                                    elif parser.state == "content" and getattr(parser, "can_open_call", True) and not parser.buf and not detok.pending():
                                         opens = True
                                         break
                         except EngineNonFinite:

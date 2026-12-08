@@ -1,5 +1,6 @@
-// src/x/dsv41_policy_test.cpp - Unit tests for DeepSeek-V4.1 cache and spec filter policies (no GPU).
+// src/x/dsv41_policy_test.cpp - Unit tests for DeepSeek-V4.1 / shared SSD-tier cache, spec filter, and root-turn policies (no GPU).
 #include "dsv41_policy.hpp"
+#include "../../moex/tools/dsv41/drive_guard.hpp"
 
 #include <cstdio>
 #include <vector>
@@ -79,9 +80,157 @@ static void test_long_below() {
     check(long_below_skip(5, false, 35, -1), "long_below: without prefer_ge, all layers >= long_below are protected");
 }
 
+static void test_ssd_env() {
+    unsetenv("STRATA_SSD_TEST_FLAG");
+    unsetenv("STRATA_DSV41_TEST_FLAG");
+    check(ssd_env("TEST_FLAG") == nullptr, "ssd_env: unset returns nullptr");
+    check(!ssd_env_flag("TEST_FLAG", false) && ssd_env_flag("TEST_FLAG", true), "ssd_env_flag: unset uses default");
+
+    setenv("STRATA_DSV41_TEST_FLAG", "1", 1);
+    check(ssd_env("TEST_FLAG") && std::string(ssd_env("TEST_FLAG")) == "1", "ssd_env: falls back to STRATA_DSV41_*");
+    check(ssd_env_flag("TEST_FLAG", false), "ssd_env_flag: reads fallback 1");
+
+    setenv("STRATA_SSD_TEST_FLAG", "0", 1);
+    check(ssd_env("TEST_FLAG") && std::string(ssd_env("TEST_FLAG")) == "0", "ssd_env: STRATA_SSD_* wins over STRATA_DSV41_*");
+    check(!ssd_env_flag("TEST_FLAG", true), "ssd_env_flag: reads primary 0 over fallback 1");
+
+    unsetenv("STRATA_SSD_TEST_FLAG");
+    unsetenv("STRATA_DSV41_TEST_FLAG");
+}
+
+static void test_guard_floor_env() {
+    unsetenv("STRATA_SSD_GUARD_FLOOR");
+    unsetenv("STRATA_DSV41_GUARD_FLOOR");
+    check(dsv41::DriveGuard::read_slow_level() == 0, "guard_floor: unset defaults to 0");
+
+    setenv("STRATA_DSV41_GUARD_FLOOR", "2", 1);
+    check(dsv41::DriveGuard::read_slow_level() == 2, "guard_floor: falls back to STRATA_DSV41_GUARD_FLOOR");
+
+    setenv("STRATA_SSD_GUARD_FLOOR", "3", 1);
+    check(dsv41::DriveGuard::read_slow_level() == 3, "guard_floor: STRATA_SSD_GUARD_FLOOR wins over fallback");
+
+    setenv("STRATA_SSD_GUARD_FLOOR", "99", 1);
+    check(dsv41::DriveGuard::read_slow_level() == dsv41::DriveGuard::kTop - 1,
+          "guard_floor: clamps high value to kTop - 1");
+
+    setenv("STRATA_SSD_GUARD_FLOOR", "", 1);
+    check(dsv41::DriveGuard::read_slow_level() == 2, "guard_floor: empty primary falls back to STRATA_DSV41_GUARD_FLOOR");
+
+    unsetenv("STRATA_SSD_GUARD_FLOOR");
+    unsetenv("STRATA_DSV41_GUARD_FLOOR");
+}
+
+static void test_root_at_system() {
+    const std::vector<int32_t> tt = {200000, 200001, 200002, 200003};   // user, model, system, tool
+    auto mk = [](int64_t len, std::initializer_list<std::pair<int64_t, int32_t>> marks) {
+        std::vector<int32_t> p((size_t) len, 42);
+        for (auto [idx, tok] : marks) p[(size_t) idx] = tok;
+        return p;
+    };
+
+    // Inkling 2: no tools, no system message -> 1 leading system turn (effort at 0), user at 11, long user -> model at 2500, user at 3000.
+    // Must REJECT root at 2500 even though 2500 == first_turns[1].
+    {
+        auto p = mk(3100, {{0, 200002}, {11, 200000}, {2500, 200001}, {3000, 200000}});
+        auto b = scan_root_turn_bounds(p, tt, 2048, true);
+        check(b.sys_end == 11 && b.first_after_root == 2500 && !root_at_system_allows(b),
+              "root_at_system (inkling2): 1-turn system preamble rejects long first user turn");
+    }
+
+    // Inkling 2: tools + system + effort (3 leading system turns) crossing ck_root at user turn (2060) -> ALLOW.
+    {
+        auto p = mk(3100, {{0, 200002}, {800, 200002}, {2040, 200002}, {2060, 200000}, {2600, 200001}});
+        auto b = scan_root_turn_bounds(p, tt, 2048, true);
+        check(b.sys_end == 2060 && b.first_after_root == 2060 && root_at_system_allows(b),
+              "root_at_system (inkling2): 3-turn system preamble allows root at user turn");
+    }
+
+    // Inkling 2: tools + system + developer + effort (4 leading system turns) crossing ck_root at user turn (2100) -> ALLOW.
+    {
+        auto p = mk(3100, {{0, 200002}, {600, 200002}, {1200, 200002}, {2040, 200002}, {2100, 200000}, {2600, 200001}});
+        auto b = scan_root_turn_bounds(p, tt, 2048, true);
+        check(b.sys_end == 2100 && b.first_after_root == 2100 && root_at_system_allows(b),
+              "root_at_system (inkling2): 4-turn system preamble allows root at user turn");
+    }
+
+    // Inkling 2: 3-turn system preamble ends before ck_root, first turn after ck_root is model (2600 != last_turn 3000) -> REJECT.
+    {
+        auto p = mk(3100, {{0, 200002}, {500, 200002}, {1000, 200002}, {1020, 200000}, {2600, 200001}, {3000, 200000}});
+        auto b = scan_root_turn_bounds(p, tt, 2048, true);
+        check(b.sys_end == 1020 && b.first_after_root == 2600 && !root_at_system_allows(b),
+              "root_at_system (inkling2): rejects mid-conversation turn past 3-turn preamble");
+    }
+
+    // Inkling 2: single-turn prompt where first_after_root == last_turn -> ALLOW (read is cut there anyway).
+    {
+        auto p = mk(2600, {{0, 200002}, {11, 200000}, {2500, 200001}});
+        auto b = scan_root_turn_bounds(p, tt, 2048, true);
+        check(b.first_after_root == b.last_turn && root_at_system_allows(b),
+              "root_at_system (inkling2): allows root when first_after_root == last_turn");
+    }
+
+    // Non-Inkling2 (multi_sys_preamble=false): preserves legacy 2-turn rule (first_turns[1] allowed, 3rd turn rejected).
+    {
+        auto p = mk(3100, {{0, 200002}, {11, 200000}, {2500, 200001}, {3000, 200000}});
+        auto b = scan_root_turn_bounds(p, tt, 2048, false);
+        check(b.sys_end == -1 && root_at_system_allows(b),
+              "root_at_system (non-inkling2): preserves first_turns[1] acceptance");
+        auto p3 = mk(3100, {{0, 200002}, {11, 200000}, {500, 200001}, {2500, 200000}, {3000, 200001}});
+        auto b3 = scan_root_turn_bounds(p3, tt, 2048, false);
+        check(!root_at_system_allows(b3), "root_at_system (non-inkling2): rejects 3rd turn != last_turn");
+    }
+}
+
+static void test_dspark_early_stop() {
+    // Affine verify + draft cost: c(T) + d = 40 + 12*(T - 1) + 8 = 48 + 12*(T - 1) ms, lam = 0.025 tok/ms
+    // Marginal cost per extra draft = 0.025 * 12 = 0.30 tokens.
+    auto cost = [](int T) { return 48.0 + 12.0 * (double) (T - 1); };
+    const double lam = 0.025;
+    // Case 1: step 0 has q=0.20 < 0.30 -> even with q=1.0 for steps 1..6, no k can beat bn=0
+    {
+        const double best = 1.0 - lam * cost(1);
+        const double P = 0.20, E = 1.20;
+        check(dspark_markov_can_stop(0, 7, P, E, best, 0, lam, false, cost),
+              "dspark_early: stops at i=0 when P=0.20 < marginal cost 0.30");
+        check(dspark_markov_can_stop(0, 7, P, E, best, 0, lam, true, cost),
+              "dspark_early: explore_next=true still stops at i=0 when bn=0 (step 0 already covers bn+1=1)");
+    }
+    // Case 2: step 0 has q=0.90 > 0.30 -> bn=1, can still improve on step 1
+    {
+        const double P = 0.90, E = 1.90, best = E - lam * cost(2);
+        check(!dspark_markov_can_stop(0, 7, P, E, best, 1, lam, false, cost),
+              "dspark_early: continues at i=0 when P=0.90 > marginal cost 0.30");
+    }
+    // Case 3: step 0 q=0.90 (bn=1), step 1 q=0.25 -> P=0.225 < 0.30 -> stops at i=1
+    {
+        const double best = 1.90 - lam * cost(2);
+        const double P = 0.225, E = 2.125;
+        check(dspark_markov_can_stop(1, 7, P, E, best, 1, lam, false, cost),
+              "dspark_early: stops at i=1 when cumulative P=0.225 < 0.30");
+        check(dspark_markov_can_stop(1, 7, P, E, best, 1, lam, true, cost),
+              "dspark_early: stops at i=1 with explore_next=true since i+1=2 > bn=1");
+    }
+    // Case 4: step 0 q=0.90, step 1 q=0.35 -> P=0.315 > 0.30 (bn=2), step 2 q=0.90 -> wait: what if bn=i+1 and P=0.29 < 0.30?
+    // Simulate step 0 q=0.90 (v1 = 1.90 - 0.025*60 = 0.40, bn=1), step 1 q=0.34 (P=0.306 > 0.30, bn=2),
+    // with non-linear cost where step 2 costs more (say 0.35), so can_beat=false at i=1, bn=2:
+    // explore_next=true must NOT stop at i=1 because i+1 == bn == 2 needs step 2 for exploration!
+    {
+        auto steep = [](int T) { return T <= 3 ? (48.0 + 12.0 * (T - 1)) : (48.0 + 12.0 * 2 + 20.0 * (T - 3)); };
+        const double P = 0.306, E = 1.0 + 0.90 + 0.306, best = E - lam * steep(3);
+        check(dspark_markov_can_stop(1, 7, P, E, best, 2, lam, false, steep),
+              "dspark_early: stops at i=1 when steep future cost cannot be beaten");
+        check(!dspark_markov_can_stop(1, 7, P, E, best, 2, lam, true, steep),
+              "dspark_early: explore_next=true keeps going when i+1 == bn (needs bn+1 draft)");
+    }
+}
+
 int main() {
     test_spec_filter();
     test_long_below();
+    test_ssd_env();
+    test_guard_floor_env();
+    test_root_at_system();
+    test_dspark_early_stop();
     std::printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

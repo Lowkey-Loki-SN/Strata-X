@@ -2459,6 +2459,293 @@ static bool fp8_warp_on() {   // STRATA_X_FP8_WARP=0: the row kernels for every 
     return on;
 }
 
+/// Opt-in SM 8.0+ Tensor-Core MMA FP8 GEMV for multi-token verify windows (T = 2..8):
+///   STRATA_X_FP8_MMA=1 -> TF32 m16n8k8 (exact E4M3 weights, 10-bit mantissa activations, full FP32 exponent, FP32 acc)
+///   STRATA_X_FP8_MMA=2 -> BF16 m16n8k16 (exact E4M3 weights, 7-bit mantissa activations, full FP32 exponent, FP32 acc)
+#if !defined(__HIPCC__)
+__device__ __forceinline__ uint32_t fp8_cvt_tf32(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(v));
+    return r;
+#else
+    return __float_as_uint(v);
+#endif
+}
+
+__device__ __forceinline__ float e4m3_sa_inline(uint32_t q, uint32_t sa) {
+    const uint32_t em = q & 0x7Fu;
+    uint32_t b = (em << 20) + sa;
+    if (em < 8u) b = __float_as_uint((float) em * __uint_as_float(sa - (2u << 23)));
+    return __uint_as_float(b | ((q & 0x80u) << 24));
+}
+
+__device__ __forceinline__ uint32_t fp8_decode_tf32(uint32_t q, uint32_t sa, bool marked) {
+    if (__builtin_expect(marked, 0)) return fp8_cvt_tf32(e4m3_sa_inline(q, sa));
+    return q * 0x100000u + sa + (q & 0x80u) * 0xF00000u;   // exact: low 20 bits are zero
+}
+
+__device__ __forceinline__ uint32_t fp8_pack_bf16x2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t r;
+    asm("{ cvt.rn.bf16x2.f32 %0, %2, %1;}\n" : "=r"(r) : "f"(lo), "f"(hi));
+    return r;
+#else
+    auto cvt = [](float v) -> uint32_t {
+        uint32_t u = __float_as_uint(v);
+        if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return (u >> 16) | 0x0040u;
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return u >> 16;
+    };
+    return cvt(lo) | (cvt(hi) << 16);
+#endif
+}
+
+__device__ __forceinline__ uint32_t fp8_decode_bf16_pair(uint32_t q0, uint32_t q1, uint32_t sa, bool marked) {
+    if (__builtin_expect(marked, 0)) {
+        return fp8_pack_bf16x2(e4m3_sa_inline(q0, sa), e4m3_sa_inline(q1, sa));
+    }
+    const uint32_t b0 = (q0 * 0x100000u + sa + (q0 & 0x80u) * 0xF00000u) >> 16;
+    const uint32_t b1 = (q1 * 0x100000u + sa + (q1 & 0x80u) * 0xF00000u) >> 16;
+    return b0 | (b1 << 16);
+}
+
+template <int NW, int MT>
+__global__ void __launch_bounds__(NW * 32)
+gemv_fp8_mma_tf32_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+                         const float* __restrict__ x, float* __restrict__ y, int n_in, int n_out, int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (gridDim.y > 1) {
+        const size_t h = blockIdx.y;
+        W += h * (size_t) n_out * n_in;
+        S += h * ((size_t) n_out * n_in >> 5);
+        x += h * (size_t) T * n_in;
+        y += h * (size_t) T * n_out;
+    }
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    const int row0 = (int) blockIdx.x * (16 * MT);
+    const int nb = n_in >> 5;
+    const bool bok = gid < T;
+    const float* xb = x + (size_t) (bok ? gid : 0) * n_in;
+    float acc[MT][4];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.0f;
+
+    const uint8_t* wra[MT];
+    const uint8_t* wrb[MT];
+    const uint8_t* sra[MT];
+    const uint8_t* srb[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        const int ra = row0 + t * 16 + gid;
+        const int rb = ra + 8;
+        const int ra_s = ra < n_out ? ra : 0;
+        const int rb_s = rb < n_out ? rb : 0;
+        wra[t] = W + (size_t) ra_s * n_in;
+        wrb[t] = W + (size_t) rb_s * n_in;
+        sra[t] = S + (size_t) ra_s * nb;
+        srb[t] = S + (size_t) rb_s * nb;
+    }
+
+    for (int kb = warp; kb < nb; kb += NW) {
+        uint32_t bx0[4], bx1[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            bx0[s] = bok ? fp8_cvt_tf32(__ldg(xb + (size_t) kb * 32 + s * 8 + tig)) : 0u;
+            bx1[s] = bok ? fp8_cvt_tf32(__ldg(xb + (size_t) kb * 32 + s * 8 + 4 + tig)) : 0u;
+        }
+        uint2 qa[MT], qb[MT];
+        uint32_t sba[MT], sbb[MT];
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            qa[t] = __ldg(reinterpret_cast<const uint2*>(wra[t] + (size_t) kb * 32 + tig * 8));
+            qb[t] = __ldg(reinterpret_cast<const uint2*>(wrb[t] + (size_t) kb * 32 + tig * 8));
+            sba[t] = __ldg(sra[t] + kb);
+            sbb[t] = __ldg(srb[t] + kb);
+        }
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            const uint32_t sa_a = ((sba[t] & kFp8ScaleMask) - 7u) << 23;
+            const uint32_t sa_b = ((sbb[t] & kFp8ScaleMask) - 7u) << 23;
+            const bool mark_a = (sba[t] & 0x80u) != 0u;
+            const bool mark_b = (sbb[t] & 0x80u) != 0u;
+            const uint32_t sh = (uint32_t) (tig * 8);
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int src = (gid << 2) | s;
+                const uint32_t pax = __shfl_sync(0xffffffffu, qa[t].x, src);
+                const uint32_t pay = __shfl_sync(0xffffffffu, qa[t].y, src);
+                const uint32_t pbx = __shfl_sync(0xffffffffu, qb[t].x, src);
+                const uint32_t pby = __shfl_sync(0xffffffffu, qb[t].y, src);
+                const uint32_t a0 = fp8_decode_tf32((pax >> sh) & 0xFFu, sa_a, mark_a);
+                const uint32_t a1 = fp8_decode_tf32((pbx >> sh) & 0xFFu, sa_b, mark_b);
+                const uint32_t a2 = fp8_decode_tf32((pay >> sh) & 0xFFu, sa_a, mark_a);
+                const uint32_t a3 = fp8_decode_tf32((pby >> sh) & 0xFFu, sa_b, mark_b);
+                asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                             : "+f"(acc[t][0]), "+f"(acc[t][1]), "+f"(acc[t][2]), "+f"(acc[t][3])
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bx0[s]), "r"(bx1[s]));
+            }
+        }
+    }
+    if constexpr (NW > 1) {
+        __shared__ float red[NW > 1 ? NW - 1 : 1][32][MT * 4];
+        if (warp > 0) {
+#pragma unroll
+            for (int t = 0; t < MT; ++t)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) red[warp - 1][lane][t * 4 + i] = acc[t][i];
+        }
+        __syncthreads();
+        if (warp > 0) return;
+#pragma unroll
+        for (int v = 0; v < NW - 1; ++v)
+#pragma unroll
+            for (int t = 0; t < MT; ++t)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc[t][i] += red[v][lane][t * 4 + i];
+    }
+    const int c0 = 2 * tig, c1 = 2 * tig + 1;
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        const int ra = row0 + t * 16 + gid, rb = ra + 8;
+        if (c0 < T) {
+            if (ra < n_out) y[(size_t) c0 * n_out + ra] = acc[t][0];
+            if (rb < n_out) y[(size_t) c0 * n_out + rb] = acc[t][2];
+        }
+        if (c1 < T) {
+            if (ra < n_out) y[(size_t) c1 * n_out + ra] = acc[t][1];
+            if (rb < n_out) y[(size_t) c1 * n_out + rb] = acc[t][3];
+        }
+    }
+#else
+    __trap();
+#endif
+}
+
+template <int NW, int MT>
+__global__ void __launch_bounds__(NW * 32)
+gemv_fp8_mma_bf16_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+                         const float* __restrict__ x, float* __restrict__ y, int n_in, int n_out, int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (gridDim.y > 1) {
+        const size_t h = blockIdx.y;
+        W += h * (size_t) n_out * n_in;
+        S += h * ((size_t) n_out * n_in >> 5);
+        x += h * (size_t) T * n_in;
+        y += h * (size_t) T * n_out;
+    }
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    const int row0 = (int) blockIdx.x * (16 * MT);
+    const int nb = n_in >> 5;
+    const bool bok = gid < T;
+    const float* xb = x + (size_t) (bok ? gid : 0) * n_in;
+    float acc[MT][4];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.0f;
+
+    const uint8_t* wra[MT];
+    const uint8_t* wrb[MT];
+    const uint8_t* sra[MT];
+    const uint8_t* srb[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        const int ra = row0 + t * 16 + gid;
+        const int rb = ra + 8;
+        const int ra_s = ra < n_out ? ra : 0;
+        const int rb_s = rb < n_out ? rb : 0;
+        wra[t] = W + (size_t) ra_s * n_in;
+        wrb[t] = W + (size_t) rb_s * n_in;
+        sra[t] = S + (size_t) ra_s * nb;
+        srb[t] = S + (size_t) rb_s * nb;
+    }
+
+    for (int kb = warp; kb < nb; kb += NW) {
+        uint32_t bx0[2], bx1[2];
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            if (bok) {
+                const float* xp0 = xb + (size_t) kb * 32 + s * 16 + 2 * tig;
+                const float2 v0 = __ldg(reinterpret_cast<const float2*>(xp0));
+                const float2 v1 = __ldg(reinterpret_cast<const float2*>(xp0 + 8));
+                bx0[s] = fp8_pack_bf16x2(v0.x, v0.y);
+                bx1[s] = fp8_pack_bf16x2(v1.x, v1.y);
+            } else {
+                bx0[s] = 0u;
+                bx1[s] = 0u;
+            }
+        }
+        uint32_t sba[MT], sbb[MT];
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            sba[t] = __ldg(sra[t] + kb);
+            sbb[t] = __ldg(srb[t] + kb);
+        }
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            const uint32_t sa_a = ((sba[t] & kFp8ScaleMask) - 7u) << 23;
+            const uint32_t sa_b = ((sbb[t] & kFp8ScaleMask) - 7u) << 23;
+            const bool mark_a = (sba[t] & 0x80u) != 0u;
+            const bool mark_b = (sbb[t] & 0x80u) != 0u;
+            const uint8_t* wpa = wra[t] + (size_t) kb * 32 + 2 * tig;
+            const uint8_t* wpb = wrb[t] + (size_t) kb * 32 + 2 * tig;
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const uint32_t wa0 = __ldg(reinterpret_cast<const uint16_t*>(wpa + s * 16));
+                const uint32_t wa1 = __ldg(reinterpret_cast<const uint16_t*>(wpa + s * 16 + 8));
+                const uint32_t wb0 = __ldg(reinterpret_cast<const uint16_t*>(wpb + s * 16));
+                const uint32_t wb1 = __ldg(reinterpret_cast<const uint16_t*>(wpb + s * 16 + 8));
+                const uint32_t a0 = fp8_decode_bf16_pair(wa0 & 0xFFu, wa0 >> 8, sa_a, mark_a);
+                const uint32_t a1 = fp8_decode_bf16_pair(wb0 & 0xFFu, wb0 >> 8, sa_b, mark_b);
+                const uint32_t a2 = fp8_decode_bf16_pair(wa1 & 0xFFu, wa1 >> 8, sa_a, mark_a);
+                const uint32_t a3 = fp8_decode_bf16_pair(wb1 & 0xFFu, wb1 >> 8, sa_b, mark_b);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                             : "+f"(acc[t][0]), "+f"(acc[t][1]), "+f"(acc[t][2]), "+f"(acc[t][3])
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bx0[s]), "r"(bx1[s]));
+            }
+        }
+    }
+    if constexpr (NW > 1) {
+        __shared__ float red[NW > 1 ? NW - 1 : 1][32][MT * 4];
+        if (warp > 0) {
+#pragma unroll
+            for (int t = 0; t < MT; ++t)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) red[warp - 1][lane][t * 4 + i] = acc[t][i];
+        }
+        __syncthreads();
+        if (warp > 0) return;
+#pragma unroll
+        for (int v = 0; v < NW - 1; ++v)
+#pragma unroll
+            for (int t = 0; t < MT; ++t)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc[t][i] += red[v][lane][t * 4 + i];
+    }
+    const int c0 = 2 * tig, c1 = 2 * tig + 1;
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        const int ra = row0 + t * 16 + gid, rb = ra + 8;
+        if (c0 < T) {
+            if (ra < n_out) y[(size_t) c0 * n_out + ra] = acc[t][0];
+            if (rb < n_out) y[(size_t) c0 * n_out + rb] = acc[t][2];
+        }
+        if (c1 < T) {
+            if (ra < n_out) y[(size_t) c1 * n_out + ra] = acc[t][1];
+            if (rb < n_out) y[(size_t) c1 * n_out + rb] = acc[t][3];
+        }
+    }
+#else
+    __trap();
+#endif
+}
+#endif  // !__HIPCC__
+
 /// gemv_bf16_w1_pre_kernel with FP8 weights (T 1, n_in <= 256 PT): the row into shared memory by 16-byte loads while the inputs
 /// load, then each thread's PT values widened and multiplied in gemv_bf16_w1_pre_kernel's order - the same bits
 template <int PT>
@@ -3563,7 +3850,8 @@ void gemv_bf16_w(const uint16_t* W, const float* x, float* y, int n_in, int n_ou
         return;
     }
     static const bool spec_opt = [] {
-        const char* e = std::getenv("STRATA_DSV41_SPEC_OPT");
+        const char* e = std::getenv("STRATA_SSD_SPEC_OPT");
+        if (!e || !e[0]) e = std::getenv("STRATA_DSV41_SPEC_OPT");
         return e && e[0] == '1';
     }();
     if (pre && spec_opt && T >= 2 && T <= 8 && n_in <= 256 * 20) {
@@ -3616,6 +3904,66 @@ static int fp8_rows(int n_in) {
     return e >= 0 ? e : (n_in >= 8192 ? 8 : 4);
 }
 
+static int fp8_mma_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("STRATA_X_FP8_MMA");
+        if (!e || !*e) e = std::getenv("STRATA_SSD_FP8_MMA");
+        if (!e || !*e) e = std::getenv("STRATA_DSV41_FP8_MMA");
+        if (!e || !*e) return 0;
+        const int v = std::atoi(e);
+        return (v == 1 || v == 2) ? v : 0;
+    }();
+    return mode;
+}
+
+static bool fp8_mma_launch(const uint8_t* W, const uint8_t* S, const float* x, float* y, int n_in, int n_out, int T,
+                           int H, void* stream) {
+#if defined(__HIPCC__)
+    (void) W; (void) S; (void) x; (void) y; (void) n_in; (void) n_out; (void) T; (void) H; (void) stream;
+    return false;
+#else
+    const int mode = fp8_mma_mode();
+    if (mode == 0 || T < 2 || T > 8 || H < 1 || n_in <= 0 || (n_in & 31) != 0 || n_out <= 0) return false;
+    if (H == 1) {
+        if (T <= 3) return false;
+        if (T == 4 && !(n_in >= 4096 && n_out >= 2048) && !(mode == 2 && n_out >= 8192)) return false;
+    }
+    if (mode == 2 && (reinterpret_cast<uintptr_t>(x) & 7) != 0) return false;
+    static int cc[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (cc[dev] == 0) cudaDeviceGetAttribute(&cc[dev], cudaDevAttrComputeCapabilityMajor, dev);
+    if (cc[dev] < 8) return false;
+    const int eff_out = n_out * H;
+    if (mode == 2) {
+        if (eff_out >= 4096 && n_out >= 32) {
+            const dim3 g((unsigned) ((n_out + 31) / 32), (unsigned) H);
+            gemv_fp8_mma_bf16_kernel<2, 2><<<g, 64, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T);
+        } else if (n_in >= 4096 || (eff_out < 1024 && n_in >= 2048)) {
+            const dim3 g((unsigned) ((n_out + 15) / 16), (unsigned) H);
+            gemv_fp8_mma_bf16_kernel<8, 1><<<g, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T);
+        } else {
+            const dim3 g((unsigned) ((n_out + 15) / 16), (unsigned) H);
+            gemv_fp8_mma_bf16_kernel<4, 1><<<g, 128, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T);
+        }
+        check_launch("gemv_fp8_mma (bf16)");
+    } else {
+        if (eff_out >= 4096 && n_out >= 32) {
+            const dim3 g((unsigned) ((n_out + 31) / 32), (unsigned) H);
+            gemv_fp8_mma_tf32_kernel<2, 2><<<g, 64, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T);
+        } else if (n_in >= 4096 || (eff_out < 1024 && n_in >= 2048)) {
+            const dim3 g((unsigned) ((n_out + 15) / 16), (unsigned) H);
+            gemv_fp8_mma_tf32_kernel<8, 1><<<g, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T);
+        } else {
+            const dim3 g((unsigned) ((n_out + 15) / 16), (unsigned) H);
+            gemv_fp8_mma_tf32_kernel<4, 1><<<g, 128, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T);
+        }
+        check_launch("gemv_fp8_mma (tf32)");
+    }
+    return true;
+#endif
+}
+
 /// moex (DSV41_BACKLOG #138, DSV41_PLAN §75): H groups in ONE launch (grid.y = the group), each with its own weights, input
 /// and output - gemv_fp8_rows_kernel's rows, products and sums, so bitwise the H separate calls (the Q8_0 path's WOA_BATCH:
 /// eight launches of 8.5 us were 68 us of a decode layer, §34).  Used by Stage::heads_mm for DeepSeek-V4.1's wo_a.
@@ -3631,6 +3979,7 @@ __global__ void __launch_bounds__(256) gemv_fp8_heads_kernel(const uint8_t* __re
 void gemv_fp8_heads(const uint8_t* W, const uint8_t* S, const float* x, float* y, int n_in, int n_out, int T, int H,
                     void* stream) {
     if (T < 1 || T > 8 || n_in % 32 || (reinterpret_cast<uintptr_t>(W) & 15)) throw std::runtime_error("gemv_fp8_heads: T 1..8, n_in a multiple of 32, W 16-byte aligned");
+    if (fp8_rows_env() < 0 && fp8_mma_launch(W, S, x, y, n_in, n_out, T, H, stream)) return;
     if (fp8_rows_env() == 1) {   // (the A/B's one-row arm: the groups one after the other, as before)
         for (int h = 0; h < H; ++h)
             gemv_fp8_w(W + (size_t) h * n_out * n_in, S + ((size_t) h * n_out * n_in >> 5), x + (size_t) h * T * n_in,
@@ -3664,6 +4013,7 @@ void gemv_fp8_heads(const uint8_t* W, const uint8_t* S, const float* x, float* y
 
 void gemv_fp8_w(const uint8_t* W, const uint8_t* S, const float* x, float* y, int n_in, int n_out, int T, void* stream) {
     if (T < 1 || n_in % 32 || (reinterpret_cast<uintptr_t>(W) & 15)) throw std::runtime_error("gemv_fp8_w: T >= 1, n_in a multiple of 32, W 16-byte aligned");
+    if (fp8_rows_env() < 0 && fp8_mma_launch(W, S, x, y, n_in, n_out, T, 1, stream)) return;
     static const bool pre = [] {   // gemv_bf16_w's choice, made the same way
         const char* e = std::getenv("STRATA_DSV41_PRELOAD");
         return e && e[0] == '1';

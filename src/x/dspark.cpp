@@ -66,7 +66,7 @@ int Engine::Impl::dsp_k(int64_t il) const {
 }
 
 bool Engine::Impl::load_dspark(std::string& err) {
-    if (opt.dspark.empty()) return true;
+    if (opt.dspark.empty() || hp.arch == Arch::inkling2) return true;
     if (hp.v41) return load_dspark_v41(err);   // DeepSeek-V4.1's drafter rides in its own GGUF and pack (dsv41.cpp)
     if (hp.arch != Arch::dsv4) return fail(err, "--draft-dspark drafts for DeepSeek-V4 (a deepseek4 GGUF)");
     auto d = std::make_unique<Dspark>();

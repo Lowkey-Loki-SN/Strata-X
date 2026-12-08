@@ -10,6 +10,7 @@
 // (most recent on ties). Matches shorter than `min_match` propose nothing.
 #pragma once
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -19,10 +20,14 @@ namespace strata::spec {
 class SuffixDrafter {
 public:
     static constexpr int WAYS = 4;
+    static constexpr int32_t kSep = INT32_MIN;   ///< turn boundary sentinel in persistent pool mode
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 
     void reset();
+    /// Persistent multi-turn mode: preserve earlier turns across requests. Appends only new delta tokens when
+    /// `tokens` continues the previous turn, or inserts a turn-boundary sentinel before appending a new prompt.
+    void sync_context(const int32_t* tokens, size_t n);
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
@@ -48,9 +53,15 @@ private:
     };
     Slot* find_slot(uint64_t key, bool insert);
     uint64_t key_at(size_t end) const;
+    void index_at(size_t end);
+    void append_hist(const int32_t* tokens, size_t n);
+    void compact(size_t reserve_extra);
 
     int min_match_, max_match_;
+    size_t capacity_tokens_ = 0;
+    bool pool_mode_ = false;
     std::vector<int32_t> hist_;
+    std::vector<int32_t> prev_turn_;
     std::vector<Slot> table_;
     size_t mask_ = 0;
     int last_match_ = 0;

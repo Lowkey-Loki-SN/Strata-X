@@ -268,13 +268,13 @@ def collapse_pattern(expr: str) -> tuple[str, bool]:
 
 # ------------------------------------------------------------------------------------------------ the families
 class HfSplitPreTokenizer:
-    """moex (ERNIE-5.5): HF tokenizers' pre-tokenizer Sequence of Digits then Isolated Splits (see ERNIE55_SPLITS): each
-    stage cuts every piece the previous one left - its matches and the gaps between them pieces of their own - with the
-    pattern matched on the piece alone."""
+    """moex (ERNIE-5.5, Inkling 2): HF tokenizers' pre-tokenizer Sequence of optional Digits then Isolated Splits:
+    each stage cuts every piece the previous one left - its matches and the gaps between them pieces of their own -
+    with the pattern matched on the piece alone."""
 
-    def __init__(self, splits: tuple[str, ...]):
+    def __init__(self, splits: tuple[str, ...], *, digits: bool = True):
         self.exprs = splits
-        self.stages = [regex.compile(r"\p{N}+")] + [regex.compile(p) for p in splits]
+        self.stages = ([regex.compile(r"\p{N}+")] if digits else []) + [regex.compile(p) for p in splits]
 
     def split(self, text: str) -> list[str]:
         pieces = [text]
@@ -388,6 +388,28 @@ ERNIE55_SPLITS = (
 FAMILY_PRE["ernie55"] = dict(llama="(none: the release's HF tokenizers Sequence)", ignore_merges=False, exprs=(),
                              hf_splits=ERNIE55_SPLITS)
 
+# Inkling 2 (pre `inkling2`): o200k/GPT-4o case-aware Unicode pre-tokenizer regex (pattern from llama.cpp
+# LLAMA_VOCAB_PRE_TYPE_GPT4O / tiktoken o200k) with ignore_merges=True matching thinkingmachines/Inkling-2-Small tokenizer.json.
+INKLING2_REGEX = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+FAMILY_PRE["gpt-4o"] = dict(llama="GPT4O", ignore_merges=True, exprs=(),
+                            hf_splits=(INKLING2_REGEX,), hf_digits=False)
+FAMILY_PRE["inkling2"] = FAMILY_PRE["gpt-4o"]
+
+# Ling-3 / BailingMoE3 (pre `bailingmoe2` / `bailingmoe`): llama.cpp LLAMA_VOCAB_PRE_TYPE_BAILINGMOE.
+FAMILY_PRE["bailingmoe2"] = dict(
+    llama="BAILINGMOE",
+    ignore_merges=False,
+    exprs=(
+        "'(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}"
+        "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+",
+    ),
+)
+FAMILY_PRE["bailingmoe"] = FAMILY_PRE["bailingmoe2"]
+
 
 def special_overlaps(texts: list[str]) -> list[tuple[str, str]]:
     """Pairs of special tokens (X, Y) where a proper suffix of X is a proper prefix of Y: a text can hold them
@@ -419,7 +441,8 @@ class FamilyTokenizer(Tokenizer):
         spec = FAMILY_PRE[pre]
         self.family_pre = spec
         self.ignore_merges = spec["ignore_merges"]
-        self.pretok = HfSplitPreTokenizer(spec["hf_splits"]) if "hf_splits" in spec else PreTokenizer(spec["exprs"])
+        self.pretok = (HfSplitPreTokenizer(spec["hf_splits"], digits=spec.get("hf_digits", True))
+                       if "hf_splits" in spec else PreTokenizer(spec["exprs"]))
         # llama.cpp's bpe_ranks.emplace keeps the FIRST rank of a repeated pair (the base class keeps the last)
         ranks: dict[tuple[str, str], int] = {}
         for i, m in enumerate(merges):

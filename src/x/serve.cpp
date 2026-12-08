@@ -3,6 +3,7 @@
 #include "strata/x/serve.hpp"
 
 #include "drive_guard.hpp"   // moex/tools/dsv41: the drive guard's counters for the DONE line (DSV41_BACKLOG #148)
+#include "ssd_policy.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -381,9 +382,9 @@ int serve(Engine& eng, const ServeOptions& so) {
                 "engine=strata-x\n",
                 (long long) so.max_context, (long long) st0.slots, (long long) (st0.slots * st0.slot_mib), so.spec, st0.pool_workers,
                 so.info.c_str());
-    // moex (DSV41_BACKLOG #52), STRATA_DSV41_CACHE_REFILL=1: the SSD cache of the last run (its list, saved with the expert
+    // moex (DSV41_BACKLOG #52), STRATA_SSD_CACHE_REFILL=1 (or STRATA_DSV41_CACHE_REFILL=1): the SSD cache of the last run (its list, saved with the expert
     // profile) read back in the background at the reads' lowest priority - the first requests after a restart find it in RAM
-    static const bool cache_refill = std::getenv("STRATA_DSV41_CACHE_REFILL") && std::getenv("STRATA_DSV41_CACHE_REFILL")[0] == '1';
+    static const bool cache_refill = ssd_policy::ssd_env_flag("CACHE_REFILL", false);
     const std::string cache_keys = cache_refill && !so.profile_save.empty() ? so.profile_save + ".ssd-cache" : std::string();
     if (!cache_keys.empty())
         if (const int64_t nr = eng.refill_cache(cache_keys); nr > 0)
@@ -688,7 +689,7 @@ int serve(Engine& eng, const ServeOptions& so) {
                                      "slots (STRATA_DSV41_CACHE_FREE), %lld routed by 1 / %s of the rows or more (STRATA_DSV41_PROMPT_HOT)%s\n",
                              (long long) (st1.prompt_adm_free + st1.prompt_adm_hot - st0.prompt_adm_free - st0.prompt_adm_hot) + done,
                              (long long) (st1.prompt_adm_free - st0.prompt_adm_free), (long long) (st1.prompt_adm_hot - st0.prompt_adm_hot),
-                             std::getenv("STRATA_DSV41_PROMPT_HOT") ? std::getenv("STRATA_DSV41_PROMPT_HOT") : "-",
+                             ssd_policy::ssd_env("PROMPT_HOT") ? ssd_policy::ssd_env("PROMPT_HOT") : "-",
                              done > 0 ? (", " + std::to_string(done) + " in empty slots or ones of the layers it had finished (STRATA_DSV41_PROMPT_KEEP_DONE)").c_str() : "");
             }
             // moex (DSV41_BACKLOG #59): blocks the engine reads this often are rewritten by the drive in its lulls, and while it

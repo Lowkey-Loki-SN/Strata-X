@@ -2,11 +2,27 @@
 // them, park_policy_test.cpp walks them by hand.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace strata::x::park {
+
+/// Turn boundary position `turn_pos` for a prompt: when `closed_prompt` is true (Inkling 2, whose chat template closes
+/// the final user/tool block with `<|end_message|>` and appends no trailing assistant opener), model output starts at
+/// `prompt.size()`; otherwise scan backwards for the last turn opener in `turn_tokens` (falling back to `prompt.size()`).
+inline int64_t turn_pos_of(const std::vector<int32_t>& prompt, const std::vector<int32_t>& turn_tokens, bool closed_prompt) {
+    int64_t pos = (int64_t) prompt.size();
+    if (!closed_prompt) {
+        for (int64_t i = (int64_t) prompt.size() - 1; i >= 1; --i)
+            if (std::find(turn_tokens.begin(), turn_tokens.end(), prompt[(size_t) i]) != turn_tokens.end()) {
+                pos = i;
+                break;
+            }
+    }
+    return pos;
+}
 
 /// A request LEAVES the live conversation when its prompt parts from the live tokens (`common`: their common prefix, the
 /// pictures' keys included) before the live conversation's last turn token (`turn_pos`: where its last prompt's final turn

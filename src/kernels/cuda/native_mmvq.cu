@@ -1708,6 +1708,205 @@ void launch_grouped(const GroupArgs& ga, const void* x_q8_1, float* y, int n_in,
     }
 }
 
+#ifdef STRATA_COALESCED_GROUPED
+struct CoalescedGroupArgs {
+    const uint8_t* base;
+    std::size_t slot_bytes, off_w, off_w2;
+    const int32_t* grp_slot;
+    const int32_t* grp_cnt;
+    const int32_t* grp_pairs;
+    int pairs_per_col;
+    std::size_t y_pair, y2_pair;
+    float* y2;
+};
+
+__global__ void coalesce_hit_slots_kernel(const int32_t* __restrict__ slot, int n_pairs,
+                                          int32_t* __restrict__ grp_slot, int32_t* __restrict__ grp_cnt,
+                                          int32_t* __restrict__ grp_pairs) {
+    if (n_pairs <= 128) {
+        __shared__ int32_t s_slot[128];
+        __shared__ int32_t s_cnt[128];
+        if (threadIdx.x == 0) {
+            int ng = 0;
+            for (int p = 0; p < n_pairs; ++p) {
+                const int sl = slot[p];
+                if (sl < 0) continue;
+                int g = -1;
+                for (int i = 0; i < ng; ++i) {
+                    if (s_slot[i] == sl && s_cnt[i] < 8) { g = i; break; }
+                }
+                if (g < 0) {
+                    g = ng++;
+                    s_slot[g] = sl;
+                    s_cnt[g] = 0;
+                }
+                const int c = s_cnt[g]++;
+                grp_pairs[g * 8 + c] = p;
+            }
+            for (int i = ng; i < n_pairs; ++i) {
+                s_slot[i] = -1;
+                s_cnt[i] = 0;
+            }
+        }
+        __syncthreads();
+        for (int i = int(threadIdx.x); i < n_pairs; i += int(blockDim.x)) {
+            grp_slot[i] = s_slot[i];
+            grp_cnt[i] = s_cnt[i];
+        }
+        return;
+    }
+    if (threadIdx.x != 0) return;
+    int ng = 0;
+    for (int p = 0; p < n_pairs; ++p) {
+        const int sl = slot[p];
+        if (sl < 0) continue;
+        int g = -1;
+        for (int i = 0; i < ng; ++i) {
+            if (grp_slot[i] == sl && grp_cnt[i] < 8) { g = i; break; }
+        }
+        if (g < 0) {
+            g = ng++;
+            grp_slot[g] = sl;
+            grp_cnt[g] = 0;
+        }
+        const int c = grp_cnt[g]++;
+        grp_pairs[g * 8 + c] = p;
+    }
+    for (int i = ng; i < n_pairs; ++i) {
+        grp_slot[i] = -1;
+        grp_cnt[i] = 0;
+    }
+}
+
+template<typename F, int MC, int RPW>
+__device__ __forceinline__ void coalesced_row_loop(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                   const int32_t* __restrict__ gp, int pairs_per_col, int m,
+                                                   int blocks_per_row, int x_stride, int lane, int kqs,
+                                                   float* __restrict__ ybase, std::size_t ystride, int row0, int n_out) {
+    constexpr int WPB = WARP / F::T;
+    int pid[MC], col[MC];
+#pragma unroll
+    for (int c = 0; c < MC; ++c) {
+        const int p = c < m ? gp[c] : 0;
+        pid[c] = p;
+        col[c] = p / pairs_per_col;
+    }
+    if constexpr (RPW == 2 && MC <= 4) {
+        const bool has1 = (row0 + 1 < n_out);
+        const typename F::Block* wr0 = w + std::size_t(row0) * blocks_per_row;
+        const typename F::Block* wr1 = w + std::size_t(has1 ? row0 + 1 : row0) * blocks_per_row;
+        float acc0[MC], acc1[MC];
+#pragma unroll
+        for (int c = 0; c < MC; ++c) { acc0[c] = 0.0f; acc1[c] = 0.0f; }
+        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WPB) {
+            const int kby = kbx * F::KBY;
+            const typename F::W wv0 = F::load(wr0 + kbx, kqs);
+            const typename F::W wv1 = has1 ? F::load(wr1 + kbx, kqs) : wv0;
+#pragma unroll
+            for (int c = 0; c < MC; ++c) {
+                if (c < m) {
+                    const Q81Block* xc = x + std::size_t(col[c]) * x_stride + kby;
+                    acc0[c] += F::apply(wv0, xc, kqs);
+                    if (has1) acc1[c] += F::apply(wv1, xc, kqs);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < MC; ++c) {
+            if (c < m) {
+                const float v0 = warp_sum(acc0[c]);
+                if (lane == 0) ybase[std::size_t(pid[c]) * ystride + row0] = v0;
+                if (has1) {
+                    const float v1 = warp_sum(acc1[c]);
+                    if (lane == 0) ybase[std::size_t(pid[c]) * ystride + row0 + 1] = v1;
+                }
+            }
+        }
+        return;
+    } else {
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const int row = row0 + r;
+            if (row >= n_out) break;
+            const typename F::Block* wr = w + std::size_t(row) * blocks_per_row;
+            float acc[MC];
+#pragma unroll
+            for (int c = 0; c < MC; ++c) acc[c] = 0.0f;
+            for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WPB) {
+                const int kby = kbx * F::KBY;
+                const typename F::W wv = F::load(wr + kbx, kqs);
+#pragma unroll
+                for (int c = 0; c < MC; ++c)
+                    if (c < m) acc[c] += F::apply(wv, x + std::size_t(col[c]) * x_stride + kby, kqs);
+            }
+#pragma unroll
+            for (int c = 0; c < MC; ++c) {
+                if (c < m) {
+                    const float v = warp_sum(acc[c]);
+                    if (lane == 0) ybase[std::size_t(pid[c]) * ystride + row] = v;
+                }
+            }
+        }
+    }
+}
+
+template<typename F, bool PAIR, int RB, int RPW>
+__launch_bounds__(WARP * RB, 4)
+__global__ void native_mmvq_grouped_coalesced_kernel(const Q81Block* __restrict__ x, float* __restrict__ y,
+                                                     int n_in, int n_out, CoalescedGroupArgs ga) {
+    const int g = int(blockIdx.y);
+    const int sl = ga.grp_slot[g];
+    if (sl < 0) return;
+    const int m = ga.grp_cnt[g];
+    if (m <= 0) return;
+    int bxi = int(blockIdx.x);
+    constexpr int B_ROWS = RB * RPW;
+    const int nbx = (n_out + B_ROWS - 1) / B_ROWS;
+    const uint8_t* wb = ga.base + std::size_t(sl) * ga.slot_bytes;
+    const typename F::Block* w = reinterpret_cast<const typename F::Block*>(wb + ga.off_w);
+    float* ybase = y;
+    std::size_t ystride = ga.y_pair;
+    if constexpr (PAIR) {
+        if (bxi >= nbx) {
+            bxi -= nbx;
+            w = reinterpret_cast<const typename F::Block*>(wb + ga.off_w2);
+            ybase = ga.y2;
+            ystride = ga.y2_pair;
+        }
+    }
+    const int row0 = bxi * B_ROWS + int(threadIdx.y) * RPW;
+    if (row0 >= n_out) return;
+    const int lane = int(threadIdx.x);
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    const int kqs = F::kqs(lane);
+    const int32_t* gp = ga.grp_pairs + std::size_t(g) * 8;
+    if (m == 1) coalesced_row_loop<F, 1, RPW>(w, x, gp, ga.pairs_per_col, 1, blocks_per_row, x_stride, lane, kqs, ybase, ystride, row0, n_out);
+    else if (m == 2) coalesced_row_loop<F, 2, RPW>(w, x, gp, ga.pairs_per_col, 2, blocks_per_row, x_stride, lane, kqs, ybase, ystride, row0, n_out);
+    else if (m <= 4) coalesced_row_loop<F, 4, RPW>(w, x, gp, ga.pairs_per_col, m, blocks_per_row, x_stride, lane, kqs, ybase, ystride, row0, n_out);
+    else coalesced_row_loop<F, 8, RPW>(w, x, gp, ga.pairs_per_col, m, blocks_per_row, x_stride, lane, kqs, ybase, ystride, row0, n_out);
+}
+
+template<typename F>
+void launch_grouped_coalesced(const CoalescedGroupArgs& ga, const void* x_q8_1, float* y, int n_in, int n_out,
+                              int max_groups, cudaStream_t s) {
+    constexpr int RB = 4;
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const dim3 threads(WARP, RB);
+    if (n_out >= 1024) {
+        constexpr int RPW = 2;
+        const unsigned nbx = unsigned((n_out + RB * RPW - 1) / (RB * RPW));
+        if (ga.y2) native_mmvq_grouped_coalesced_kernel<F, true, RB, RPW><<<dim3(2 * nbx, unsigned(max_groups)), threads, 0, s>>>(x, y, n_in, n_out, ga);
+        else native_mmvq_grouped_coalesced_kernel<F, false, RB, RPW><<<dim3(nbx, unsigned(max_groups)), threads, 0, s>>>(x, y, n_in, n_out, ga);
+    } else {
+        constexpr int RPW = 1;
+        const unsigned nbx = unsigned((n_out + RB - 1) / RB);
+        if (ga.y2) native_mmvq_grouped_coalesced_kernel<F, true, RB, RPW><<<dim3(2 * nbx, unsigned(max_groups)), threads, 0, s>>>(x, y, n_in, n_out, ga);
+        else native_mmvq_grouped_coalesced_kernel<F, false, RB, RPW><<<dim3(nbx, unsigned(max_groups)), threads, 0, s>>>(x, y, n_in, n_out, ga);
+    }
+}
+#endif  // STRATA_COALESCED_GROUPED
+
 #if !defined(__HIPCC__)   // CUDA only: the HIP paths keep native_mmvq's kernels
 // ============================ ncols = 2..4 from interleaved activations (fork F4, Eddoursul) ============================
 //
@@ -2992,7 +3191,9 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 
 bool native_mmvq_grouped_supported(int ggml_type, int n_in) noexcept {
     switch (ggml_type) {
-    case 2: return grouped_ok<SmallTraits<Q40Block, 4>>(n_in);
+    // moex (BailingMoE3 NextN MTP: Q4_0 down rows are 1,280 wide, below one full iteration of blocks): the grouped
+    // kernel's loop `kbx < blocks_per_row` handles any n_in % 32 == 0 identically to SmallK.
+    case 2: return n_in > 0 && n_in % SmallTraits<Q40Block, 4>::DIV == 0;
     case 6: return grouped_ok<SmallTraits<Q50Block, 4>>(n_in);
     case 8: return grouped_ok<SmallTraits<Q80Block, 8>>(n_in);
     // moex (Hy4-flash: experts 1,536 wide): the K-quants below one full iteration of blocks too - the grouped kernel's per-row
@@ -3047,6 +3248,77 @@ void native_mmvq_grouped(int ggml_type, const uint8_t* slot_base, std::size_t sl
     default: break;
     }
     launch_check();
+}
+
+bool native_mmvq_grouped_coalesced_built() noexcept {
+#ifdef STRATA_COALESCED_GROUPED
+    return true;
+#else
+    return false;
+#endif
+}
+
+void native_mmvq_coalesce_slots(const int32_t* slot, int n_pairs, int32_t* grp_slot, int32_t* grp_cnt,
+                                int32_t* grp_pairs, void* stream) {
+#ifdef STRATA_COALESCED_GROUPED
+    if (n_pairs <= 0) return;
+    validate_pointer(slot);
+    validate_pointer(grp_slot);
+    validate_pointer(grp_cnt);
+    validate_pointer(grp_pairs);
+    validate_stream(stream);
+    coalesce_hit_slots_kernel<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(slot, n_pairs, grp_slot, grp_cnt, grp_pairs);
+    launch_check();
+#else
+    (void) slot; (void) n_pairs; (void) grp_slot; (void) grp_cnt; (void) grp_pairs; (void) stream;
+    throw std::runtime_error("coalesced grouped MMVQ not built (configure with -DSTRATA_COALESCED_GROUPED=ON)");
+#endif
+}
+
+void native_mmvq_grouped_coalesced(int ggml_type, const uint8_t* slot_base, std::size_t slot_bytes, std::size_t w_off,
+                                   std::size_t w2_off, const int32_t* grp_slot, const int32_t* grp_cnt,
+                                   const int32_t* grp_pairs, const void* x_q8_1, int pairs_per_col, float* y,
+                                   std::size_t y_pair, float* y2, std::size_t y2_pair, int n_in, int n_out,
+                                   int max_groups, void* stream) {
+#ifdef STRATA_COALESCED_GROUPED
+    if (!native_mmvq_grouped_supported(ggml_type, n_in)) throw std::invalid_argument("coalesced grouped MMVQ: type or n_in not supported");
+    if (n_out <= 0 || max_groups <= 0 || pairs_per_col <= 0) throw std::invalid_argument("coalesced grouped MMVQ: empty launch");
+    validate_pointer(slot_base);
+    validate_pointer(grp_slot);
+    validate_pointer(grp_cnt);
+    validate_pointer(grp_pairs);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const CoalescedGroupArgs ga{slot_base, slot_bytes, w_off, w2_off, grp_slot, grp_cnt, grp_pairs, pairs_per_col, y_pair, y2_pair, y2};
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ggml_type) {
+    case 2: launch_grouped_coalesced<SmallTraits<Q40Block, 4>>(ga, x_q8_1, y, n_in, n_out, max_groups, s); break;
+    case 6: launch_grouped_coalesced<SmallTraits<Q50Block, 4>>(ga, x_q8_1, y, n_in, n_out, max_groups, s); break;
+    case 8: launch_grouped_coalesced<SmallTraits<Q80Block, 8>>(ga, x_q8_1, y, n_in, n_out, max_groups, s); break;
+    case 10: launch_grouped_coalesced<Q2KTraits>(ga, x_q8_1, y, n_in, n_out, max_groups, s); break;
+    case 11: launch_grouped_coalesced<Q3KTraits>(ga, x_q8_1, y, n_in, n_out, max_groups, s); break;
+    case 12: launch_grouped_coalesced<Q4KTraits>(ga, x_q8_1, y, n_in, n_out, max_groups, s); break;
+    case 13: launch_grouped_coalesced<Q5KTraits>(ga, x_q8_1, y, n_in, n_out, max_groups, s); break;
+    case 14: launch_grouped_coalesced<Q6KTraits>(ga, x_q8_1, y, n_in, n_out, max_groups, s); break;
+    case 20: launch_grouped_coalesced<SmallTraits<IQ4NLBlock, 4>>(ga, x_q8_1, y, n_in, n_out, max_groups, s); break;
+    case 23: launch_grouped_coalesced<IQ4XSTraits>(ga, x_q8_1, y, n_in, n_out, max_groups, s); break;
+    case 39: launch_grouped_coalesced<SmallTraits<MXFP4Block, 4>>(ga, x_q8_1, y, n_in, n_out, max_groups, s); break;
+    case 40: launch_grouped_coalesced<NVFP4Traits>(ga, x_q8_1, y, n_in, n_out, max_groups, s); break;
+    case 42: launch_grouped_coalesced<Q20Traits>(ga, x_q8_1, y, n_in, n_out, max_groups, s); break;
+    case 16: case 17: case 18: case 19: case 21: case 22: case 29:
+        iq_mmvq_grouped_coalesced(ggml_type, slot_base, slot_bytes, w_off, w2_off, grp_slot, grp_cnt, grp_pairs, x_q8_1,
+                                  pairs_per_col, y, y_pair, y2, y2_pair, n_in, n_out, max_groups, stream);
+        break;
+    default: break;
+    }
+    launch_check();
+#else
+    (void) ggml_type; (void) slot_base; (void) slot_bytes; (void) w_off; (void) w2_off;
+    (void) grp_slot; (void) grp_cnt; (void) grp_pairs; (void) x_q8_1; (void) pairs_per_col;
+    (void) y; (void) y_pair; (void) y2; (void) y2_pair; (void) n_in; (void) n_out; (void) max_groups; (void) stream;
+    throw std::runtime_error("coalesced grouped MMVQ not built (configure with -DSTRATA_COALESCED_GROUPED=ON)");
+#endif
 }
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

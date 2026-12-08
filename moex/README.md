@@ -7,9 +7,10 @@ computed by a CPU pool, and the prompt read by streaming the experts through VRA
 
 ## What the fork adds
 
-- **`strata-x`** (`src/x/`, `include/strata/x/`): one engine for six model families - GLM-5.3-Flash,
-  DeepSeek-V4-Flash, DeepSeek-V4.1-Flash, MiMo-V2.6-Flash, Hy4-flash and ERNIE-5.5-Flash. Which model files each one
-  loads, and which quantizations work, is in [`moex/docs/QUANTS.md`](docs/QUANTS.md) - read it before downloading anything.
+- **`strata-x`** (`src/x/`, `include/strata/x/`): one engine for eight model families - GLM-5.3-Flash,
+  DeepSeek-V4-Flash, DeepSeek-V4.1-Flash, MiMo-V2.6-Flash, Hy4-flash, ERNIE-5.5-Flash, Inkling 2 Small and
+  Ling-3.1-flash. Which model files each one loads, and which quantizations work, is in
+  [`moex/docs/QUANTS.md`](docs/QUANTS.md) - read it before downloading anything.
 - **The server's model families** (`serve/families.py`, `serve/family_templates/`, `serve/family_parsers.py`): each
   family's chat template, reply parser and request dialect, checked against the release's own encoder and decoder
   (`serve/test_deepseek41.py`, `serve/test_ernie55.py`, ...). The server, its OpenAI and Anthropic APIs and the web app are
@@ -30,8 +31,9 @@ cmake -S . -B build-dsv41 -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CU
 cmake --build build-dsv41 --target strata-x
 ```
 
-`CMAKE_CUDA_ARCHITECTURES` is your card's (86: RTX 30-series). The server needs Python 3.10+ with `requirements.txt`
-(`python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`).
+`CMAKE_CUDA_ARCHITECTURES` is your card's (86: RTX 30-series). Add `-DSTRATA_COALESCED_GROUPED=ON` if you want the opt-in
+`STRATA_MMVQ_GROUPED_FAST=1` slot-coalesced grouped MMVQ kernels (+2 MiB eager VRAM). The server needs Python 3.10+ with
+`requirements.txt` (`python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`).
 
 ## Run a model
 

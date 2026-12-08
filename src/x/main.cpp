@@ -141,7 +141,7 @@ static void usage() {
             "                   --prompt-cache-every, kept apart from the turns' --prompt-cache - 0: every N fresh tokens among them)\n"
             "                  [--vision-weights MANIFEST (serve: VENC - DeepSeek-V4.1's image encoder on the first GPU)]\n"
             "                  [--conversation-cache-mib N --conversation-cache-slots 4 --conversation-cache-min-tokens 8192\n"
-            "                   --conversation-cache-min-free-mib 8192]  (serve, DeepSeek-V4 / V4.1: a conversation a request\n"
+            "                   --conversation-cache-min-free-mib 8192]  (serve, DeepSeek-V4 / V4.1, Inkling 2: a conversation a request\n"
             "                   leaves is parked in RAM and put back when continued - DSV41_PLAN §57; 0: off)\n"
             "                  [--conversation-dir DIR --conversation-dir-mib 8192]  (serve, with the above: the live and parked\n"
             "                   conversations saved there at a clean end and put back by a later engine started the same way)\n"
@@ -563,11 +563,12 @@ int main(int argc, char** argv) {
         so.image_pad = image_pad;
         so.pack = opt.pack;
         if (opt.conv_cache_mib > 0) {   // moex (§57): the server's Monitor card reads these (the Qwen engine's names)
-            if (eng.hparams().arch == strata::x::Arch::dsv4)
+            if (eng.hparams().arch == strata::x::Arch::dsv4 || eng.hparams().arch == strata::x::Arch::inkling2 ||
+                eng.hparams().arch == strata::x::Arch::bailingmoe3)
                 so.info += "conversation_cache_mib=" + std::to_string(opt.conv_cache_mib) +
                            " conversation_cache_slots=" + std::to_string(opt.conv_cache_slots);
             else
-                fprintf(stderr, "strata-x: --conversation-cache-mib parks DeepSeek-V4 / V4.1 conversations only: off\n");
+                fprintf(stderr, "strata-x: --conversation-cache-mib parks DeepSeek-V4 / V4.1, Inkling 2 and BailingMoE3 conversations only: off\n");
         }
         if (so.eos.empty() && eng.hparams().eos_id >= 0) so.eos.push_back((int32_t) eng.hparams().eos_id);   // the GGUF's own
         return strata::x::serve(eng, so);

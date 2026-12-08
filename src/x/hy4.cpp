@@ -340,6 +340,7 @@ bool Engine::Impl::vmm_map_to(VmmArr& a, size_t bytes, std::string& err) {
     acc.location = prop.location;
     acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     cudaSetDevice(a.dev);
+    reset_dev_cache();
     for (size_t off = a.mapped; off < bytes; off += vmm_gran) {
         CUmemGenericAllocationHandle h = 0;
         if (!cu_ok(cuMemCreate(&h, vmm_gran, &prop, 0), "the cache's memory (no VRAM left for it)", err)) return false;
@@ -365,8 +366,13 @@ size_t Engine::Impl::vram_keep(const Stage& g) const {
 /// moex: the growable arrays' bytes for `rows` positions - the MLA cache rows of 576 F16 (Hy4-flash's sparse layers, ERNIE-5.5's
 /// DSA layers), and the second array: Hy4's pooled keys (one F32 row of idx_dim a pool of kpool) or ERNIE's index keys (an
 /// F16 row a position)
-size_t Engine::Impl::kvg_kv_bytes(int64_t rows) const { return (size_t) rows * kRow * 2; }
-size_t Engine::Impl::kvg_pool_bytes(int64_t rows) const {
+size_t Engine::Impl::kvg_kv_bytes(int64_t rows, int64_t il) const {
+    if (hp.arch == Arch::inkling2) return (size_t) rows * (size_t) hp.n_kv(il) * (size_t) hp.hd_k * 2;
+    return (size_t) rows * kRow * 2;
+}
+size_t Engine::Impl::kvg_pool_bytes(int64_t rows, int64_t il) const {
+    if (hp.arch == Arch::bailingmoe3) return 0;
+    if (hp.arch == Arch::inkling2) return (size_t) rows * (size_t) hp.n_kv(il) * (size_t) hp.hd_v * 2;
     return hp.arch == Arch::ernie ? (size_t) rows * hp.idx_dim * 2 : (size_t) (rows / hp.kpool + 1) * hp.idx_dim * 4;
 }
 
@@ -386,8 +392,20 @@ bool Engine::Impl::hy4_kv_ensure(int64_t pos_end, std::string& err) {
         Stage& g = *gp;
         size_t need = 0;
         for (int64_t il = g.lb; il < g.le && il < (int64_t) kv_vmm.size(); ++il)
-            if (kv_vmm[(size_t) il].va)
-                need += (rnd(kvg_kv_bytes(rows)) - kv_vmm[(size_t) il].mapped) + (rnd(kvg_pool_bytes(rows)) - pool_vmm[(size_t) il].mapped);
+            if (kv_vmm[(size_t) il].va) {
+                const size_t kb = rnd(kvg_kv_bytes(rows, il));
+                const size_t pb = pool_vmm[(size_t) il].va ? rnd(kvg_pool_bytes(rows, il)) : 0;
+                need += (kb > kv_vmm[(size_t) il].mapped ? kb - kv_vmm[(size_t) il].mapped : 0) +
+                        (pb > pool_vmm[(size_t) il].mapped ? pb - pool_vmm[(size_t) il].mapped : 0);
+            }
+        if (g.last && ik_dsp) {
+            const size_t ik_b = (size_t) std::min<int64_t>(opt.n_ctx + 2 * kTmax, rows + 2 * kTmax) *
+                                (size_t) (ik_dsp->nkv * ik_dsp->hd) * sizeof(uint16_t);
+            for (size_t j = 0; j < ik_dsp->gl_k_vmm.size(); ++j)
+                if (ik_dsp->gl_k_vmm[j].va)
+                    need += (rnd(ik_b) > ik_dsp->gl_k_vmm[j].mapped ? rnd(ik_b) - ik_dsp->gl_k_vmm[j].mapped : 0) +
+                            (rnd(ik_b) > ik_dsp->gl_v_vmm[j].mapped ? rnd(ik_b) - ik_dsp->gl_v_vmm[j].mapped : 0);
+        }
         if (need == 0 || slot_vmm.size() <= (size_t) g.di || !slot_vmm[(size_t) g.di].va) continue;
         set_dev(g.dev);
         const size_t keep = vram_keep(g);
@@ -396,16 +414,56 @@ bool Engine::Impl::hy4_kv_ensure(int64_t pos_end, std::string& err) {
             cudaMemGetInfo(&fr, &tot);
             if (fr >= need + keep) break;
             const size_t short_b = need + keep - fr + vmm_gran;   // (a granule more: the retired slots' last one may stay mapped)
-            const int64_t k = (int64_t) ((short_b + slot_bytes - 1) / slot_bytes);
+            int64_t new_n = 0;
+            if (!g.slot_off.empty()) {
+                const size_t cur_end = g.slot_off[(size_t) g.n_slots];
+                new_n = g.n_slots;
+                while (new_n > 0 && cur_end - g.slot_off[(size_t) new_n] < short_b) --new_n;
+            } else {
+                const int64_t k = (int64_t) ((short_b + slot_bytes - 1) / slot_bytes);
+                new_n = std::max<int64_t>(0, g.n_slots - k);
+            }
             const int64_t before = g.n_slots;
-            if (!hy4_retire_slots(g, std::max<int64_t>(0, g.n_slots - k), err)) return false;
+            if (!hy4_retire_slots(g, new_n, err)) return false;
             if (g.n_slots >= before) break;   // (its top slot pinned: nothing more to give)
         }
     }
+    auto rollback = [&]() {
+        const int64_t prev = kv_rows_mapped;
+        for (int64_t il = 0; il < n_load && il < (int64_t) kv_vmm.size(); ++il) {
+            if (!kv_vmm[(size_t) il].va) continue;
+            vmm_unmap_from(kv_vmm[(size_t) il], prev > 0 ? kvg_kv_bytes(prev, il) : 0);
+            if (pool_vmm[(size_t) il].va) vmm_unmap_from(pool_vmm[(size_t) il], prev > 0 ? kvg_pool_bytes(prev, il) : 0);
+        }
+        if (ik_dsp) {
+            const size_t prev_ik_b = prev > 0 ? (size_t) std::min<int64_t>(opt.n_ctx + 2 * kTmax, prev + 2 * kTmax) *
+                                                    (size_t) (ik_dsp->nkv * ik_dsp->hd) * sizeof(uint16_t)
+                                              : 0;
+            for (size_t j = 0; j < ik_dsp->gl_k_vmm.size(); ++j) {
+                if (!ik_dsp->gl_k_vmm[j].va) continue;
+                vmm_unmap_from(ik_dsp->gl_k_vmm[j], prev_ik_b);
+                vmm_unmap_from(ik_dsp->gl_v_vmm[j], prev_ik_b);
+            }
+        }
+    };
     for (int64_t il = 0; il < n_load && il < (int64_t) kv_vmm.size(); ++il) {
         if (!kv_vmm[(size_t) il].va) continue;
-        if (!vmm_map_to(kv_vmm[(size_t) il], kvg_kv_bytes(rows), err) || !vmm_map_to(pool_vmm[(size_t) il], kvg_pool_bytes(rows), err))
+        if (!vmm_map_to(kv_vmm[(size_t) il], kvg_kv_bytes(rows, il), err) ||
+            (pool_vmm[(size_t) il].va && !vmm_map_to(pool_vmm[(size_t) il], kvg_pool_bytes(rows, il), err))) {
+            rollback();
             return fail(err, "the cache's growth to " + std::to_string(rows) + " positions: " + err);
+        }
+    }
+    if (ik_dsp) {
+        const size_t ik_b = (size_t) std::min<int64_t>(opt.n_ctx + 2 * kTmax, rows + 2 * kTmax) *
+                            (size_t) (ik_dsp->nkv * ik_dsp->hd) * sizeof(uint16_t);
+        for (size_t j = 0; j < ik_dsp->gl_k_vmm.size(); ++j) {
+            if (!ik_dsp->gl_k_vmm[j].va) continue;
+            if (!vmm_map_to(ik_dsp->gl_k_vmm[j], ik_b, err) || !vmm_map_to(ik_dsp->gl_v_vmm[j], ik_b, err)) {
+                rollback();
+                return fail(err, "Inkling 2 DSpark global KV growth to " + std::to_string(rows) + " positions: " + err);
+            }
+        }
     }
     for (auto& gp : stages) {
         set_dev(gp->dev);
@@ -433,8 +491,17 @@ bool Engine::Impl::hy4_kv_release(int64_t pos_end, std::string& err) {
     }
     for (int64_t il = 0; il < (int64_t) kv_vmm.size(); ++il) {
         if (!kv_vmm[(size_t) il].va) continue;
-        vmm_unmap_from(kv_vmm[(size_t) il], kvg_kv_bytes(rows));
-        vmm_unmap_from(pool_vmm[(size_t) il], kvg_pool_bytes(rows));
+        vmm_unmap_from(kv_vmm[(size_t) il], kvg_kv_bytes(rows, il));
+        if (pool_vmm[(size_t) il].va) vmm_unmap_from(pool_vmm[(size_t) il], kvg_pool_bytes(rows, il));
+    }
+    if (ik_dsp) {
+        const size_t ik_b = (size_t) std::min<int64_t>(opt.n_ctx + 2 * kTmax, rows + 2 * kTmax) *
+                            (size_t) (ik_dsp->nkv * ik_dsp->hd) * sizeof(uint16_t);
+        for (size_t j = 0; j < ik_dsp->gl_k_vmm.size(); ++j) {
+            if (!ik_dsp->gl_k_vmm[j].va) continue;
+            vmm_unmap_from(ik_dsp->gl_k_vmm[j], ik_b);
+            vmm_unmap_from(ik_dsp->gl_v_vmm[j], ik_b);
+        }
     }
     const int64_t was = kv_rows_mapped;
     kv_rows_mapped = rows;
@@ -449,11 +516,22 @@ bool Engine::Impl::hy4_kv_release(int64_t pos_end, std::string& err) {
         cudaMemGetInfo(&fr, &tot);
         const size_t keep = vram_keep(g) + vmm_gran;   // (a granule more: the new slots' last one is mapped whole)
         if (fr <= keep) continue;
-        int64_t to = g.n_slots + std::min<int64_t>(slot_n0[di] - g.n_slots, (int64_t) ((fr - keep) / slot_bytes));
-        if (to <= g.n_slots) continue;
-        if (!vmm_map_to(slot_vmm[di], (size_t) to * slot_bytes, err)) {   // (as far as it went: the slots mapped whole)
-            err.clear();
-            to = std::min<int64_t>(to, (int64_t) (slot_vmm[di].mapped / slot_bytes));
+        int64_t to = g.n_slots;
+        if (!g.slot_off.empty()) {
+            const size_t cur_end = g.slot_off[(size_t) g.n_slots];
+            while (to < slot_n0[di] && g.slot_off[(size_t) (to + 1)] - cur_end <= fr - keep) ++to;
+            if (to <= g.n_slots) continue;
+            if (!vmm_map_to(slot_vmm[di], g.slot_off[(size_t) to], err)) {
+                err.clear();
+                while (to > g.n_slots && g.slot_off[(size_t) to] > slot_vmm[di].mapped) --to;
+            }
+        } else {
+            to = g.n_slots + std::min<int64_t>(slot_n0[di] - g.n_slots, (int64_t) ((fr - keep) / slot_bytes));
+            if (to <= g.n_slots) continue;
+            if (!vmm_map_to(slot_vmm[di], (size_t) to * slot_bytes, err)) {   // (as far as it went: the slots mapped whole)
+                err.clear();
+                to = std::min<int64_t>(to, (int64_t) (slot_vmm[di].mapped / slot_bytes));
+            }
         }
         for (int64_t k = g.n_slots; k < to; ++k) {   // (the retirement left them so; a slot index is the stage's own range)
             owner[(size_t) (g.slot_base + k)] = -1;
@@ -478,6 +556,7 @@ bool Engine::Impl::hy4_kv_release(int64_t pos_end, std::string& err) {
 void Engine::Impl::vmm_unmap_from(VmmArr& a, size_t bytes) {
     bytes = (bytes + vmm_gran - 1) / vmm_gran * vmm_gran;
     cudaSetDevice(a.dev);
+    reset_dev_cache();
     while (a.mapped > bytes && !a.h.empty()) {
         a.mapped -= vmm_gran;
         cuMemUnmap((CUdeviceptr) (a.va + a.mapped), vmm_gran);
@@ -539,7 +618,9 @@ bool Engine::Impl::hy4_retire_slots(Stage& g, int64_t new_n, std::string& err) {
     verify_queue.erase(std::remove_if(verify_queue.begin(), verify_queue.end(),
                                       [&](const std::pair<int32_t, int32_t>& v) { return v.first >= new_end && v.first < old_end; }),
                        verify_queue.end());
-    vmm_unmap_from(slot_vmm[(size_t) g.di], (size_t) g.n_slots * slot_bytes);
+    const size_t keep_bytes = !g.slot_off.empty() ? g.slot_off[(size_t) g.n_slots] : (size_t) g.n_slots * slot_bytes;
+    vmm_unmap_from(slot_vmm[(size_t) g.di], keep_bytes);
+    if (route_pen) route_pen_update();
     if (opt.verbose)
         fprintf(stderr, "strata-x: GPU %d: %lld expert slots left now (STRATA_HY4_KV_GROW: the caches took the rest; their experts: "
                         "%lld with RAM copies, %lld copied out, %lld from the file)\n",

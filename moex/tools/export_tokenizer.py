@@ -32,7 +32,11 @@ SOURCES = {
     "deepseek4": DATA / "deepseek4-vocab-only.gguf",   # the DSV4 mini GGUF's metadata alone (every key, no tensors)
     "mimo2": DATA / "mimo-mini/mimo-mini-L0-3.gguf",
     # Hy4-flash: the GGUF set's first file (its metadata: the whole vocabulary and template; header only)
-    "hy4": pathlib.Path(os.path.expanduser("~/AI/Models/hy4-flash/q4_k_m/Hy4-flash-Q4_K_M-00001-of-00002.gguf")),
+    "hy4": pathlib.Path(_os.path.join(_MODELS, "hy4-flash/q4_k_m/Hy4-flash-Q4_K_M-00001-of-00002.gguf")),
+    # Inkling 2 Small: first GGUF shard carries full vocabulary and metadata (header only)
+    "inkling2": pathlib.Path(_os.path.join(_MODELS, "inkling-2-small/ud-q2kxl/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf")),
+    # Ling-3.1-flash (bailingmoe3): first GGUF shard carries full vocabulary and metadata (header only)
+    "ling3": pathlib.Path(_os.path.join(_MODELS, "ling-3.1-flash/iq2_m/Ling-3.1-flash-IQ2_M-00001-of-00006.gguf")),
 }
 # the MiMo GGUF named in the task: metadata only, the tensors are in later shards
 MIMO_SHARD = pathlib.Path(_os.path.join(_MODELS, 'GGUFs/mimo-v2.6-flash/BPW3.0/MiMo-V2.6-Flash-MOPD-BPW3.0-00001-of-00004.gguf'))
@@ -44,14 +48,15 @@ def digest(d: pathlib.Path) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("families", nargs="*", choices=[*SOURCES, []] if False else None, help="glm5 deepseek4 mimo2 (default: all)")
+    ap.add_argument("families", nargs="*", choices=[*SOURCES, []] if False else None,
+                    help="families to export (" + " ".join(SOURCES) + "; default: all)")
     ap.add_argument("--out", default=str(DATA / "tokenizers"))
     ap.add_argument("--check", action="store_true", help="round-trip a few strings through each export")
     a = ap.parse_args()
     fams = a.families or list(SOURCES)
     for fam in fams:
         if fam not in SOURCES:
-            ap.error("unknown family %r (glm5, deepseek4, mimo2)" % fam)
+            ap.error("unknown family %r (%s)" % (fam, ", ".join(SOURCES)))
         out = pathlib.Path(a.out) / fam
         cfg = F.extract(SOURCES[fam], out)
         print("%-10s %s -> %s: vocab %d, merges %d, pre %s, %d special tokens, eog %s"

@@ -33,7 +33,7 @@ namespace strata::x {
 /// token; no MTP block - moex/docs/DSV4_SPEC.md), Hy4-flash (hy_v4_flash: iHC x 4 - mHC with the identity for its stream
 /// mixing; MLA on every layer, sparse layers over the k-pool indexer's groups and sliding-window layers, both with sinks, a
 /// gated output and a post-norm; a latent MoE with a shared expert; Engram - moex/docs/HY4_PORT.md).
-enum class Arch : int { glm5 = 0, mimo2 = 1, dsv4 = 2, hy4 = 3, ernie = 4 };
+enum class Arch : int { glm5 = 0, mimo2 = 1, dsv4 = 2, hy4 = 3, ernie = 4, inkling2 = 5, bailingmoe3 = 6 };
 
 struct Hparams {
     Arch arch = Arch::glm5;
@@ -108,8 +108,25 @@ struct Hparams {
     bool is_moe(int64_t il) const { return moe_l.empty() ? il >= n_dense : moe_l[(size_t) il] != 0; }
     bool is_swa(int64_t il) const { return !swa_l.empty() && swa_l[(size_t) il] != 0; }
     int64_t n_kv(int64_t il) const { return head_kv[(size_t) il]; }
+    // Inkling 2 (inkling2, inkling2.cpp): block Attention Residuals, causal short convolutions (static on SWA, static +
+    // input-dependent dynamic on global), L2-clipped Q/K/R with learned per-head scales, relative-position bias (no RoPE),
+    // logarithmic attention scaling on global layers, per-token sinks, sigmoid output gate, SiTU-GLU MoE, final logit softcap
+    int64_t n_vocab_padded = 0;
+    int64_t n_rel = 0, n_rel_extent = 0, attn_res_block_size = 0, n_log_scale_floor = 0;
+    float f_log_scale_alpha = 0, f_qk_clip = 0, f_rel_clip = 0, final_logit_softcap = 0;
+    int64_t ik_blocks_before(int64_t il) const {
+        return attn_res_block_size > 0 && il > 0 ? (il - 1) / attn_res_block_size + 1 : 0;
+    }
+    int64_t ik_max_blocks() const { return ik_blocks_before(n_layer); }
+    int64_t ik_rel_extent(int64_t il) const { return is_swa(il) ? n_swa : n_rel_extent; }
     /// MiMo's fused QKV row: [q (n_head x hd_k) | k (n_kv x hd_k) | v (n_kv x hd_v)]
     int64_t qkv_width(int64_t il) const { return n_head * hd_k + n_kv(il) * (hd_k + hd_v); }
+    // BailingMoE3 / Ling-3 (bailingmoe3, bailingmoe3.cpp): hybrid KDA (head_kv == 0) + Gated full-context MLA
+    // (head_kv != 0, head-wise sigmoid gate), grouped top-k sigmoid MoE (n_exp_group groups, top n_exp_group_used),
+    // post-SiLU clamped SwiGLU, 1-layer NextN MLA+MoE MTP block.
+    int64_t n_exp_group = 0, n_exp_group_used = 0, n_ff_shexp = 0;
+    bool is_bailing_kda(int64_t il) const { return arch == Arch::bailingmoe3 && il < (int64_t) head_kv.size() && head_kv[(size_t) il] == 0; }
+    bool is_bailing_mla(int64_t il) const { return arch == Arch::bailingmoe3 && il < (int64_t) head_kv.size() && head_kv[(size_t) il] != 0; }
 };
 
 struct EngineOptions {

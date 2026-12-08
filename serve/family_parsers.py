@@ -25,6 +25,9 @@ trained on; llama.cpp's parsers agree):
            (TK the GGUF vocabulary's suffix, :6124c78e; several calls per block; the thinking's tags carry it too)
     ernie55  <ernie:tool_call>\n<invoke name="NAME"><parameter name="K">V</parameter></invoke>\n</ernie:tool_call>
              (several invokes per block; serve/test_ernie55.py checks it against the release's decoding_ernie.py)
+    inkling2 <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
+             (structured special-token blocks; Inkling2Parser)
+    ling3    <tool_call>NAME\n<arg_key>K</arg_key>\n<arg_value>V</arg_value>\n</tool_call>  (GLM-style; Ling3Syntax)
 
 A string value is the text as written; any other value is JSON (`string="false"` says so in DeepSeek's text; for the others
 the tool's schema does - its "type" or the union of its anyOf / oneOf branches, and a union that allows a string keeps the
@@ -378,8 +381,37 @@ class ErnieSyntax(Syntax):
         return self.opener + "\n" + '<invoke name="' + (f'{name}">' if name else "")
 
 
+class Inkling2Syntax(Syntax):
+    """Inkling 2 (arch inkling2): structured special-token message blocks
+    (block grammar follows llama.cpp common/parsers/inkling.cpp, MIT):
+      <|message_model|><|content_thinking|>...<|end_message|>
+      <|message_model|><|content_text|>...<|end_message|>
+      <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
+      <|message_model|>NAME<|content_invoke_tool_text|>...<|end_message|>
+    Ended by <|content_model_end_sampling|> (EOS). Parsed by Inkling2Parser."""
+    key = "inkling2"
+    opener = "<|message_model|>"
+    closer = "<|end_message|>"
+    think_start = "<|content_thinking|>"
+    think_end = "<|end_message|>"
+    exact_answer = True
+    calls_need_tools = True
+
+    def forced(self, name):
+        if not name:
+            return "<|message_model|>"
+        return f'<|message_model|>{name}<|content_invoke_tool_json|>{{"name":{json.dumps(name, ensure_ascii=False)},"args":'
+
+
+class Ling3Syntax(GlmSyntax):
+    """Ling-3.1-flash (arch bailingmoe3): GLM-style `<tool_call>NAME\\n<arg_key>K</arg_key>\\n<arg_value>V</arg_value>\\n</tool_call>`.
+    The generation prompt already opens `<think>` when thinking is on (`opens_think = False`) and closes `<think></think>` when off."""
+    key = "ling3"
+    calls_need_tools = True
+
+
 SYNTAXES = {s.key: s for s in (QwenSyntax(), MimoSyntax(), GlmSyntax(), DeepseekSyntax(), Deepseek41Syntax(), Hy4Syntax(),
-                               ErnieSyntax())}
+                               ErnieSyntax(), Inkling2Syntax(), Ling3Syntax())}
 
 
 def value_end(x: Syntax, text: str, final: bool = False) -> int:
@@ -965,10 +997,257 @@ class FamilyParser:
         return out
 
 
+class Inkling2Parser:
+    """Streaming block parser for Inkling 2 structured output tokens (same Event interface as FamilyParser).
+
+    Each model block starts with `<|message_model|>` followed by an optional tool name and a content marker
+    (`<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`, `<|content_invoke_tool_text|>`)
+    and ends with `<|end_message|>`.
+    """
+    HEADER = "<|message_model|>"
+    THINK = "<|content_thinking|>"
+    TEXT = "<|content_text|>"
+    TOOL_JSON = "<|content_invoke_tool_json|>"
+    TOOL_TEXT = "<|content_invoke_tool_text|>"
+    END = "<|end_message|>"
+    EOS = "<|content_model_end_sampling|>"
+    _BLOCK_TAGS = (THINK, TEXT, TOOL_JSON, TOOL_TEXT)
+    _HEADER_TAGS = (THINK, TEXT, TOOL_JSON, TOOL_TEXT, END, EOS, HEADER)
+    _BOUNDARY_TAGS = (HEADER, END, EOS)
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
+        self.x = SYNTAXES["inkling2"]
+        self.schemas = {t["name"]: t for t in (tools or []) if isinstance(t, dict) and "name" in t}
+        self.stream_tools = stream_tools
+        self.thinking = thinking
+        self.state = "open" if thinking else "content"
+        self._mode = "between"       # between | header | thinking | text | tool_json | tool_text
+        self.buf = ""
+        self.pending: list = []
+        self.rescued = 0
+        self.refused = 0
+        self._call_name = ""
+        self._call_cur: ToolCall | None = None
+        self._call_announced = False
+        self._call_body = ""
+        self._call_idx = 0
+
+    @property
+    def can_open_call(self) -> bool:
+        """True only between closed message blocks, where a forced `<|message_model|>...` call may open cleanly."""
+        return self._mode == "between"
+
+    def _emit_tool_done(self, raw_body: str, is_json: bool) -> list[Event]:
+        out: list[Event] = []
+        name = self._call_name
+        args_obj: dict = {}
+        if is_json:
+            try:
+                parsed = json.loads(raw_body)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                if isinstance(parsed.get("name"), str) and parsed["name"]:
+                    name = parsed["name"]
+                if isinstance(parsed.get("args"), dict):
+                    args_obj = parsed["args"]
+                elif isinstance(parsed.get("arguments"), dict):
+                    args_obj = parsed["arguments"]
+                elif "args" not in parsed and "arguments" not in parsed:
+                    args_obj = parsed
+                else:
+                    args_obj = {"arguments": parsed.get("args", parsed.get("arguments"))}
+            else:
+                args_obj = {"raw": raw_body}
+        else:
+            try:
+                parsed = json.loads(raw_body)
+                args_obj = parsed if isinstance(parsed, dict) else {"input": raw_body}
+            except ValueError:
+                args_obj = {"input": raw_body}
+        call = ToolCall(name=name, arguments=args_obj)
+        if self._call_cur is not None:
+            call.id = self._call_cur.id
+        if self.stream_tools:
+            if not self._call_announced:
+                out.append(Event("tool_start", call=call))
+            out.append(Event("tool_args", json.dumps(args_obj, ensure_ascii=False), call=call))
+        out.append(Event("tool_call", call=call))
+        self._call_name = ""
+        self._call_cur = None
+        self._call_announced = False
+        self._call_body = ""
+        self._call_idx += 1
+        return out
+
+    def feed(self, text: str) -> list[Event]:
+        if not text:
+            return []
+        self.buf += text
+        out: list[Event] = []
+        while self.buf:
+            if self._mode == "between":
+                if self.buf.startswith(self.EOS):
+                    self.buf = self.buf[len(self.EOS):]
+                    continue
+                if self.buf.startswith(self.END):
+                    self.buf = self.buf[len(self.END):]
+                    continue
+                if self.buf.startswith(self.HEADER):
+                    self.buf = self.buf[len(self.HEADER):]
+                    self._mode = "header"
+                    self.state = "open"
+                    continue
+                # Find the earliest special boundary tag
+                positions = [(self.buf.find(t), t) for t in self._BOUNDARY_TAGS if self.buf.find(t) >= 0]
+                if positions:
+                    i, _ = min(positions)
+                    if i > 0:
+                        self.state = "content"
+                        out.append(Event("content", self.buf[:i]))
+                        self.buf = self.buf[i:]
+                    continue
+                keep = hold(self.buf, self._BOUNDARY_TAGS)
+                emit = len(self.buf) - keep
+                if emit > 0:
+                    self.state = "content"
+                    out.append(Event("content", self.buf[:emit]))
+                    self.buf = self.buf[emit:]
+                return out
+
+            elif self._mode == "header":
+                # Find earliest block marker or boundary tag (END, EOS, or a fresh HEADER) after <|message_model|>
+                hit_pos, hit_tag = -1, ""
+                for tag in self._HEADER_TAGS:
+                    idx = self.buf.find(tag)
+                    if idx >= 0 and (hit_pos < 0 or idx < hit_pos):
+                        hit_pos, hit_tag = idx, tag
+                if hit_pos >= 0:
+                    raw_prefix = self.buf[:hit_pos]
+                    prefix = raw_prefix.strip()
+                    self.buf = self.buf[hit_pos + len(hit_tag):]
+                    if hit_tag == self.THINK:
+                        self._mode = "thinking"
+                        self.state = "reasoning"
+                    elif hit_tag == self.TEXT:
+                        self._mode = "text"
+                        self.state = "content"
+                    elif hit_tag in (self.END, self.EOS):
+                        if prefix:
+                            out.append(Event("content", raw_prefix))
+                        self._mode = "between"
+                        self.state = "content"
+                    elif hit_tag == self.HEADER:
+                        if prefix:
+                            out.append(Event("content", raw_prefix))
+                        self._mode = "header"
+                        self.state = "open"
+                    elif not self.schemas:
+                        # Inkling2Syntax.calls_need_tools: never emit tool calls when no tools are declared
+                        self._mode = "text"
+                        self.state = "content"
+                        out.append(Event("content", self.HEADER + raw_prefix + hit_tag))
+                    else:
+                        self._call_name = prefix
+                        self._call_body = ""
+                        self._call_cur = ToolCall(name=prefix, arguments={})
+                        self._call_announced = False
+                        self._mode = "tool_json" if hit_tag == self.TOOL_JSON else "tool_text"
+                        self.state = "call"
+                        if self.stream_tools and self._call_name:
+                            self._call_announced = True
+                            out.append(Event("tool_start", call=self._call_cur))
+                    continue
+                # Still waiting for the block marker after <|message_model|>[NAME]
+                return out
+
+            elif self._mode in ("thinking", "text"):
+                kind = "reasoning" if self._mode == "thinking" else "content"
+                end_pos = self.buf.find(self.END)
+                eos_pos = self.buf.find(self.EOS)
+                if end_pos >= 0 and (eos_pos < 0 or end_pos < eos_pos):
+                    if end_pos > 0:
+                        out.append(Event(kind, self.buf[:end_pos]))
+                    self.buf = self.buf[end_pos + len(self.END):]
+                    self._mode = "between"
+                    self.state = "content"
+                    continue
+                if eos_pos >= 0:
+                    if eos_pos > 0:
+                        out.append(Event(kind, self.buf[:eos_pos]))
+                    self.buf = self.buf[eos_pos + len(self.EOS):]
+                    self._mode = "between"
+                    self.state = "content"
+                    continue
+                keep = hold(self.buf, (self.END, self.EOS))
+                emit = len(self.buf) - keep
+                if emit > 0:
+                    out.append(Event(kind, self.buf[:emit]))
+                    self.buf = self.buf[emit:]
+                return out
+
+            else:  # tool_json | tool_text
+                end_pos = self.buf.find(self.END)
+                eos_pos = self.buf.find(self.EOS)
+                if end_pos >= 0 and (eos_pos < 0 or end_pos < eos_pos):
+                    self._call_body += self.buf[:end_pos]
+                    self.buf = self.buf[end_pos + len(self.END):]
+                    out += self._emit_tool_done(self._call_body, self._mode == "tool_json")
+                    self._mode = "between"
+                    self.state = "content"
+                    continue
+                if eos_pos >= 0:
+                    self._call_body += self.buf[:eos_pos]
+                    self.buf = self.buf[eos_pos + len(self.EOS):]
+                    out += self._emit_tool_done(self._call_body, self._mode == "tool_json")
+                    self._mode = "between"
+                    self.state = "content"
+                    continue
+                keep = hold(self.buf, (self.END, self.EOS))
+                take = len(self.buf) - keep
+                if take > 0:
+                    self._call_body += self.buf[:take]
+                    self.buf = self.buf[take:]
+                return out
+        return out
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out: list[Event] = []
+        if self._mode in ("tool_json", "tool_text"):
+            if reason in (None, "stop") and (self._call_body or self.buf):
+                out += self._emit_tool_done(self._call_body + self.buf, self._mode == "tool_json")
+            self.buf = ""
+            self._call_body = ""
+            self._call_cur = None
+            self._call_announced = False
+            self._mode = "between"
+            self.state = "content"
+            return out
+        if self._mode == "header":
+            self.buf = ""
+            self._mode = "between"
+            self.state = "content"
+            return out
+        if self.buf:
+            if reason not in (None, "stop") and self.buf in (self.END, self.EOS):
+                self.buf = ""
+                return out
+            kind = "reasoning" if self._mode == "thinking" else "content"
+            clean = self.buf.replace(self.END, "").replace(self.EOS, "")
+            if clean:
+                out.append(Event(kind, clean))
+            self.buf = ""
+        self._mode = "between"
+        self.state = "content"
+        return out
+
+
 # ------------------------------------------------------------------------------------------------ entry points
-def make_parser(name: str, thinking: bool, tools=None, stream_tools: bool = True) -> FamilyParser:
-    """The parser of a family (serve/families.py `parser_name`: "glm5", "deepseek4", "deepseek41", "mimo2"; "qwen" is the
-    reference)."""
+def make_parser(name: str, thinking: bool, tools=None, stream_tools: bool = True):
+    """The parser of a family (serve/families.py `parser_name`: "glm5", "deepseek4", "deepseek41", "mimo2", "hy4",
+    "ernie55", "inkling2"; "qwen" is the reference)."""
+    if name == "inkling2":
+        return Inkling2Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
     return FamilyParser(SYNTAXES[name], thinking=thinking, tools=tools, stream_tools=stream_tools)
 
 

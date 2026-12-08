@@ -718,7 +718,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
 /// with the merged batch (mode 8)
 void ExpertPool::native_rows(int mode, int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (mode == 5 && q2_native_kernels(nfmt_->gu_type)) {
+    if (mode == 5 && q2_native_kernels(nfmt_->gu_type) && !nfmt_->mixed_gu() && !nfmt_->post_silu_clamp) {
         // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
         thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
         float* gp[MAXT];

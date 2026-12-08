@@ -33,21 +33,21 @@ python3 serve/quant_check.py --hf ORG/REPO FOLDER
 Choose the quantization size based on your **VRAM + usable RAM**:
 
 - **Fits in VRAM + RAM** (e.g., ERNIE-5.5, Hy4-flash, GLM-5.3, DeepSeek-V4, MiMo-V2.6): all non-VRAM experts stay pinned in RAM with zero SSD reads during inference.
-- **Exceeds VRAM + RAM** (DeepSeek-V4.1-Flash): the engine streams uncached experts from NVMe via `O_DIRECT` into a managed RAM cache (Tier-2a pinned + optional Tier-2b elastic pageable RAM).
+- **Exceeds VRAM + RAM** (DeepSeek-V4.1-Flash, Inkling 2 Small): the engine streams uncached experts from NVMe via `O_DIRECT` into a managed RAM cache (Tier-2a pinned + optional Tier-2b elastic pageable RAM).
 
 ---
 
 ### 2. GPU and VRAM layout
 
-`strata-x` places the dense weights, KV cache, and as many hot routed experts as fit into VRAM; the rest run on the CPU pool (or stream from SSD on DeepSeek-V4.1).
+`strata-x` places the dense weights, KV cache, and as many hot routed experts as fit into VRAM; the rest run on the CPU pool (or stream from SSD on DeepSeek-V4.1 and Inkling 2 Small).
 
 | Hardware setup | What to set in `"args"` / `"env"` |
 | --- | --- |
 | **Single GPU** | Set `"gpu": [0]` (or `--device 0`) and remove `--layer-split`. |
-| **Two GPUs** | Set `"gpu": [0, 1]` (or `--gpus 0,1`; `strata-x` supports 1 or 2 GPUs) and start with `--layer-split auto` (or tune `--layer-split N`, the first layer placed on GPU 1). For DeepSeek-V4.1, split points must keep each shared KV/indexer/candidate source on the same GPU as its consumers (`--layer-split 20` is valid on two cards). |
+| **Two GPUs** | Set `"gpu": [0, 1]` (or `--gpus 0,1`; `strata-x` supports 1 or 2 GPUs) and start with `--layer-split auto` (or tune `--layer-split N`, the first layer placed on GPU 1). For DeepSeek-V4.1, split points must keep each shared KV/indexer/candidate source on the same GPU as its consumers (`--layer-split 20` is valid on two cards). For Inkling 2 Small (`UD-Q2_K_XL` + DSpark), `--layer-split 30` balances global KV layers (5 on GPU 0, 4 on GPU 1) and per-layer expert slots across two equal cards up to 512K context. |
 | **Desktop / display GPU** | Keep desktop memory free with `--vram-reserve-mib` (GPU 0, default `700`) and `--vram-reserve-later-mib` (later GPUs, default `2048`). Increase whichever card drives your monitor if you see desktop stutter or OOMs. |
-| **Mixed-quant VRAM packing** | For DeepSeek-V4.1 mixed-quant sets (e.g., `UD-Q2_K_XL`), enable `STRATA_DSV41_SLOT_SIZES=1` so VRAM slots are sized per layer rather than to the largest expert blob. |
-| **Long context (`100K`–`1M`)** | Enable `STRATA_DSV41_KV_PACK=1` on DeepSeek-V4.1 (lossless bit-exact packed compressed KV). On Hy4-flash, enable `STRATA_HY4_KV_GROW=1` so KV grows on demand instead of reserving full context upfront (already on by default for ERNIE-5.5 via `STRATA_ERNIE_KV_GROW`). |
+| **Mixed-quant VRAM packing** | For SSD-streamed mixed-quant sets (e.g., DeepSeek-V4.1 and Inkling 2 Small `UD-Q2_K_XL`), enable `STRATA_SSD_SLOT_SIZES=1` (`STRATA_DSV41_SLOT_SIZES=1` alias) so VRAM slots are sized per layer rather than to the largest expert blob. |
+| **Long context (`100K`–`1M`)** | Enable `STRATA_DSV41_KV_PACK=1` on DeepSeek-V4.1 (lossless bit-exact packed compressed KV). On Hy4-flash, enable `STRATA_HY4_KV_GROW=1` so KV grows on demand instead of reserving full context upfront (already on by default for ERNIE-5.5 via `STRATA_ERNIE_KV_GROW`, and for Inkling 2 Small above 32K context via `STRATA_SSD_KV_GROW` / `STRATA_INKLING2_KV_GROW`). |
 | **Warm startup** | Point `--expert-profile` at a profile file so VRAM loads hot experts from token 0 instead of warming up from scratch. Profiles are not shipped in git: `serve/server.py` drops a missing `--expert-profile` automatically on cold start (while direct `strata-x` fails if the file does not exist). To learn and persist a base profile on a fresh setup, set `"expert_profile_save": "<path>"` and `"expert_profile_save_every": 10` in your local config (as in `strata-dsv41.json`; `0` saves on exit only). `strata-dsv41-native.json` and `strata-dsv41-ud-q2kxl.json` point at strong-need profiles (`*-strong-5.txt`, built from a learned base profile + `STRATA_DSV41_LEAD_TRACE` with `STRATA_DSV41_ROUTE_BIAS_PROMPT` unset/`0` via `moex/tools/dsv41/strong_profile.py`) and omit `"expert_profile_save"` so frequency saves do not overwrite the strong-need order. Because `serve/server.py` substitutes an existing `"expert_profile_save"` file in place of `--expert-profile` whenever `--expert-profile` is present in `"args"`, its model shape matches, and (for packs with `experts.tsv`) the pack's `experts.tsv` digest matches, remove `"expert_profile_save"` after generating a static `*-strong-5.txt` profile; or when using `strong_profile.py --strong-column` with `STRATA_DSV41_STRONG_LEARN=1`, write the 4-column seed directly to the `"expert_profile_save"` path (or remove the old 3-column learned file and point `"expert_profile_save"` at the seed). |
 
 ---
@@ -59,10 +59,12 @@ Choose the quantization size based on your **VRAM + usable RAM**:
 - **`--resident-headroom-gib G`** (default `28`): RAM left free for the OS and other apps when sizing the pinned RAM copy of non-VRAM experts.
   - On a **dedicated / headless server**, you can lower this (for example `8`–`16`) to pin more experts in RAM.
   - On a **shared desktop**, keep generous headroom (`20`–`28`+) to avoid desktop freezes or kswapd stalls.
-- **`STRATA_DSV41_HUGE_PIN=1`**: requests 2 MiB huge pages for the RAM copy (and DeepSeek-V4.1's SSD cache), reducing TLB pressure and pin time; pair with `STRATA_DSV41_FAST_PIN=1` (or `STRATA_ARENA_PREFAULT=1` for the `PinnedArena` RAM copy only — DeepSeek-V4.1's SSD cache requires `STRATA_DSV41_FAST_PIN=1`) to enable paced prefaulting (`fault_in_paced`) that aborts huge-page allocation if compaction stalls appear.
+- **`STRATA_SSD_HUGE_PIN=1`** (or `STRATA_DSV41_HUGE_PIN=1`): requests 2 MiB huge pages for the RAM copy (and the SSD cache), reducing TLB pressure and pin time; pair with `STRATA_SSD_FAST_PIN=1` (`STRATA_DSV41_FAST_PIN=1`, or `STRATA_ARENA_PREFAULT=1` for the `PinnedArena` RAM copy only — the SSD cache requires `STRATA_SSD_FAST_PIN=1`) to enable paced prefaulting (`fault_in_paced`) that aborts huge-page allocation if compaction stalls appear.
 - **`--experts-in-place`**: disables the RAM copy completely and reads non-VRAM experts straight from the mmap'd GGUF (useful when RAM is too small to pin the complement).
 
-#### B. DeepSeek-V4.1 SSD-streaming tier (3-tier: VRAM → RAM cache → NVMe)
+#### B. SSD-streaming tier (DeepSeek-V4.1, Inkling 2 Small — 3-tier: VRAM → RAM cache → NVMe)
+
+> **Switch naming (`STRATA_SSD_*` vs `STRATA_DSV41_*`):** Every shared SSD-tier switch checks the model-agnostic `STRATA_SSD_<NAME>` prefix first and falls back to `STRATA_DSV41_<NAME>` if unset, so existing DeepSeek-V4.1 configs continue to work unchanged while newer SSD-streamed models such as Inkling 2 Small use `STRATA_SSD_*`.
 
 When total experts exceed RAM, size the RAM cache in two layers:
 
@@ -83,7 +85,7 @@ When total experts exceed RAM, size the RAM cache in two layers:
 
 ---
 
-### 4. NVMe streaming, prompt reads, and drive health (DeepSeek-V4.1)
+### 4. NVMe streaming, prompt reads, and drive health (DeepSeek-V4.1 & Inkling 2 Small)
 
 - **Drive protection (`STRATA_DSV41_DRIVE_GUARD=1`, `STRATA_DSV41_EG_GUARD=1`):** Strongly recommended on consumer NVMe drives. Watches `/sys/block/<dev>/stat` every 250 ms and drops `O_DIRECT` concurrency down to 1 reader of 128 KiB pieces if the SSD enters read-disturb/reclaim slow mode, preventing desktop and OS I/O freezes.
 - **Reader concurrency:** `STRATA_DSV41_IO_READERS` (default `12`) controls `O_DIRECT` worker threads; `STRATA_DSV41_BOUNCE=N,M` sizes the pinned bounce ring (`96,32` in the templates). Lower `IO_READERS` on slower or thermal-throttling NVMe drives.
@@ -120,6 +122,7 @@ Speculative drafting never alters the target model's greedy output (and preserve
 | **Hy4-flash** | `--draft-dfly FILE` | `--spec N`, `--spec-policy cost` (default cost-aware gate; `gate` uses `--spec-min-p` only), coupled drafting on by default for DFly2 (`STRATA_SPEC_COUPLED=0` disables) |
 | **MiMo-V2.6-Flash** | `--draft-dflash FILE` | `--spec N`, `--spec-policy cost` (default) |
 | **DeepSeek-V4.1-Flash** | `--draft-dspark FILE` | `--spec 6`, `--spec-min-p 0`, `--spec-policy cost` + `STRATA_DSV41_DSPARK_GATE_CONF=1` (`strata-dsv41-native.json`) or `--spec-policy gate` (`strata-dsv41-ud-q2kxl.json`), `STRATA_DSV41_SPEC_OPT=1`, `STRATA_DSV41_DSPARK_CONF`, `STRATA_DSV41_DSPARK_CUM`, `STRATA_DSV41_DSPARK_GRAPH=1`, `STRATA_DSV41_DSPARK_LOOKUP=1`, `STRATA_DSV41_DRAFT_Q4_HEAD=1`, `STRATA_DSV41_DRAFT_EXPS_QTYPE=iq2_xxs` + `STRATA_DSV41_DRAFT_EXPS_CACHE=<path>`, `STRATA_DSV41_DSPARK_BF16_MARKOV=1`, `STRATA_DSV41_ARENA_MAPPED=1`. Optional phase-2 filtering: `STRATA_DSV41_SPEC_FILTER=1` (filters tier upkeep & SSD admissions to accepted rows only, and pauses cost-gate exploration during DriveGuard slow mode). Requires the repo's DSpark dense GGUF (`write_dense_gguf.py`) plus `--pack DIR` containing `experts/M0..M2.bin` (`convert_pack.py`); remove `--draft-dspark`/`--spec*` and `--pack` for GGUF-only runs ([`moex/configs/README.md`](../configs/README.md)). |
+| **Inkling 2 Small** | `--draft-dspark FILE` | `--spec 8`, `--spec-policy cost`, `--spec-min-p 0`, `STRATA_SSD_SPEC_OPT=1`, `STRATA_SSD_SPEC_FILTER=1`, `STRATA_SSD_DSPARK_EARLY=1`, `--suffix-draft 3`, `--lookup-window 8`. |
 | **Any family (prompt lookup)** | `--suffix-draft 3` (on by default) | `--lookup-window 8` — zero-VRAM n-gram continuation drafting when output repeats context (code edits, structured formats). Set `--suffix-draft 0` to disable. |
 
 ---
@@ -139,11 +142,11 @@ Speculative drafting never alters the target model's greedy output (and preserve
 ### 8. Conversations, checkpoints, and vision
 
 - **In-conversation checkpoints:** `--prompt-cache-every 65536 --prompt-cache-deep 16` bounds re-read work on long branches and edits.
-- **Multi-conversation RAM & disk parking (DeepSeek-V4 / V4.1):** `--conversation-cache-mib 4096` parks inactive conversations in RAM; add `--conversation-dir <dir>` (with `"conversation_dir"` in the config) to persist parked states across server restarts (state tensors and token hashes only, never raw prompt text).
-- **Vision (DeepSeek-V4.1):**
-  - **On-GPU encoder (templates default):** Pass `--vision-weights` or set `"vision": {"gpu": true, ...}` in the run config to run the in-engine GPU encoder (`src/x/vision.cpp` / `dsv41_vision.cu`, which ignores the five CPU-worker `STRATA_DSV41_VISION_*` switches).
-  - **CPU subprocess worker (`"gpu": false`):** Configure `serve/vision_dsv41.py` with `STRATA_DSV41_VISION_ATTN=fused`, `STRATA_DSV41_VISION_ATTN_ROWS=1024`, `STRATA_DSV41_VISION_DTYPE=fp32`, `STRATA_DSV41_VISION_EARLY=1`, `STRATA_DSV41_VISION_WARMUP=1`.
-  - **Prompt handling (both paths):** `STRATA_DSV41_PIC_MERGE=1` merges picture spans with adjacent text into one prompt batch (works with or without `--draft-dspark`). Add `STRATA_DSV41_PIC_NO_EVICT=1` to stop image-heavy prompts from evicting cached text experts.
+- **Multi-conversation RAM & disk parking (DeepSeek-V4 / V4.1, Inkling 2 Small, Ling-3.1-flash):** `--conversation-cache-mib 4096` parks inactive conversations in RAM; add `--conversation-dir <dir>` (with `"conversation_dir"` in the config) to persist parked states across server restarts (state tensors and token hashes only, never raw prompt text).
+- **Vision (DeepSeek-V4.1, Hy4-flash; experimental on Inkling 2 Small):**
+  - **On-GPU encoder (default in DeepSeek-V4.1 / Hy4 templates; opt-in on Inkling 2):** Pass `--vision-weights` or set `"vision": {"gpu": true, ...}` in the run config to run the in-engine GPU encoder (`src/x/vision.cpp` / `dsv41_vision.cu`, `hy4_vision.cu`, or `inkling2_vision.cu`; weights stay in pinned host RAM and stream into temporary GPU workspace with zero permanent VRAM held between calls). For Inkling 2 Small (experimental — wired and deterministic, not yet reference-checked against llama.cpp `mtmd`), add `"vision": {"mmproj": ".../mmproj-BF16.gguf", "model": ".../processor_config.json", "gpu": true}`; `STRATA_INKLING2_VENC_FUSED=0` falls back from the fused fp32 attention kernel to the cuBLAS SGEMM attention path.
+  - **CPU subprocess worker (`"gpu": false`, DeepSeek-V4.1):** Configure `serve/vision_dsv41.py` with `STRATA_DSV41_VISION_ATTN=fused`, `STRATA_DSV41_VISION_ATTN_ROWS=1024`, `STRATA_DSV41_VISION_DTYPE=fp32`, `STRATA_DSV41_VISION_EARLY=1`, `STRATA_DSV41_VISION_WARMUP=1`.
+  - **Prompt handling (DeepSeek-V4.1):** `STRATA_DSV41_PIC_MERGE=1` merges picture spans with adjacent text into one prompt batch (works with or without `--draft-dspark`). Add `STRATA_DSV41_PIC_NO_EVICT=1` to stop image-heavy prompts from evicting cached text experts.
 
 ---
 
@@ -187,7 +190,7 @@ Every entry below was verified directly against the current `strata-x` source tr
 | `--resident-experts` / `--experts-in-ram` | auto (`-1`) | Sets `experts_in_ram = 1`, capping RAM headroom to `min(resident_headroom_gib, 4.0)` GiB (4 GiB ceiling, not floor). |
 | `--experts-in-place` | auto (`-1`) | Sets `experts_in_ram = 0`, disabling the pinned RAM copy and reading non-VRAM experts directly from mmap'd GGUF. |
 | `--exchange-blobs N` | `96` | Staging blobs reserved for adaptive VRAM swaps. |
-| `--ssd-cache-gib G` | `0` (64 slots) | DeepSeek-V4.1 pinned RAM cache size (GiB) for SSD-streamed experts. |
+| `--ssd-cache-gib G` | `0` (64 slots) | Pinned RAM cache size (GiB) for SSD-streamed experts (DeepSeek-V4.1, Inkling 2 Small, Ling-3.1-flash). |
 | `--arena-thp` | off | Request transparent huge pages (`MADV_HUGEPAGE`) for the RAM copy. |
 | `--threads N` | physical cores − 1 | CPU expert pool worker thread count. |
 | `--no-pin` | pinning on | Disable pinning CPU worker threads to physical cores. |
@@ -210,7 +213,7 @@ Every entry below was verified directly against the current `strata-x` source tr
 | `--prompt-cache-every N` | `16384` | Token interval between automatic prompt checkpoints (e.g., `65536`; `0` = off). |
 | `--prompt-cache-root N` | `2048` | Minimum token position after which the first turn boundary is kept as the root checkpoint (`0` = off). |
 | `--prompt-cache-deep N` | `4` | Deep checkpoint retention slots kept apart from `--prompt-cache` (`0` = off). |
-| `--conversation-cache-mib M` | `0` (off) | RAM budget (MiB) for parking inactive conversations (DeepSeek-V4 / V4.1). |
+| `--conversation-cache-mib M` | `0` (off) | RAM budget (MiB) for parking inactive conversations (DeepSeek-V4 / V4.1, Inkling 2 Small, Ling-3.1-flash). |
 | `--conversation-cache-slots N` | `4` | Max simultaneously parked conversations in RAM. |
 | `--conversation-cache-min-tokens N` | `8192` | Minimum conversation length eligible for parking. |
 | `--conversation-cache-min-free-mib M` | `8192` | Minimum `MemAvailable` (MiB) required before parking a conversation. |
@@ -224,7 +227,7 @@ Every entry below was verified directly against the current `strata-x` source tr
 | `--draft-mtp FILE` | none | External MTP drafter GGUF (DeepSeek-V4). |
 | `--draft-dfly FILE` | none | DFly2 drafter GGUF (Hy4-flash). |
 | `--draft-dflash FILE` | none | DFlash block drafter GGUF (MiMo-V2.6). |
-| `--draft-dspark FILE` | none | DSpark drafter GGUF (DeepSeek-V4 / V4.1). |
+| `--draft-dspark FILE` | none | DSpark drafter GGUF (DeepSeek-V4 / V4.1, Inkling 2 Small). |
 | `--dspark-mask ID` | `-1` (vocab mask) | Mask token ID used in DSpark draft positions. |
 | `--spec N` | `0` | Maximum verify window size (`1 + drafts`, up to `8`). |
 | `--spec-policy cost\|gate` | `cost` | `cost` (any value other than `gate`) = cost-aware expected-tokens/ms gate; `gate` = `--spec-min-p` threshold only. |
@@ -232,7 +235,7 @@ Every entry below was verified directly against the current `strata-x` source tr
 | `--coupled-draft` / `--no-coupled-draft` | off (default-ON for DFly2 and DSV4.1 DSpark+`SPEC_OPT`) | Sample drafts with the request's sampling chain and shared Philox uniform (exact when route bias is off). `--no-coupled-draft` only clears the CLI flag; use `STRATA_SPEC_COUPLED=0` to disable DFly2/`SPEC_OPT` defaults. |
 | `--suffix-draft N` | `3` | Prompt-lookup minimum n-gram match length (`0` = off). |
 | `--lookup-window N` | `0` (auto, up to `8`) | Maximum verify window for prompt-lookup drafts. |
-| `--vision-weights PATH` | none | Vision encoder manifest (DeepSeek-V4.1) or mmproj GGUF (Hy4-flash). |
+| `--vision-weights PATH` | none | Vision encoder manifest (DeepSeek-V4.1) or mmproj GGUF (Hy4-flash, Inkling 2 Small). |
 | `--image-pad ID` | none | Token ID marking image spans in `--serve` mode. |
 | `--serve` | off | Run line-based engine server protocol (used by `serve/server.py`). |
 | `--eos` / `--eos-ids LIST` | vocab EOS | Stop token IDs. |
@@ -248,6 +251,8 @@ Legend for **Exact?**:
 - **Exact** — does not change model outputs.
 - **Exact (no bias)** — exact when route bias is off; can shift cache residency and therefore routing/outputs when route bias is on.
 - **Changes output** — alters routing or numerical rounding by design.
+
+> **Prefix equivalence for SSD-tier switches:** Every shared SSD-tier switch in §§B.1–B.5 (streaming, elastic cache, lend buffer, prompt streaming, route bias, split head, `STOP_LAYERS`, `PROMPT_CACHE_GUARD`, `ROOT_AT_SYSTEM`, `SPEC_OPT`, `SPEC_FILTER`, `DSPARK_EARLY`, `SUFFIX_POOL`, `LOOKUP_CHAIN`, `MISS_BUDGET`, `SPEC_PIPE`), plus `HASH_POOL`, `HASH_WIDE`, `ROUTE_PUBLISH`, and `DM_ALIAS` in §B.9, accepts the model-agnostic **`STRATA_SSD_<NAME>`** prefix first and falls back to **`STRATA_DSV41_<NAME>`** when unset (`src/x/ssd_policy.hpp`). `STRATA_MMVQ_GROUPED_FAST` and `STRATA_X_FP8_MMA` check their own primary name (`STRATA_MMVQ_GROUPED_FAST` / `STRATA_X_*`) first and fall back to `STRATA_SSD_*` / `STRATA_DSV41_*`. DeepSeek-V4.1, Inkling 2 Small, and Ling-3.1-flash share the SSD tier; DeepSeek-V4.1-only switches (Engram, vision, DSV4.1-specific kernel fusions, other `DSPARK_*`, `DRAFT_*`, `SPEC_SLOW_*`, `ARENA_MAPPED`, `KV_PACK`, `TAIL_BATCH`, `TAIL_AHEAD`, `RING_KEEP`, `REPLAY_CONE`, `LAST_RING`, `DENSE_Q6K`/`Q8`) stay under `STRATA_DSV41_*`.
 
 #### 1. Core memory, VRAM & multi-GPU layout
 | Switch | Default | Scope | Exact? | Purpose |
@@ -274,9 +279,9 @@ Legend for **Exact?**:
 | `STRATA_DSV41_IO_READERS` | `12` (`1`–`16`) | DSV4.1 | Exact | Total `O_DIRECT` reader threads in the shared `ExpertIo` pool. |
 | `STRATA_DSV41_AHEAD_READERS` | `min(2, IO_READERS)` | DSV4.1 | Exact | Max concurrent non-demand read-ahead jobs inside the shared `IO_READERS` pool (clamped `1..IO_READERS`). |
 | `STRATA_IO_THREADS` | `16` (Linux) / `4` (Windows) | All (`direct_file.cpp`, e.g. `EG_READER`) | Exact | Issuing threads (`1`–`64`) for `DirectFile` / `PleReader` I/O. |
-| `STRATA_DSV41_BOUNCE` | default ring | DSV4.1 | Exact | `N,M` pinned bounce slots for prompt streaming (GPU 0, later GPUs; `96,32` in templates). |
-| `STRATA_DSV41_BOUNCE_CACHE` | `0` | DSV4.1 | Exact (no bias) | Repurpose idle prompt `rbounce` pinned buffers as extra Tier-2a SSD cache slots during decode (skipped during startup `CACHE_WARM`; untouched bounce slots are restored intact after prompts). |
-| `STRATA_DSV41_ASYNC_KHASH` | `0` | DSV4.1 | Exact | Offload first-time SSD expert record hashing onto a background worker thread during swap issue and synchronize before swap finalization (`finalize_swaps`). |
+| `STRATA_DSV41_BOUNCE` | default ring | DSV4.1 / Inkling 2 | Exact | `N,M` pinned bounce slots for prompt streaming (GPU 0, later GPUs; `96,32` in templates). |
+| `STRATA_DSV41_BOUNCE_CACHE` | `0` | DSV4.1 / Inkling 2 (`STRATA_SSD_*` alias) | Exact (no bias) | Repurpose idle prompt `rbounce` pinned buffers as extra Tier-2a SSD cache slots during decode (skipped during startup `CACHE_WARM`; untouched bounce slots are restored intact after prompts). |
+| `STRATA_DSV41_ASYNC_KHASH` | `0` | DSV4.1 / Inkling 2 (`STRATA_SSD_*` alias) | Exact | Offload first-time SSD expert record hashing onto a background worker thread during swap issue and synchronize before swap finalization (`finalize_swaps`). |
 | `STRATA_DSV41_DRIVE_GUARD` | `0` | DSV4.1 | Exact | Monitor NVMe latency every 250 ms; throttle to slow-mode floor during SSD slow mode (`1` = adaptive, `floor` = hold continuously at floor). |
 | `STRATA_DSV41_GUARD_FLOOR` | `0` | DSV4.1 (`drive_guard.hpp`) | Exact | Slow-mode concurrency floor level (`0..kTop-1`; `0` = 1 reader of 128 KiB calls) used when `DRIVE_GUARD` engages. |
 | `STRATA_DSV41_CACHE_WARM` | `0` | DSV4.1 | Exact (no bias) | Pre-fill the SSD RAM cache at startup with hottest `--expert-profile` experts. |
@@ -310,9 +315,9 @@ Legend for **Exact?**:
 | `STRATA_DSV41_WINDOW_GATE` | `0` | DSV4.1 | Exact | Compute each layer's routing across all chunks in a layer-major window (and deferred tails) before reading experts from SSD. |
 | `STRATA_DSV41_TAIL_BATCH` | `0` | DSV4.1 (2 GPUs) | Exact | Defer bounded-replay upper-layer tails to one combined streaming pass after chunks finish. |
 | `STRATA_DSV41_TAIL_BATCH_DSPARK` | `0` | DSV4.1 + DSpark | Exact | Opt-in to allow `TAIL_BATCH` (and `RING_KEEP` / `TAIL_AHEAD`) when `--draft-dspark` is active. |
-| `STRATA_DSV41_TAIL_LEND_LM` | `0` | DSV4.1 (2 GPUs) | Exact (no bias) | Allow deferred-tail lending to borrow up to `lendable_lm()` VRAM slots (matching layer-major lending depth); also enables opt-in `TAIL_AHEAD` refinements (pre-replay layer prefetch when `RING_KEEP` does not fit, finished-layer victim preference, unpinned strong-tick preservation, Engram-hold yielding, and pre-tail pin release). |
-| `STRATA_DSV41_LM_ROUTE_AHEAD` | `0` | DSV4.1 (2 GPUs) | Exact (no bias) | In gated multi-chunk layer-major prompt windows and deferred tails (`WINDOW_GATE=1`), route each chunk right after its attention pass and start SSD reads / ring H2D copies incrementally ahead of full-layer completion (supersedes `STRATA_DSV41_LM_GUESS` in gated windows and deferred tails). |
-| `STRATA_DSV41_DEEP_RING` | `0` | DSV4.1 (2 GPUs) | Exact (no bias) | Enable host SSD-cache read-ahead past the prompt share on GPU 0's layer-major windows (`deep_cap = hp.n_expert` when unset, scoped to GPU 0's layers and restored after the window loop) and release completed GPU 0 layer pins after each layer (`dpin` only on non-last windows so long-share `ppin` stays intact; both on the last window). |
+| `STRATA_DSV41_TAIL_LEND_LM` | `0` | DSV4.1 (2 GPUs; `STRATA_SSD_*` alias) | Exact (no bias) | Allow deferred-tail lending to borrow up to `lendable_lm()` VRAM slots (matching layer-major lending depth); also enables opt-in `TAIL_AHEAD` refinements (pre-replay layer prefetch when `RING_KEEP` does not fit, finished-layer victim preference, unpinned strong-tick preservation, Engram-hold yielding, and pre-tail pin release). |
+| `STRATA_DSV41_LM_ROUTE_AHEAD` | `0` | DSV4.1 / Inkling 2 (2 GPUs; `STRATA_SSD_*` alias) | Exact (no bias) | In gated multi-chunk layer-major prompt windows and deferred tails (`WINDOW_GATE=1`), route each chunk right after its attention pass and start SSD reads / ring H2D copies incrementally ahead of full-layer completion (supersedes `STRATA_DSV41_LM_GUESS` in gated windows and deferred tails). |
+| `STRATA_DSV41_DEEP_RING` | `0` | DSV4.1 / Inkling 2 (2 GPUs; `STRATA_SSD_*` alias) | Exact (no bias) | Enable host SSD-cache read-ahead past the prompt share on GPU 0's layer-major windows (`deep_cap = hp.n_expert` when unset, scoped to GPU 0's layers and restored after the window loop) and release completed GPU 0 layer pins after each layer (`dpin` only on non-last windows so long-share `ppin` stays intact; both on the last window). |
 | `STRATA_DSV41_RING_KEEP` | `0` | DSV4.1 | Exact | Keep single-layer GPU 1 experts in the ring across chunks (also defers single tail piece on 3+ chunk calls). |
 | `STRATA_DSV41_TAIL_AHEAD` | `0` | DSV4.1 | Exact (no bias) | Pre-read (or pin-only when `WINDOW_GATE` + prompt route bias are active) deferred-tail experts during the last window. |
 | `STRATA_DSV41_REPLAY_CONE` | `0` | DSV4.1 | Exact | Skip upper-layer rows outside the causal cone needed by the last token / checkpoints (`1` = disabled under DSpark, used in `strata-dsv41.json`; `2` = also enabled under `--draft-dspark` when DSpark does not read the final layer and `dsp_rows <= 128`, used in `-native` / `-ud-q2kxl`). |
@@ -345,9 +350,9 @@ Legend for **Exact?**:
 #### 4. Route bias & output-changing switches
 | Switch | Default | Scope | Exact? | Purpose |
 | --- | --- | --- | --- | --- |
-| `STRATA_DSV41_ROUTE_BIAS` | `0` | DSV4.1 | **Changes output** | Penalty subtracted from uncached SSD experts' router scores during decode (`0.3` in `strata-dsv41.json` and `strata-dsv41-native.json`; `0.5` in `strata-dsv41-ud-q2kxl.json`). |
-| `STRATA_DSV41_ROUTE_BIAS_PROMPT` | `0` | DSV4.1 | **Changes output** | Apply route bias during prompt streaming as well as decode (`1` in `strata-dsv41-ud-q2kxl.json`). |
-| `STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN` | `ROUTE_BIAS` | DSV4.1 | **Changes output** | Separate route-bias margin used during prompt streaming (`0.3` in `strata-dsv41-ud-q2kxl.json`). |
+| `STRATA_DSV41_ROUTE_BIAS` | `0` | DSV4.1 / Inkling 2 / Ling-3 | **Changes output** | Penalty subtracted from uncached SSD experts' router scores during decode (`0.3` in `strata-dsv41.json` and `strata-dsv41-native.json`; `0.5` in `strata-dsv41-ud-q2kxl.json`; unset in Inkling 2 and Ling-3 templates). |
+| `STRATA_DSV41_ROUTE_BIAS_PROMPT` | `0` | DSV4.1 / Inkling 2 / Ling-3 | **Changes output** | Apply route bias during prompt streaming as well as decode (`1` in `strata-dsv41-ud-q2kxl.json`; unset in Inkling 2 and Ling-3 templates). |
+| `STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN` | `ROUTE_BIAS` | DSV4.1 / Inkling 2 / Ling-3 | **Changes output** | Separate route-bias margin used during prompt streaming (`0.3` in `strata-dsv41-ud-q2kxl.json`). |
 | `STRATA_DSV41_ROUTE_BIAS_REFRESH` | `0` | DSV4.1 | **Changes output** | Rebuild the prompt route-bias table partway through a prompt (between windows, before tails, after reset; can vary across runs with concurrent stages). |
 | `STRATA_DSV41_PEN_DEVICE` | `0` | DSV4.1 | Exact | Upload route-penalty table to device memory once per update instead of mapped host reads. |
 | `STRATA_X_TC3` | `0` | All families | **Changes output** | Run prompt BF16/FP8 dense projections on tensor cores (`1` in ERNIE-5.5 template). |
@@ -359,7 +364,12 @@ Legend for **Exact?**:
 | --- | --- | --- | --- | --- |
 | `STRATA_SPEC_COUPLED` | unset (auto) | All families | Exact (no bias) | `1` enables coupled draft sampling; `0` disables default coupled drafting on DFly2 and DSV4.1 DSpark+`SPEC_OPT` (does not override `--coupled-draft` or per-request settings). |
 | `STRATA_DSV41_SPEC_OPT` | `0` | DSV4.1 | Exact (no bias) | Enables DSpark cost-aware window gating (subtracting SSD wait from verify cost), coupled DSpark drafting, and robust gate smoothing. |
-| `STRATA_DSV41_SPEC_FILTER` | `0` | DSV4.1 | Exact (no bias) | Filters VRAM tier upkeep and SSD Strong-SLRU promotions to accepted draft rows only, and pauses cost-gate exploration while `DRIVE_GUARD` is engaged. |
+| `STRATA_DSV41_SPEC_FILTER` | `0` | DSV4.1 / Inkling 2 | Exact (no bias) | Filters VRAM tier upkeep and SSD Strong-SLRU promotions to accepted draft rows only, and pauses cost-gate exploration while `DRIVE_GUARD` is engaged. |
+| `STRATA_SSD_DSPARK_EARLY` | `0` | Inkling 2 + DSpark | Exact | Early-stops the sequential DSpark Markov head once the renewal-reward upper bound proves no further draft can beat the current cost-gate choice (`STRATA_DSV41_DSPARK_EARLY` alias). |
+| `STRATA_SSD_SUFFIX_POOL` | `0` | All families (`STRATA_X_SUFFIX_POOL` / `STRATA_DSV41_SUFFIX_POOL` aliases) | Exact (no bias) | Keep earlier turns in the suffix-lookup pool across requests with turn-boundary sentinels and incremental prefix bridging, and allow a long verbatim suffix match (`>= 10` tokens, `>= 2` continuation) to override an uncertain first draft (`< 0.45`). |
+| `STRATA_SSD_LOOKUP_CHAIN` | `0` | All families (`STRATA_X_LOOKUP_CHAIN` / `STRATA_DSV41_LOOKUP_CHAIN` aliases) | Exact (no bias) | Chain suffix-lookup continuations after confident MTP/DSpark/DFlash drafts up to the active window cap (`SuffixDrafter::propose_after` + `DraftPolicy::chain`). |
+| `STRATA_SSD_MISS_BUDGET` | `0` | SSD-streamed families (`STRATA_DSV41_MISS_BUDGET` alias) | Exact (no bias) | Track row-0 base SSD wait separately from marginal per-draft-row SSD wait inside `DflashGate` so both `--spec-policy cost` and `--spec-policy gate` trim draft budgets during SSD-heavy stretches. |
+| `STRATA_SSD_SPEC_PIPE` | `0` | 2-GPU graph-captured decode (`STRATA_X_SPEC_PIPE` / `STRATA_DSV41_SPEC_PIPE` aliases) | Exact (no bias) | Pipeline two-GPU speculative verification (`T >= 4`) by splitting each window into halves `A` and `B`, overlapping GPU 1 on `A` with GPU 0 on `B` and skipping GPU 1 on `B` when `A` rejects early or hits EOS/`max_new`. On CPU-pool-bound SSD-streamed models, splitting `T` reduces cross-token CPU expert batching and hurts high-acceptance decode; leave off unless GPU decode dominates. |
 | `STRATA_DSV41_DSPARK_CONF` | `0` | DSV4.1 + DSpark | Exact (no bias) | Per-draft DSpark confidence-head floor (`0.60`–`0.65` in templates). |
 | `STRATA_DSV41_DSPARK_CUM` | `0` | DSV4.1 + DSpark | Exact (no bias) | Cumulative DSpark confidence product floor (`0.50`–`0.55` in templates). |
 | `STRATA_DSV41_DSPARK_GATE_CONF` | `0` | DSV4.1 + DSpark | Exact (no bias) | Feed DSpark confidence-head probabilities into the cost-aware gate (`1` in native template). |
@@ -424,8 +434,9 @@ Legend for **Exact?**:
 | `STRATA_MX512_PF` | `0` (rows) | AVX-512 CPUs (MXFP4) | Exact | Software prefetch row distance for MXFP4 AVX-512 rows (`0` = off). |
 | `STRATA_NO_MX512` | off (unset) | AVX-512 CPUs (MXFP4) | Exact | Disable the 512-bit MXFP4 CPU kernel (falls back to AVX2 / ggml); any set value disables. |
 | `STRATA_MX256_MIN` / `STRATA_MX256_PF` / `STRATA_NO_MX256` | `4` / `0` / off (unset) | AVX2 CPUs (MXFP4) | Exact | Multi-token threshold, prefetch row distance, or disable for AVX2 MXFP4 kernel. |
-| `STRATA_IQ512_ZMM` | `0` | AVX-512BW CPUs (`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S`/`IQ4_XS`) | Exact | 512-bit ZMM decode/multiply path inside `iq_avx2.cpp` for `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, and `IQ4_XS` (`1` in `strata-dsv41-native.json` and `strata-dsv41-ud-q2kxl.json`). For `IQ2`/`IQ3` formats, reached when `iq512_rows_ok()` is false (non-VNNI CPUs with `STRATA_IQ512_BW` unset, or any AVX-512BW CPU with `STRATA_NO_IQ512` set); for `IQ4_XS` (not in `iq_avx512.cpp`), reached on non-VNNI AVX-512BW CPUs even when `STRATA_IQ512_BW=1`, and not reached on AVX-512-VNNI CPUs even with `STRATA_NO_IQ512=1`. |
+| `STRATA_IQ512_ZMM` | `0` | AVX-512BW CPUs (`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S`/`IQ4_XS`) | Exact | 512-bit ZMM decode/multiply path inside `iq_avx2.cpp` for `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, and `IQ4_XS` (`1` in `strata-dsv41-native.json`, `strata-dsv41-ud-q2kxl.json`, and `strata-inkling2-ud-q2kxl.json`). For `IQ2`/`IQ3` formats, reached when `iq512_rows_ok()` is false (non-VNNI CPUs with `STRATA_IQ512_BW` unset, or any AVX-512BW CPU with `STRATA_NO_IQ512` set); for `IQ4_XS` (not in `iq_avx512.cpp`), reached on non-VNNI AVX-512BW CPUs even when `STRATA_IQ512_BW=1`, and not reached on AVX-512-VNNI CPUs even with `STRATA_NO_IQ512=1`. |
 | `STRATA_IQ512_BW` / `STRATA_NO_IQ512` | `0` / off (unset) | AVX-512BW CPUs (IQ2/IQ3) | Exact | Opt in to `iq_avx512.cpp` on AVX-512BW-without-VNNI CPUs (`=1`; overrides and bypasses `STRATA_IQ512_ZMM`), or disable `iq_avx512.cpp` (any set value). |
+| `STRATA_IQ512_BW_MIN` | `1` | AVX-512 CPUs (IQ2/IQ3) | **Changes output** | Minimum token-group size to prefer the AVX-512 `iq512` kernel over the AVX2 `iq256` kernel; values `> 1` change rounding by group size even when `STRATA_IQ_MT_MIN=1` is set. |
 | `STRATA_IQ_GATHER` | off (unset) | AVX-512BW CPUs (IQ2/IQ3) | Exact | Opt in to AVX-512 gather lookups; **any** set value (including `0`) turns it ON — leave unset to disable. |
 | `STRATA_IQ_MT_MIN` | `2` (or `1` on gathered AVX2 IQ) | IQ2/IQ3 | Exact (rounding on 1-tok) | Min tokens per expert for multi-token IQ kernel (`1` in `strata-dsv41-native.json` and `strata-dsv41-ud-q2kxl.json`). |
 | `STRATA_IQ3S_MT1` | off (unset) | IQ3_S (gathered AVX2) | Exact (1-tok rounding) | Use multi-token IQ3_S kernel for 1-token groups; **any** set value (including `0`) turns it ON — leave unset to disable. |
@@ -443,10 +454,22 @@ Legend for **Exact?**:
 | `STRATA_HY4_KV_GROW` | `0` | Hy4-flash | Exact | Allocate Hy4 sparse KV cache dynamically as context grows (`1` in `strata-hy4.json`). |
 | `STRATA_HY4_KV_GROW_INIT` / `STRATA_HY4_KV_GROW_STEP` | auto | Hy4-flash | Exact | Initial size and growth increment (tokens) for `STRATA_HY4_KV_GROW`. |
 | `STRATA_ERNIE_KV_GROW_INIT` / `STRATA_ERNIE_KV_GROW_STEP` | auto | ERNIE-5.5 | Exact | Initial size and growth increment (tokens) for ERNIE-5.5 dynamic KV (`STRATA_ERNIE_KV_GROW` is on by default). |
+| `STRATA_INKLING2_KV_GROW` / `STRATA_SSD_KV_GROW` | auto (on when `--max-context > 32768`) | Inkling 2 Small | Exact | Allocate Inkling 2 global attention and DSpark global KV caches dynamically via CUDA VMM as context grows (`STRATA_INKLING2_KV_GROW` takes precedence over `STRATA_SSD_KV_GROW` / `STRATA_DSV41_KV_GROW`). |
+| `STRATA_SSD_KV_GROW_INIT` / `STRATA_SSD_KV_GROW_STEP` | `16384` / `16384` | Inkling 2 Small | Exact | Initial mapped rows (min `1024`; `20480` in `strata-inkling2-ud-q2kxl.json`) and growth increment (min `256`) for Inkling 2 dynamic KV (falls back to `STRATA_DSV41_KV_GROW_*`, then `STRATA_HY4_KV_GROW_*`). |
+| `STRATA_INKLING2_MMA_GEMV` | `1` (SM 8.0+) | Inkling 2 Small | **Changes output** (`T >= 2`) | INT8 tensor-core `Q6_K` (`T >= 2`) and `Q8_0` (`T >= 3`) decode projections and LM head on SM 8.0+; Inkling 2 speculative decoding is exact in distribution, and setting `STRATA_INKLING2_MMA_GEMV=0` falls back to `native_mmvq` for output identical to plain decoding. |
 | `STRATA_ERNIE_PERMUTE_COPY` | `0` | ERNIE-5.5 | Exact | Force explicit `permute_abc` layout copies during 1-token ERNIE decode (`T == 1`; prompt streaming `T > 1` always runs them, while `0` skips identity copies in place at `T == 1`). |
-| `STRATA_DSV41_PRELOAD` | `0` (on by default for Hy4 & ERNIE-5.5 one-col BF16/F32 GEMVs) | All families (`kernels.cu`) | Exact | Preload each thread's values/weights before the inner loop in `rms_norm`, `combine_pairs`, and one-column F32/BF16 GEMV kernels (`1` in all three `strata-dsv41*.json` templates; `0` disables Hy4/ERNIE defaults). |
-| `STRATA_DSV41_BF16_W` / `STRATA_DSV41_CAND_ONLY` / `STRATA_DSV41_CAND_STAGE` / `STRATA_DSV41_DM_ALIAS` / `STRATA_DSV41_HC_SPLIT` / `STRATA_DSV41_HEADS_MMVQ` / `STRATA_DSV41_IDX32` / `STRATA_DSV41_MIX_FUSED` / `STRATA_DSV41_MIX_SIDE` / `STRATA_DSV41_WOA_BATCH` / `STRATA_DSV41_HASH_POOL` / `STRATA_DSV41_HASH_WIDE` / `STRATA_DSV41_ROUTE_PUBLISH` | `0` | DSV4.1 | Exact | Opt-in GPU kernel fusions, aliasing, and routing/hash optimizations already enabled together (`1`) in all three `moex/configs/strata-dsv41-*.json` templates. |
-| `STRATA_DSV41_GRAPH_FORK` | `0` | DSV4.1 | Exact | Fork CUDA graph decode streams across parallel work (unset in `moex/configs/strata-dsv41-*.json` templates). |
+| `STRATA_DSV41_PRELOAD` | `0` (on by default for Hy4, ERNIE-5.5, and Inkling 2 BF16/F32 GEMVs and `combine_pairs`) | All families (`kernels.cu`, `dsv4_kernels.cu`) | Exact | Preload each thread's values/weights before the inner loop in `rms_norm`, `combine_pairs`, F32/BF16/FP8 GEMVs (`gemv_f32_w`, `gemv_f32_part_launch`, `gemv_pair_w`, `gemv_bf16_w`, `gemv_fp8_w`), and `dsv4_route` / `dsv4_route_publish` (`1` in all three `strata-dsv41*.json` templates and `strata-inkling2-ud-q2kxl.json`; `0` disables Hy4/ERNIE/Inkling 2 defaults). |
+| `STRATA_DSV41_HASH_POOL` / `STRATA_DSV41_HASH_WIDE` / `STRATA_DSV41_ROUTE_PUBLISH` | `0` | DSV4.1 / Inkling 2 (`STRATA_SSD_*` alias) | Exact | Parallel CPU-pool record hashing, wide hash staging, and async route-table publication (`1` in all three `strata-dsv41-*.json` templates and `strata-inkling2-ud-q2kxl.json`). |
+| `STRATA_DSV41_DM_ALIAS` | `0` | Any family with `n_embd > 2 * n_ff_exp` (`STRATA_SSD_DM_ALIAS` alias) | Exact | Alias prompt MoE down-projection scratch over `gu` rows (`1` in all three `strata-dsv41-*.json` templates; requires `STRATA_X_MOE_ALIAS` on). |
+| `STRATA_DSV41_BF16_W` / `STRATA_DSV41_CAND_ONLY` / `STRATA_DSV41_CAND_STAGE` / `STRATA_DSV41_HC_SPLIT` / `STRATA_DSV41_HEADS_MMVQ` / `STRATA_DSV41_IDX32` / `STRATA_DSV41_MIX_FUSED` / `STRATA_DSV41_MIX_SIDE` / `STRATA_DSV41_WOA_BATCH` | `0` | DSV4.1 | Exact | Opt-in DeepSeek-V4.1 GPU kernel fusions enabled together (`1`) in all three `moex/configs/strata-dsv41-*.json` templates. |
+| `STRATA_B3_KV_GROW` / `STRATA_B3_KV_GROW_INIT` / `STRATA_B3_KV_GROW_STEP` | auto (on when `--max-context > 16384`) / `16384` / `16384` | Ling-3.1-flash | Exact | Dynamic VMM growth for Ling-3 MLA KV caches (disabled if any of `STRATA_SSD_KV_GROW`, `STRATA_DSV41_KV_GROW`, or `STRATA_B3_KV_GROW` is `0`; `INIT`/`STEP` read `STRATA_SSD_KV_GROW_*`, then `STRATA_DSV41_KV_GROW_*`, then `STRATA_B3_KV_GROW_*`). |
+| `STRATA_B3_BF16_ROUTER` | `0` | Ling-3.1-flash | Exact | Store exact BF16-valued F32 MoE routers in BF16 (automatically falls back to F32 if any weight is non-BF16; `1` in `strata-ling3-iq2m.json`). |
+| `STRATA_B3_MTP_CPU` | `0` | Ling-3.1-flash + `--spec` | Exact | Keep NextN MTP routed experts off VRAM on the CPU pool instead of reserving resident VRAM slots. |
+| `STRATA_B3_NO_MLA_MMA` | `0` | Ling-3.1-flash (SM 8.0+) | **Changes output** | Disable the default SM 8.0+ Tensor-Core MLA attention kernel and fall back to the scalar CUDA MLA kernel. |
+| `STRATA_B3_MLA_FAST_FP16` | `0` | Ling-3.1-flash (SM 8.0+) | **Changes output** | Use single-FP16 Q/P operands instead of hi+lo FP16 split pairs in the Tensor-Core MLA attention kernel. |
+| `STRATA_MMVQ_GROUPED_FAST` | `0` | All families (VRAM expert tier, `T >= 4`, `T * k <= 128`; requires `-DSTRATA_COALESCED_GROUPED=ON`; `STRATA_X_MMVQ_GROUPED_FAST` / `STRATA_SSD_MMVQ_GROUPED_FAST` aliases) | **Changes output** | Coalesce duplicate resident expert slots across multi-token verify windows (`T >= 4`) on device so each shared hot expert is loaded and dequantized once per group using 1-warp-per-row kernels (`RPW = 2` for `n_out >= 1024`) and shared-memory LUT staging on IQ formats. Bitwise exact on IQ formats; rounding differs from 4-warp grouped MMVQ on K/Q/FP4 above one-pass row widths. |
+| `STRATA_X_FP8_MMA` | `0` | SM 8.0+ CUDA (`gemv_fp8_w` / `gemv_fp8_heads`; `STRATA_SSD_FP8_MMA` / `STRATA_DSV41_FP8_MMA` aliases) | **Changes output** | Opt-in tensor-core MMA FP8 decode GEMV (`1` = TF32 `m16n8k8`, `2` = BF16 `m16n8k16`, both with exact E4M3 weight decoding and FP32 accumulation; automatically uses scalar warp kernels on small-`T` single-head shapes where warp is faster, and bypassed when `STRATA_DSV41_FP8_ROWS` is set). |
+| `STRATA_DSV41_GRAPH_FORK` | `0` | DSV4.1 | Exact | Fork CUDA graph decode streams across parallel work (`1` in `moex/configs/strata-dsv41-native.json` and `moex/configs/strata-dsv41-ud-q2kxl.json`). |
 
 #### 10. Server (`serve/`) & launcher path switches
 Set these in the environment launching `serve/server.py` (the run config's `"env"` is passed only to engine/vision child processes):
@@ -473,12 +496,12 @@ Set these in the environment launching `serve/server.py` (the run config's `"env
 **Default-ON optimizations & safety guards** (`=0` restores legacy path or disables the guard unless noted; set only for A/B verification or troubleshooting):
 
 - **DeepSeek-V4.1 (and shared ERNIE-5.5 FP8):** `STRATA_DSV41_PROMPT_KEEP`, `STRATA_DSV41_PIN_ASYNC`, `STRATA_DSV41_ASYNC_FILL`, `STRATA_DSV41_DENSE_FP8` (DSV4.1 & ERNIE-5.5), `STRATA_DSV41_EG_GGUF_DIRECT`, `STRATA_DSV41_EG_PRE`, `STRATA_DSV41_EG_SPLIT`, `STRATA_DSV41_REPLAY`, `STRATA_DSV41_SLOT_CHECK_ASYNC`.
-- **ERNIE-5.5 / Hy4 / DeepSeek-V4:** `STRATA_ERNIE_KV_GROW`, `STRATA_ERNIE_IDX_FP8`, `STRATA_ERNIE_MIX_SIDE`, `STRATA_ERNIE_ROUTE_PUBLISH`, `STRATA_ERNIE_ROUTE_WARP`, `STRATA_ERNIE_VHA_SPLIT`, `STRATA_HY4_EG_AHEAD`, `STRATA_HY4_EG_WILLNEED`, `STRATA_HY4_SCORES_MM`, `STRATA_HY4_SCORES_TILE`, `STRATA_HY4_SELECT_SAMPLED`, `STRATA_HY4_VENC_FUSED`, `STRATA_DSV4_NORM_ROPE`, `STRATA_DSV4_MMA`, `STRATA_DSV4_MMA_ATTN`, `STRATA_DSV4_MMA_LID`.
+- **ERNIE-5.5 / Hy4 / DeepSeek-V4 / Inkling 2:** `STRATA_ERNIE_KV_GROW`, `STRATA_ERNIE_IDX_FP8`, `STRATA_ERNIE_MIX_SIDE`, `STRATA_ERNIE_ROUTE_PUBLISH`, `STRATA_ERNIE_ROUTE_WARP`, `STRATA_ERNIE_VHA_SPLIT`, `STRATA_HY4_EG_AHEAD`, `STRATA_HY4_EG_WILLNEED`, `STRATA_HY4_SCORES_MM`, `STRATA_HY4_SCORES_TILE`, `STRATA_HY4_SELECT_SAMPLED`, `STRATA_HY4_VENC_FUSED`, `STRATA_DSV4_NORM_ROPE`, `STRATA_DSV4_MMA`, `STRATA_DSV4_MMA_ATTN`, `STRATA_DSV4_MMA_LID`, `STRATA_INKLING2_FA` (Tensor-Core FlashAttention prefill kernel on SM 8.0+; `=0` restores the scalar FlashAttention prefill path), `STRATA_INKLING2_DECODE_MMA` (shared-KV multi-row Tensor-Core decode attention on SM 8.0+; `=0` restores the per-row tiled decode path), `STRATA_INKLING2_FUSE_OPS` (fused AttnRes mix+RMSNorm, paired SWA short-conv, clip/tau/v-norm/KV-store, output-gate+Q8_1 quant, and post-conv residual-mix kernels; `=0` runs each op separately), `STRATA_INKLING2_MMA_GEMV` (INT8 tensor-core `Q6_K`/`Q8_0` multi-token decode projections on SM 8.0+; `=0` falls back to `native_mmvq` for speculative output identical to plain decoding; see §B.9), `STRATA_INKLING2_BF16_ROUTER` (stores exact BF16-valued F32 MoE routers in BF16 with automatic F32 fallback if any weight is non-BF16; `=0` keeps F32), `STRATA_INKLING2_VENC_FUSED` (fused fp32 online-softmax attention in `inkling2_vision.cu`; `=0` falls back to cuBLAS SGEMM attention).
 - **Shared prompt / CPU / CUDA kernels, sampler & safety guards:** `STRATA_NAN_GUARD` (checks logits for NaN/Inf on every decode window; `=0` disables), `STRATA_X_SHORT_RING`, `STRATA_X_WARM_LEND`, `STRATA_X_MOE_ALIAS`, `STRATA_IQ256_WIDE`, `STRATA_X_PAIR`, `STRATA_X_F32_CHUNK`, `STRATA_X_F32_WARPS`, `STRATA_X_FP8_WARP`, `STRATA_X_HEADS_ROWS`, `STRATA_X_HEADS_TILED`, `STRATA_X_GQA_MMA`, `STRATA_X_GQA_TILED`, `STRATA_X_GQA_SHARED`, `STRATA_X_GQA_DECODE_MMA`, `STRATA_X_ATTN_MMA`, `STRATA_X_DSA_TILED`, `STRATA_FULL_NUCLEUS` (full-vocab `top_p` nucleus; `=0` reverts to 64-token list), `STRATA_X_NO_GRAPHS` (set `1` to disable CUDA graphs), `STRATA_X_NO_DENSE_MMQ` (unset = enabled; **any** value including `0` disables dense MMQ), `STRATA_X_DFLASH_MMVQ` (unset = Q8 MMA enabled; **any** value including `0` forces MMVQ).
 
 **Low-level CUDA tile/warp/sampler/precision A/B overrides** (for kernel development; NOT enabled by default unless stated):
 
-- **Exact tile/warp & sampler tuning:** `STRATA_DSV4_ATTN_SPLITS` (auto), `STRATA_DSV41_FP8_ROWS` (auto), `STRATA_X_ATTN_STAGES` (default `2`; `1` = single-stage), `STRATA_X_FP8_WARP_R` (`0` = auto), `STRATA_X_GQA_CHUNKS` (default `128`, range `2`–`1024`), `STRATA_X_GQA_DECODE_KT` (auto), `STRATA_X_GQA_MMA_WARPS` (auto), `STRATA_X_PAIR_MODES` (unset = all modes), `STRATA_X_Q8MMA_BS` (default `0`; `1` = opt-in shared-memory activation staging), `STRATA_OLD_SAMPLER` (default `0`; `1` = legacy sampler path), `STRATA_SAMPLER_ONE_BLOCK` (default `0`; `1` = one-block sampler path).
+- **Exact tile/warp & sampler tuning:** `STRATA_DSV4_ATTN_SPLITS` (auto), `STRATA_DSV41_FP8_ROWS` (auto), `STRATA_X_ATTN_STAGES` (default `2`; `1` = single-stage), `STRATA_X_FP8_WARP_R` (`0` = auto), `STRATA_X_GQA_CHUNKS` (default `128`, range `2`–`1024`), `STRATA_X_GQA_DECODE_KT` (auto), `STRATA_INKLING2_DECODE_KT` (auto; `16` or `32`), `STRATA_X_GQA_MMA_WARPS` (auto), `STRATA_X_PAIR_MODES` (unset = all modes), `STRATA_X_Q8MMA_BS` (default `0`; `1` = opt-in shared-memory activation staging), `STRATA_OLD_SAMPLER` (default `0`; `1` = legacy sampler path), `STRATA_SAMPLER_ONE_BLOCK` (default `0`; `1` = one-block sampler path).
 - **Output-changing precision & sampler A/B:** `STRATA_X_BF16_ACT` (default `0`, **Changes output** — `1` rounds Hy4-flash decode inputs to BF16 before BF16 GEMV to match ggml-cpu), `STRATA_SPEC_GUMBEL` (default `0`, **Changes output** — `1` forces Gumbel-max target sampling in `sampler.cu`, altering sampled tokens for a fixed seed and breaking `strata-x` coupled draft/target alignment when `top_k > 0`, `top_p < 1.0`, or `min_p > 0.0` because `strata-x` does not forward `STRATA_SPEC_GUMBEL` into coupled draft staging; full-vocab `top_k=0, top_p=1.0` already uses Gumbel automatically on both sides).
 
 #### 12. Diagnostics, tracing & fault-injection switches (development only)

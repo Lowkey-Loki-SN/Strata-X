@@ -16,6 +16,9 @@
 #include "strata/x/dsv41_vision.hpp"
 #include "strata/x/ernie_kernels.hpp"
 #include "strata/x/hy4_vision.hpp"
+#include "strata/x/inkling2_vision.hpp"
+#include "strata/x/inkling2_kernels.hpp"
+#include "strata/x/bailingmoe3_kernels.hpp"
 #include "strata/x/engine.hpp"
 #include "strata/x/kernels.hpp"
 #include "strata/x/hy4_kernels.hpp"
@@ -28,7 +31,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 
-#include "dsv41_policy.hpp"
+#include "ssd_policy.hpp"
 #include "recorder.hpp"
 #include "expert_io.hpp"   // moex/tools/dsv41: priority O_DIRECT reads (DeepSeek-V4.1's SSD tier)
 
@@ -41,6 +44,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <future>
 #include <map>
@@ -68,9 +72,11 @@ namespace mmq = strata::prefill::mmq;
 bool huge_pin();
 /// moex (DSV41_BACKLOG #104), opt-in STRATA_DSV41_KV_PACK=1: DeepSeek-V4.1's compressed rows and index keys packed (dsv41.cpp)
 bool kv_pack();
-/// pinned host memory for copies to the GPUs: on 2 MiB pages with STRATA_DSV41_HUGE_PIN=1, else cudaHostAlloc'ed; freed by free_pinned
+/// pinned host memory for copies to the GPUs: on 2 MiB pages with STRATA_SSD_HUGE_PIN=1, else cudaHostAlloc'ed; freed by free_pinned
 uint8_t* alloc_pinned(uint64_t bytes);
 void free_pinned(uint8_t* p);
+/// /proc/meminfo's MemAvailable in bytes (0 when unreadable)
+uint64_t mem_available_bytes();
 
 using clk = std::chrono::steady_clock;
 inline double ms_since(clk::time_point t0) {
@@ -176,6 +182,11 @@ struct Layer {
     // the per-expert factor after the weights' normalization
     DT vha, latent_norm, exp_scale;
     DT hy_eg_kv, hy_eg_kvb, hy_eg_gate, hy_eg_lnorm, hy_eg_pg, hy_eg_hcs;
+    // Inkling 2 (inkling2.cpp): per-component global input norms, Q/R clip scales, relative-position projection & bias table,
+    // per-token sinks, static & dynamic short-convolution weights, and Block Attention Residuals query vectors
+    DT ik_q_norm, ik_k_norm, ik_v_norm, ik_q_clip, ik_rel, ik_rel_bias, ik_rel_clip, ik_sink_proj;
+    DT ik_k_conv, ik_v_conv, ik_k_conv_proj, ik_v_conv_proj, ik_attn_post_conv, ik_ffn_post_conv;
+    DT ik_attn_res_q, ik_ffn_res_q;
     kc::NativeFmt fmt;           ///< the routed experts' native blob (MoE layers)
     uint64_t arena_off = 0;      ///< this layer's first blob in the host arena
     /// Expert e's gate / up / down rows for the CPU and the copies: base + e * stride (the arena: strides = the blob;
@@ -190,6 +201,7 @@ struct Layer {
     /// / down slices at f_off[r] + e * sg / su / sd of the expert set's file f_shard[r] (Impl::xg), read by rec_io into a
     /// slot's places 0 / up_off / down_off (fmt), rec_stride bytes a slot; eg / eu / ed: the slices in the files' mappings
     bool rec_gguf = false;
+    bool rec_fused = false;         ///< 2-tensor fused ffn_gate_up_exps [gate | up] + ffn_down_exps (2 slices per expert)
     size_t f_shard[3] = {0, 0, 0};  ///< the gate / up / down tensors' shard and their data's file offset (the load's reads)
     uint64_t f_off[3] = {0, 0, 0};
     // decode state (on the layer's GPU)
@@ -199,7 +211,8 @@ struct Layer {
     float* ik_ring = nullptr;       ///< ring_rows x idx_dim: the open pool's keys
     float* ig_ring = nullptr;       ///< ring_rows x idx_dim: the open pool's gates
     float* pooled = nullptr;        ///< (n_ctx / kpool + 1) x idx_dim
-    float* snaps = nullptr;         ///< MTP rollback: the KDA state after every window token (snap_T, S, H, S)
+    float* snaps = nullptr;         ///< MTP rollback: the KDA state after every window token (snap_T, S, H, S), or pre-window state (1, S, H, S) for bailingmoe3
+    float* kda_rb_qkvg = nullptr;   ///< BailingMoE3 MTP rollback: packed (k, v, g, beta) per window token (rb_T, 3*d_inner + H)
     float* conv_prev = nullptr;     ///< MTP rollback: the conv state before the last window
     float* conv_in = nullptr;       ///< MTP rollback: the last window's conv inputs (T, 3 * d_inner)
     // MiMo: the layer's K and V caches, FP16, row r = (n_kv, hd_k) / (n_kv, hd_v) of position p at r = p % kv_rows - the full
@@ -214,6 +227,10 @@ struct Layer {
     uint16_t *raw = nullptr, *ccache = nullptr, *lcache = nullptr;
     int64_t raw_rows = 0, c_rows = 0;
     float *c_ring_kv = nullptr, *c_ring_sc = nullptr, *l_ring_kv = nullptr, *l_ring_sc = nullptr;
+    // Inkling 2 short-convolution states (C * (d_conv - 1) floats each) and speculative-decoding rollback snapshots
+    float *ik_conv_k = nullptr, *ik_conv_v = nullptr, *ik_conv_ao = nullptr, *ik_conv_fo = nullptr;
+    float *ik_conv_k_prev = nullptr, *ik_conv_v_prev = nullptr, *ik_conv_ao_prev = nullptr, *ik_conv_fo_prev = nullptr;
+    float *ik_conv_k_in = nullptr, *ik_conv_v_in = nullptr, *ik_conv_ao_in = nullptr, *ik_conv_fo_in = nullptr;
 };
 
 /// A stage's working buffers for windows of up to `rows` tokens whose mixers run in sub-batches of up to `sub`.
@@ -257,6 +274,11 @@ struct Scratch {
     float *hqf = nullptr, *hgate = nullptr, *hkv = nullptr, *hiv = nullptr, *hxl = nullptr, *hml = nullptr;
     float *hegr = nullptr, *hegkv = nullptr, *hpart = nullptr;
     int32_t* ecnt = nullptr;   ///< ERNIE-5.5 (ernie.cpp): a DSA layer's cell count per sub-batch token
+    // Inkling 2 (inkling2.cpp): AttnRes blocks [rows, ik_blk_stride, n], 3-query mixed inputs [3, sub, n],
+    // Q/K/V/R/sinks/dynamic-taps/gate/att and decode split-KV partials
+    float *ik_blk = nullptr, *ik_mix = nullptr, *ik_q = nullptr, *ik_k = nullptr, *ik_v = nullptr;
+    float *ik_r = nullptr, *ik_sinks = nullptr, *ik_dyn = nullptr, *ik_gate = nullptr, *ik_att = nullptr, *ik_part = nullptr;
+    int ik_blk_stride = 0;
 };
 
 /// The prompt path's MoE buffers for one chunk (Strata's prefill: GU / H / Hq / Dm / Xq, the group buffers, the
@@ -417,6 +439,7 @@ public:
     bool embd_rows(const int32_t* toks, int T, float* dst, int64_t pos0 = -1) const;
     int32_t* d_res = nullptr;                               // [n_load * n_expert] stage-local slot of (layer, expert), or -1
     int32_t* d_hslot = nullptr;                             // [kTmax * k] this layer's pairs' slots
+    int32_t *d_cslot = nullptr, *d_ccnt = nullptr, *d_cpairs = nullptr;   // slot-coalesced grouped MMVQ tables
     float *hit_g = nullptr, *hit_u = nullptr, *hit_parts = nullptr;
     void* hit_xq = nullptr;
     const int64_t* gpos = nullptr;                          // set while a graph is captured: dsa() reads positions from d_pos
@@ -431,7 +454,17 @@ public:
     bool graph_ready(int T, bool keep, std::string& err);   // captured on the second use of a variant
     bool capture_window(int T, bool keep, std::string& err);
     void layer_graph_body(int il, int T, bool keep);
-    bool service_moe(int il, int T, std::string& err);      // the host's half of a MoE layer: doorbell, misses, release
+    bool service_moe(int il, int T, std::string& err, std::atomic<bool>* notify_after_doorbell = nullptr,
+                     const std::atomic<bool>* wait_before_release = nullptr,
+                     const std::atomic<bool>* abort_wait = nullptr);   // the host's half of a MoE layer: doorbell, misses, release
+    // Pipelined 2-GPU speculative verification scratch (STRATA_SSD_SPEC_PIPE=1; lazily allocated only when used)
+    std::vector<uint8_t> stage_act_q;                       // per-stage quantized activations for concurrent service_moe
+    int pipe_row_off = 0;                                   // window row offset for micro-batch B spec_picks
+    float* pipe_dsp_feat = nullptr;                         // GPU 1 saved DSpark features [kTmax, nt * n]
+    float* pipe_df_feat = nullptr;                          // GPU 1 saved DFlash / Inkling 2 DSpark features [kTmax, nt * n]
+    std::vector<float> pipe_df_map_h;                       // GPU 0 saved mapped host features [kTmax, df_ncol * n]
+    float* pipe_ik_conv = nullptr;                          // saved Inkling 2 short-conv rollback buffers for micro-batch A
+    size_t pipe_ik_conv_floats = 0;
     void release_gpu_waits();                               // the abort word: no spin kernel outlives a failed request
     /// the buffers a checkpoint copies: the recurrent state and the indexer rings of this stage's layers (and the NextN's)
     void state_regions(std::vector<std::pair<void*, size_t>>& out) const;
@@ -470,11 +503,15 @@ public:
         float* cpre = nullptr;
         int32_t* dsel = nullptr;
         uint8_t* dcand = nullptr;
+        float* ik_blk = nullptr;
     };
     struct LmChunk {
-        const int32_t* toks;
-        int T;
-        int64_t pos0;
+        const int32_t* toks = nullptr;
+        int T = 0;
+        int64_t pos0 = 0;
+        const float* hand_in = nullptr;
+        const int32_t* next_toks = nullptr;
+        int n_next = 0;
     };
     int lm_k = 0;                    ///< the window's chunks the next lend makes room for (Impl::prompt sets it; 0: off)
     std::vector<LmRows> lmw;         ///< [chunk of the window], carved by lend
@@ -555,6 +592,9 @@ public:
     float *hqf = nullptr, *hgate = nullptr, *hkv = nullptr, *hiv = nullptr, *hxl = nullptr, *hml = nullptr;   ///< Hy4 (Scratch)
     float *hegr = nullptr, *hegkv = nullptr, *hpart = nullptr;
     int32_t* ecnt = nullptr;         ///< ERNIE-5.5 (Scratch)
+    float *ik_blk = nullptr, *ik_mix = nullptr, *ik_q = nullptr, *ik_k = nullptr, *ik_v = nullptr;
+    float *ik_r = nullptr, *ik_sinks = nullptr, *ik_dyn = nullptr, *ik_gate = nullptr, *ik_att = nullptr, *ik_part = nullptr;
+    int ik_blk_stride = 0;
     int SB = kTmax;                  ///< the active scratch's sub-batch
     // Hy4-flash (hy4.cpp): its attention, the latent MoE's ends, and the Engram's write into the streams of rows [r0, r0
     // + T) before layer il (its rows and validity on this stage's device: hy_eg_rows (cap rows of layer slot j at j * cap * cols
@@ -568,6 +608,19 @@ public:
     void ernie_attn(int il, int64_t pos0, int T, const float* in, float* out_r);
     void ernie_hca(int il, int64_t pos0, int T, const float* in, float* out_r);
     void ernie_dsa(int il, int64_t pos0, int T, const float* in, float* out_r);
+    // Inkling 2 (inkling2.cpp): embedding norm, block AttnRes mix_in/mix_out, GQA + short-conv + rel-bias attention,
+    // post-FFN short-conv, and head pre-mix + norm
+    void inkling2_tok_norm(int T, int64_t pos0);
+    void inkling2_mix_in(int il, int T, const float* Rr, float* cur_r, bool attn);
+    void inkling2_attn(int il, int64_t pos0, int T, const float* in, float* out_r, bool keep, float* fuse_R = nullptr);
+    void inkling2_mix_out(int il, int T, const float* x, float* Rr, bool attn);
+    void inkling2_post_ffn(int il, int T, float* out_r, bool keep);
+    void inkling2_post_ffn_mix_out(int il, int T, const float* out_r, float* Rr, bool keep);
+    void inkling2_head_pre(int T);
+    int ik_blk_cap() const { return hp.arch == Arch::inkling2 ? (int) hp.ik_blocks_before(le) : 0; }
+    // BailingMoE3 / Ling-3 (bailingmoe3.cpp): no-LoRA KDA + full-context Gated MLA
+    void bailingmoe3_kda(int il, int T, const float* in, float* out_r, bool keep);
+    void bailingmoe3_mla(int il, int64_t pos0, int T, const float* in, float* out_r);
     uint8_t* hy_eg_rows = nullptr;      ///< a decode window's (kTmax a slot, allocated once: the graphs read it there)
     float* hy_eg_valid = nullptr;
     int hy_eg_cap = 0;
@@ -716,9 +769,30 @@ public:
     void lm_head_draft(const float* hx, float* out_logits, int T);
     /// The last stage's chunk-tail buffers (df_feat_pr, df_g_pr, df_k_pr) for a chunk of `rows`, carved in its loan
     static size_t dflash_tail_bytes(const Engine::Impl& m, int rows);
+    /// Inkling 2 DSpark drafter (inkling2_dspark.cpp): Markov RNN head buffers and per-stage pinned prompt tap staging
+    struct IkDsp {
+        float* f_rnn = nullptr;                                   ///< last: (n) Markov DFlare context of last committed row
+        float *mk_state = nullptr, *mk_inp = nullptr, *mk_proj = nullptr, *mk_lat = nullptr;
+        float *mk_dh = nullptr, *mk_h = nullptr;
+        int32_t *anchor_h = nullptr, *anchor_d = nullptr;         ///< mapped anchor token id for GPU-side RNN chaining
+        float *feat_pr = nullptr, *g_pr = nullptr, *k_pr = nullptr;   ///< last: prompt inject buffers carved in loan
+        std::vector<int> my_taps;                                 ///< indices into ik_dsp->tl (< n_layer) owned by this stage
+        std::vector<float*> tap_h;                                ///< pinned prompt tap slots: [my_taps.size(), tap_cap_rows, n]
+        int tap_cap_rows = 0;
+        int tap_slot = 0;                                         ///< active slot written by ik_dspark_capture(..., true)
+        int tap_out_base = 0;                                     ///< non-last: base slot written in current layer-major window
+        int tap_in_base = 0;                                      ///< last: base slot of earlier stage's tap_h for current chunk/window
+    } ikd;
+    static size_t ik_dspark_prompt_bytes(const Engine::Impl& m, int rows);
+    bool ik_dspark_ensure_tap_host(int n_slots, int rows, std::string& err);
+    void ik_dspark_capture(int il, int r0, int rows, bool prompt);
+    void ik_dspark_mat(const DT& w, const float* x, const void* xq_, float* y, int T);
+    bool ik_dspark_inject_win(int rows, int64_t pos0, std::string& err);
+    bool ik_dspark_inject_prompt(int rows, int64_t pos0, int g0_slot, int g1_slot, std::string& err);
+    bool ik_dspark_step(int rows, int32_t anchor, int64_t pos0, std::string& err);
 
     bool alloc(std::string& err);    ///< streams, events, the decode scratch and buffers
-    static size_t scratch_bytes(const Engine::Impl& m, int rows, int sub, bool cand_rows = true);
+    static size_t scratch_bytes(const Engine::Impl& m, int rows, int sub, bool cand_rows = true, int ik_blks = -1);
     void carve(Scratch& x, uint8_t* base, int rows, int sub) const;
     /// moex (DSV41_PLAN §59 P3), STRATA_DSV41_CAND_STAGE=1: DeepSeek-V4.1's candidate masks (16,385 bytes a row at 1M) only on a
     /// stage that has the candidates' source layer or a later one - GPU 0's layers 0-19 never write or read them
@@ -743,6 +817,7 @@ public:
     void quant(const float* x, void* xq_, int n, int ncols = 1);
     bool mmq_ok(const DT& w) const;
     void mmq_dense(const DT& w, const float* x, float* y, int T);
+    void mmq_dense_q(const DT& w, float* y, int T);   ///< mmq_dense reusing activations already quantized in mb.xq
     void pj(const DT& w, const float* x, const void* xqn, float* y, int T);
     /// y (T, n_out) = x (T, n_in) W^T for an F32 weight: gemv_f32_w on a window, cuBLAS SGEMM on a prompt sub-batch
     void gemv_t(const float* W, const float* x, float* y, int n_in, int n_out, int T);
@@ -799,7 +874,7 @@ public:
     static constexpr int kRecBounce = 32;
     std::vector<uint8_t*> rbounce;
     std::vector<cudaEvent_t> rbounce_ev;
-    std::vector<uint8_t> rbounce_used;   ///< opt-in STRATA_DSV41_BOUNCE_CACHE=1: set when prompt writes rbounce[b]
+    std::vector<uint8_t> rbounce_used;   ///< opt-in STRATA_SSD_BOUNCE_CACHE=1: set when prompt writes rbounce[b]
     int rbounce_next = 0;
     /// Dedicated 8-slot pinned staging ring for unpinned Tier-2b and lend-buffer H2D/D2H transfers (opt-in elastic / lend_buf;
     /// never shared with rbounce/Prefetch so zero aliasing)
@@ -849,7 +924,7 @@ public:
     /// The block's ops over Tm rows (inputs in mtp_e / mtp_hin; the first position pos0, or gpos in a capture); the head on
     /// the last row only with `last_head` (outputs mtp_amax[0], mtp_prob[0]).  `res`: the MoE runs from the pinned slots on
     /// the device (capturable); else through moe_window (the host).
-    bool mtp_body(int head, int Tm, int64_t pos0, bool last_head, bool res, std::string& err);
+    bool mtp_body(int head, int Tm, int64_t pos0, bool last_head, bool res, std::string& err, bool run_head = true);
     void mtp_moe_resident(int il, int T);
     /// One drafter step: embeddings of `toks`, hidden rows `h_src` (device), first position pos0; the last row's draft in
     /// tok / prob.  Through the captured graph for Tm rows (captured on its second use) when the experts are resident.
@@ -858,9 +933,9 @@ public:
     bool mtp_capture(int head, int Tm, bool draft, std::string& err);
     void draft_pick();                                                ///< the draft of the last row: argmax or coupled sample
     int mtp_key(int head, int Tm, bool draft) const { return head * 64 + Tm * 2 + (draft ? 1 : 0) + (draft && cd_on ? 4096 : 0); }
-    /// The trunk's hidden rows the drafter reads after a window: GLM's post-norm hidden, MiMo's pre-norm residual, DeepSeek-V4's
-    /// four residual streams (h_nextn)
-    const float* mtp_hsrc() const { return hp.arch == Arch::glm5 ? win.h : win.R; }
+    /// The trunk's hidden rows the drafter reads after a window: GLM's and BailingMoE3's post-norm hidden, MiMo's pre-norm
+    /// residual, DeepSeek-V4's four residual streams (h_nextn)
+    const float* mtp_hsrc() const { return (hp.arch == Arch::glm5 || hp.arch == Arch::bailingmoe3) ? win.h : win.R; }
     /// The width of a drafter hidden row: the trunk's streams (DeepSeek-V4's four) times n_embd
     int64_t mtp_hw() const { return (hp.arch == Arch::dsv4 ? hp.hc : 1) * hp.n_embd; }
     /// DeepSeek-V4's NextN block over Tm rows (dsv4_mtp.cpp; deepseek4.cpp graph_mtp): inputs in mtp_e / mtp_hin
@@ -964,6 +1039,7 @@ public:
     std::vector<RunSnap> run_snaps;
     int run_snap_next = 0;
     int64_t run_pos = -1;
+    const uint8_t* lm_snap_src = nullptr;   ///< per-stage layer-major snapshot source (race-free across stages)
     /// moex (DSV41_PLAN §30), opt-in STRATA_DSV41_TAIL_BATCH=1: the bounded replay's tails of a call - the rows of the last
     /// replay_tail before each read start (a checkpoint cut, the call's end) through the layers from replay_layer on - run
     /// together once the call's chunks are done (prompt_tails), each of those layers streamed once for all of them instead
@@ -1003,7 +1079,7 @@ public:
     /// moex (DSV41_PLAN §37): this layer-major window is the call's last and the tails are read ahead meanwhile - each layer's
     /// kept cache slots are released once its chunks' MoE has run (an event on the compute stream after the layer)
     bool lm_release = false;
-    bool lm_release_dpin_only = false;   ///< opt-in STRATA_DSV41_DEEP_RING=1: release only deep pins (dpin) on non-last windows
+    bool lm_release_dpin_only = false;   ///< opt-in STRATA_SSD_DEEP_RING=1: release only deep pins (dpin) on non-last windows
     std::vector<cudaEvent_t> rel_ev;
     size_t keep_stride = 0;   ///< the call's ring keeps those layers' records: a whole layer at their blob (lend); 0: no keep
     bool chunk_stopped = false;   ///< the last prompt_chunk ended at a stop before its layers were done
@@ -1083,6 +1159,7 @@ struct Engine::Impl {
     std::map<std::string, DT> t;
     std::vector<Layer> L;
     DT output_norm, output;
+    DT tok_norm, output_res_query;      ///< Inkling 2: text embedding norm (GPU 0), output AttnRes query (last GPU)
     /// moex (DSV41_BACKLOG #140, DSV41_PLAN §76): the BF16 head as two runs of rows - [0, head_lo) on the first GPU, the rest on
     /// the last (load_dense; `output` then names no GPU copy) - and the mapped blocks that carry a window's normed rows to the
     /// first GPU and its logits back (Stage::head).  head_lo 0: the whole head on the last GPU
@@ -1112,13 +1189,15 @@ struct Engine::Impl {
     bool mtp_graphs_off = false;        ///< a drafter capture failed: eager from here on
     int spec_cap = 0;                   ///< Engine::set_spec: the longest window (0: snap_T)
     int req_cap = 0;                    ///< moex: the running request's window cap (spec_decode; 0 outside): DSpark's drafts
+    bool cost_gate_active = false;      ///< moex: true while spec_decode runs with cost-aware DflashGate active
     int stand_in = 0;                   ///< Engine::set_stand_in: windows of this many rows with stand-in drafts (a measurement)
     bool mtp_chain_res = true;          ///< STRATA_X_MTP_CHAIN_H=res (default): the chain feeds the block's residual, not its normed output
     int snap_T = 0;
     DT eh_proj, enorm, hnorm, shead_norm;
     int max_pool = 0, max_cells = 0, ring_rows = 0;
-    int64_t swa_rows = 0;               ///< MiMo: the sliding-window layers' cache ring
+    int64_t swa_rows = 0;               ///< MiMo / Inkling 2: the sliding-window layers' cache ring
     int gqa_chunks = 0;                 ///< MiMo: the attention's key splits (the split-K partials' count)
+    int ik_chunks = 0;                  ///< Inkling 2: global attention decode key splits (split-KV partials)
     size_t gub_max = 0, db_max = 0, blob_max = 0;   ///< the largest MoE layer's gate+up / down matrices and blob
     bool mmq_all = true;                ///< every MoE layer's expert types have MMQ tiles (the prompt path's condition)
 
@@ -1298,9 +1377,10 @@ struct Engine::Impl {
     uint8_t* nx_base = nullptr;
     size_t nx_bytes = 0;
     int64_t nx_count = 0;
+    bool nx_requanted = false;          ///< true when nx_base was loaded/requantized via STRATA_DSV41_DRAFT_EXPS_QTYPE
     std::vector<int32_t> token_misses;
-    using SpecPick = dsv41_policy::SpecPick;
-    using SpecSsdMark = dsv41_policy::SpecSsdMark;
+    using SpecPick = ssd_policy::SpecPick;
+    using SpecSsdMark = ssd_policy::SpecSsdMark;
     bool spec_filter_tier = false;      ///< STRATA_DSV41_SPEC_FILTER=1: apply heat/routed/token_misses/upkeep only for accepted rows
     bool spec_filter_ssd = false;       ///< STRATA_DSV41_SPEC_FILTER=1 + STRATA_DSV41_STRONG_CACHE: demote rejected-only draft SSD admissions to probation
     std::vector<SpecPick> spec_picks;
@@ -1365,6 +1445,23 @@ struct Engine::Impl {
     bool alloc_state_ernie(std::string& err);
     uint64_t ernie_state_bytes(int64_t il) const;   ///< a layer's decode state (HCA: dsv4_state_bytes; DSA: rows of 576 + the keys)
     ErnieMultiMax mmax;                             ///< the head's MultiMax (output.multimax_ranges / _ts)
+    // Inkling 2 (inkling2.cpp)
+    bool load_hparams_inkling2(std::string& err);
+    bool bind_layers_inkling2(std::string& err);
+    bool alloc_state_inkling2(std::string& err);
+    bool inkling2_kv_grow_want() const;
+    uint64_t inkling2_state_bytes(int64_t il) const;
+    void inkling2_rollback(int n_keep);
+    bool inkling2_conv_save_stage(Stage& g, int T0, std::string& err);
+    void inkling2_rollback_stage(Stage& g, int n_keep, bool from_pipe_save = false);
+
+    // BailingMoE3 / Ling-3 (bailingmoe3.cpp)
+    bool load_hparams_bailingmoe3(std::string& err);
+    bool bind_layers_bailingmoe3(std::string& err);
+    bool alloc_state_bailingmoe3(std::string& err);
+    bool bailingmoe3_kv_grow_want() const;
+    uint64_t bailingmoe3_state_bytes(int64_t il) const;
+    int b3_chunks = 1;
     /// moex vision: the request's M-RoPE table from `img` into every stage's hy_mpos (a no-op while both this request and the
     /// last have no picture); false when a picture's grid does not fit its span
     bool hy4_mpos_set(std::string& err);
@@ -1428,8 +1525,8 @@ struct Engine::Impl {
     bool vmm_reserve(VmmArr& a, int dev, size_t bytes, std::string& err);
     bool vmm_map_to(VmmArr& a, size_t bytes, std::string& err);
     bool hy4_kv_ensure(int64_t pos_end, std::string& err);
-    size_t kvg_kv_bytes(int64_t rows) const;     ///< a growable layer's cache bytes for `rows` positions (hy4.cpp)
-    size_t kvg_pool_bytes(int64_t rows) const;   ///< ... its second array's: Hy4's pooled keys, ERNIE's index keys
+    size_t kvg_kv_bytes(int64_t rows, int64_t il = 0) const;     ///< a growable layer's cache bytes for `rows` positions (hy4.cpp)
+    size_t kvg_pool_bytes(int64_t rows, int64_t il = 0) const;   ///< ... its second array's: Hy4's pooled keys, ERNIE's index keys, Inkling 2's V cache
     /// ... a request that starts well short of the mapped rows (a new conversation, a compacted one): the rows past its need
     /// unmapped and each stage's retired slots back in the tier, empty, as far as its free memory goes beside its reserve
     bool hy4_kv_release(int64_t pos_end, std::string& err);
@@ -1494,7 +1591,7 @@ struct Engine::Impl {
             int eblock = -1;           ///< index into elastic_blocks (-1 for Tier-2a pinned slots)
             uint64_t pin = 0;
             int pool = 0;              ///< the size class it belongs to (pool_stride)
-            bool bounce = false;       ///< opt-in STRATA_DSV41_BOUNCE_CACHE=1: aliased prompt rbounce buffer
+            bool bounce = false;       ///< opt-in STRATA_SSD_BOUNCE_CACHE=1: aliased prompt rbounce buffer
         };
         std::vector<Slot> cs;
         /// --ssd-cache-gib: one pool of slots per record size (a mixed pack's Q3_K and Q2_K layers), each its share of the
@@ -1521,7 +1618,7 @@ struct Engine::Impl {
             uint64_t saved_tick = 0;
             uint64_t saved_strong_tick = 0;
         };
-        std::vector<BounceSlot> bounce_cache_slots;   ///< opt-in STRATA_DSV41_BOUNCE_CACHE=1: prompt rbounce buffers borrowed by decode cache
+        std::vector<BounceSlot> bounce_cache_slots;   ///< opt-in STRATA_SSD_BOUNCE_CACHE=1: prompt rbounce buffers borrowed by decode cache
         /// Elastic Tier-2b (opt-in STRATA_DSV41_ELASTIC_FLOOR_GIB): pageable unpinned mmap blocks (never cudaHostRegister'd);
         /// watchdog polls every 250 ms and releases cold free blocks via MADV_DONTNEED when MemAvailable drops below floor or memory PSI spikes
         bool elastic_on = false;
@@ -1599,7 +1696,7 @@ struct Engine::Impl {
                       const std::vector<int32_t>* ahead = nullptr, int64_t ahead_layer = -1,
                       const std::vector<uint8_t>* strong = nullptr);
     /// The SSD cache's slot for `key`, its read submitted when absent (demand or read-ahead); -1: every slot pinned or in flight
-    int ssd_slot(int64_t key, bool demand, bool strong = true);
+    int ssd_slot(int64_t key, bool demand, bool strong = true, bool hold_slot = false);
     /// The cache's victim for key's record: the least recently used slot of its pool (that pool full: a larger one) not pinned
     /// by this layer's call, not used by the running prompt, with no read in flight; -1 if none.  Under rio->mu.  below >= 0
     /// (moex, KEEP_DONE): only an empty slot (taken first) or one holding an expert of a layer below it.  pinned_only: Tier-2a
@@ -1674,7 +1771,7 @@ struct Engine::Impl {
     int prompt_keep_pin(int64_t key);       ///< key's record pinned for the prompt if the cache holds it (its slot), else -1
     int prompt_keep_ahead(int64_t key, int64_t below = -1, bool protect_unpinned = false);     ///< ... else read into a free slot at the read-ahead's class: -2 held, -1 no slot
     void prompt_keep_release(int64_t il, bool dpin_only = false);   ///< layer il's slots kept for the prompt unpinned (the lent experts' stay: the refill)
-    void prompt_keep_release_dpin(int64_t l0, int64_t l1);          ///< opt-in STRATA_DSV41_DEEP_RING=1: release any remaining dpin in [l0, l1)
+    void prompt_keep_release_dpin(int64_t l0, int64_t l1);          ///< opt-in STRATA_SSD_DEEP_RING=1: release any remaining dpin in [l0, l1)
     void tail_ahead_start(int64_t l0, int64_t l1, bool pin_only = false, bool tail_opt = false);
     void tail_ahead_stop();
     std::thread tail_pf;
@@ -1695,8 +1792,8 @@ struct Engine::Impl {
     void ssd_publish(int slot, int64_t key);       ///< ... its copy landed: the cache holds key there
     void ssd_free_dup(int slot, int64_t key);      ///< ... key's record in VRAM now: its cache slot free
     void ssd_release(int slot);
-    void rio_bounce_lend();                        ///< opt-in STRATA_DSV41_BOUNCE_CACHE=1: reclaim borrowed rbounce slots before prompt
-    void rio_bounce_unlend();                      ///< opt-in STRATA_DSV41_BOUNCE_CACHE=1: return rbounce slots to decode cache after prompt
+    void rio_bounce_lend();                        ///< opt-in STRATA_SSD_BOUNCE_CACHE=1: reclaim borrowed rbounce slots before prompt
+    void rio_bounce_unlend();                      ///< opt-in STRATA_SSD_BOUNCE_CACHE=1: return rbounce slots to decode cache after prompt
     std::vector<uint8_t> lent_key;     ///< [key]: an expert the running prompt lent from VRAM (its refill reads it again)
     /// The prompt stream's look into the SSD cache: key's record when a slot holds it (a read still in flight is waited for),
     /// else nullptr.  Read-only - the stages' issuers call it together, and no decode runs meanwhile to evict a slot.
@@ -1708,7 +1805,7 @@ struct Engine::Impl {
     /// gated it read in 38.5 s instead of 47.1 (7,820 tokens: 52.2 instead of 55.8 s; the cache warmed) - it was 1,024
     static int64_t stream_gate() {
         static const int64_t v = [] {
-            const char* e = std::getenv("STRATA_DSV41_STREAM_GATE");
+            const char* e = ssd_policy::ssd_env("STREAM_GATE");
             return e ? std::atoll(e) : INT64_MAX;
         }();
         return v;
@@ -1728,41 +1825,21 @@ struct Engine::Impl {
         return !dsp && !mtp_on;
     }
     /// The VRAM tier's swaps copy an SSD-tier expert from its SSD cache slot asynchronously (like a RAM copy's) instead of
-    /// filling the slot synchronously between windows; one the cache does not hold waits for a later round.  On by default
-    /// since 2026-10-18 (the final decode config, 3 passes of the coding text: 10.69 / 15.73 / 19.67 -> 11.06 / 19.00 / 20.54
-    /// tok/s; the host's time between windows 8.9 -> 4.4 ms a token); STRATA_DSV41_ASYNC_FILL=0: the synchronous fills
+    /// filling the slot synchronously between windows; one the cache does not hold waits for a later round.  On by default;
+    /// STRATA_SSD_ASYNC_FILL=0 / STRATA_DSV41_ASYNC_FILL=0 restores synchronous fills.
     static bool ssd_async_fill() {
-        static const bool v = [] {
-            const char* e = std::getenv("STRATA_DSV41_ASYNC_FILL");
-            return !(e && e[0] == '0');
-        }();
+        static const bool v = [] { return ssd_policy::ssd_env_flag("ASYNC_FILL", true); }();
         return v;
     }
-    /// moex (DSV41_PLAN §44), opt-in STRATA_DSV41_SWAP_CACHE=1: the swaps keep the SSD cache exclusive of VRAM.  A swap whose
-    /// incoming record came from its cache slot gave a VRAM-only victim one of the 96 exchange blobs, which nothing handed back
-    /// - all spent within the first reply, then such victims dropped (their next routing a drive read) - and left the
-    /// incoming record in its slot beside its VRAM copy.  Now the victim goes into a cache slot of its own (ssd_take_for) and
-    /// the incoming record's slot is freed (ssd_free_dup).  Where an expert is computed moves with the tier, as with any tier
-    /// change; a slot holds the same bytes
+    /// Opt-in STRATA_SSD_SWAP_CACHE=1 / STRATA_DSV41_SWAP_CACHE=1: keep the SSD cache exclusive of VRAM on swaps.
     static bool swap_cache() {
-        static const bool v = [] {
-            const char* e = std::getenv("STRATA_DSV41_SWAP_CACHE");
-            return e && e[0] == '1';
-        }();
+        static const bool v = [] { return ssd_policy::ssd_env_flag("SWAP_CACHE", false); }();
         return v;
     }
-    /// moex (opt-in STRATA_DSV41_FREE_REFILLED=1, with STRATA_DSV41_SWAP_CACHE=1 and the async fills): the end of a prompt call
-    /// (or of the image encoder's lend) frees the cache copies of the lent records its refill put back in VRAM
-    /// (prompt_keep_reset): the decode reads those records from VRAM, so their slots go to its own.  The trade: the next lend
-    /// copies each such record out of VRAM again (lend_top, prompt_keep_take - a copy, its sync, and a slot taken from the
-    /// least recently used) where it would have found it cached, and a swap-out copies its victim from VRAM into a cache slot
-    /// (STRATA_DSV41_SWAP_CACHE, which acts only with the async fills).  Without those a swap-out drops its victim, so it stays
-    /// off; with STRATA_DSV41_PROMPT_KEEP=0 no lent record is kept, so there is nothing to free
+    /// Opt-in STRATA_SSD_FREE_REFILLED=1 / STRATA_DSV41_FREE_REFILLED=1 (with swap_cache and async_fill): free cache copies
+    /// of lent VRAM experts after refill.
     static bool free_refilled() {
-        static const bool v = [] {
-            const char* e = std::getenv("STRATA_DSV41_FREE_REFILLED");
-            return e && e[0] == '1' && swap_cache() && ssd_async_fill();
-        }();
+        static const bool v = [] { return ssd_policy::ssd_env_flag("FREE_REFILLED", false) && swap_cache() && ssd_async_fill(); }();
         return v;
     }
     /// The read-ahead: layer il's predicted experts (T * k ids, the GPU's guess from layer il - 1's FFN rows) not in VRAM or RAM
@@ -1776,6 +1853,7 @@ struct Engine::Impl {
     std::unique_ptr<Dsv41Vision> vision;
     /// moex: Hy4-flash's (its mmproj GGUF as --vision-weights; vision.cpp), the same borrowed workspace
     std::unique_ptr<Hy4Vision> hvision;
+    std::unique_ptr<Inkling2Vision> ivision;
     bool encode_pictures(const std::vector<std::pair<std::string, std::string>>& files, std::vector<int64_t>& rows, double& ms,
                          std::string& how, std::string& err);
     /// layer il predicts layer il + 1's experts on its GPU (DeepSeek-V4.1's records with read-ahead on, the next layer there)
@@ -2061,6 +2139,33 @@ struct Engine::Impl {
     std::unique_ptr<Hy4Dfly> dfy;
     bool open_dfly(std::string& err);         ///< the GGUF's settings (before the split: its VRAM rides on the last GPU)
     bool load_dfly(std::string& err);         ///< Hy4 DFly2 weights & buffers (after alloc_state)
+    /// Inkling 2 DSpark/DFlare drafter (inkling2_dspark.cpp; --draft-dspark FILE): 5 dense GQA layers (4 SWA + 1 global),
+    /// per-layer softmax-weighted target fusion, and a sequential RNN Markov head over trunk's shared LM head
+    struct Inkling2Dspark {
+        std::unique_ptr<strata::GgufModel> gm;
+        int64_t n = 0, H = 0, nkv = 0, hd = 0, n_ff = 0, window = 0, ring = 0, markov_rank = 0;
+        int block = 8, chunks = 16;
+        float rope_base = 1000000.0f, eps = 1e-6f;
+        std::vector<int64_t> tl;
+        std::vector<int> tl_stage, tl_col;
+        std::vector<bool> is_swa;
+        std::vector<float> mask_emb, tok_norm_h;
+        void* dense = nullptr;
+        std::map<std::string, DT> t;
+        float* alpha_d = nullptr;
+        DT out_norm, mk_dflare_norm, mk_w1, mk_rnn_proj, mk_rnn_bias, mk_hid_out, mk_hid_bias;
+        struct Blk {
+            bool is_swa = true;
+            int64_t kv_rows = 0;
+            DT dflare_norm, attn_norm, ffn_norm, wq, wk, wv, wo, q_norm, k_norm, wk_ctx, wv_ctx, k_norm_ctx, gate, up, down;
+            uint16_t *kc = nullptr, *vc = nullptr;
+        };
+        std::vector<Blk> b;
+        std::vector<VmmArr> gl_k_vmm, gl_v_vmm;
+    };
+    std::unique_ptr<Inkling2Dspark> ik_dsp;
+    bool open_inkling2_dspark(std::string& err);
+    bool load_inkling2_dspark(std::string& err);
     /// DFlash's cost-aware window (spec.cpp; EngineOptions::spec_policy): how many of the block's drafts a window verifies.
     /// The block's drafts arrive together with their probabilities; a window of n drafts commits E(n) = 1 + q_0 + q_0 q_1 + ...
     /// tokens in expectation (q_j: the measured acceptance of a draft at that depth and probability, its earlier ones accepted -
@@ -2076,15 +2181,20 @@ struct Engine::Impl {
         double lam = 0.0, tok_ema = 0.0, ms_ema = 0.0;         ///< the long-run rate (tokens per ms): their EMAs' ratio
         int64_t windows = 0, explored = 0, hist[kTmax] = {};   ///< windows chosen, exploration windows, n* histogram
         bool robust = false;   ///< STRATA_DSV41_SPEC_OPT=1: online affine c(T) = a + b*(T-1) cost model
+        bool miss_budget = false;   ///< STRATA_SSD_MISS_BUDGET=1: add rolling per-draft-row SSD miss wait to c_eff(T)
         double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;   ///< decayed sufficient stats for affine verify cost
         double aff_a = 0, aff_b = 0;                       ///< current affine cost estimate (ms)
+        double ssd_base_ema = 0.0, ssd_base_obs = 0.0;     ///< rolling row-0 base SSD wait (ms)
+        double ssd_per_row_ema = 0.0, ssd_obs = 0.0;       ///< rolling marginal SSD wait (ms) per extra draft row (T > 1)
         static int pbin(float p);
         void print() const;   ///< STRATA_X_DFLASH_GATE=1: what it has learned (after each request)
         double q(int depth, float p) const;
         double c(int T) const;
+        double c_eff(int T) const;
         int choose(const float* p, int nmax, bool allow_explore = true);
         void observe(const float* p, int nd, int accepted);
         void observe_cost(int T, double verify_ms, double step_ms);
+        void observe_ssd(int T, double ssd_wait_ms, int total_ssd_reads, int draft_only_ssd_reads);
         void observe_rate(int tokens, double round_ms);   ///< a drafting round: its committed tokens and its time
     };
     /// Shared drafter expert requantization helpers (STRATA_DSV41_DRAFT_EXPS_QTYPE=q2_K|iq2_xxs|...,
@@ -2100,6 +2210,7 @@ struct Engine::Impl {
     bool load_dflash(std::string& err);      ///< after bind_layers, before load_experts: its weights, rings and buffers
     uint64_t dflash_vram = 0;                ///< its weights and buffers on the last GPU (choose_split)
     uint64_t dfly_vram = 0;                  ///< moex: Hy4-flash's DFly2 drafter's, ditto
+    uint64_t ik_dsp_vram = 0;                ///< Inkling 2 DSpark drafter VRAM on the last GPU (choose_split)
     int64_t prompt_end = 0;                  ///< the running prompt() call's read end (DeepSeek-V4's NextN reads its last rows)
     /// The drafter over T rows the trunk just READ at pos0 (a prompt's windows): MTP's catch-up with its draft discarded, or
     /// DSpark's inject (no draft: only the last read is drafted from)
@@ -2180,9 +2291,9 @@ struct Engine::Impl {
     /// moex: STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN's margin where it applies (STRATA_DSV41_ROUTE_BIAS above 0 and
     /// STRATA_DSV41_ROUTE_BIAS_PROMPT=1), else 0 - route_bias_init's prompt_margin and the strong-need learner's margin
     static float prompt_margin_env() {
-        const char* rb = std::getenv("STRATA_DSV41_ROUTE_BIAS");
-        const char* bp = std::getenv("STRATA_DSV41_ROUTE_BIAS_PROMPT");
-        const char* pm = std::getenv("STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN");
+        const char* rb = ssd_policy::ssd_env("ROUTE_BIAS");
+        const char* bp = ssd_policy::ssd_env("ROUTE_BIAS_PROMPT");
+        const char* pm = ssd_policy::ssd_env("ROUTE_BIAS_PROMPT_MARGIN");
         return rb && std::atof(rb) > 0.0 && bp && bp[0] == '1' && pm && std::atof(pm) > 0.0 ? (float) std::atof(pm) : 0.0f;
     }
     // the adaptive tier's copies in flight (engine.cpp swap_round / finalize_swaps)
@@ -2199,7 +2310,7 @@ struct Engine::Impl {
         int cslot = -1;                 ///< DeepSeek-V4.1: the SSD cache slot the incoming copy reads (held until it lands)
         int vq = -1;                    ///< moex (#143): its check queued behind the incoming copy (a vq_* area), or -1
         int vslot = -1;                 ///< moex (§44, STRATA_DSV41_SWAP_CACHE): phase 0's victim copied into this cache slot
-        uint64_t khash_seq = 0;         ///< opt-in STRATA_DSV41_ASYNC_KHASH=1: async record_hashes job sequence, or 0
+        uint64_t khash_seq = 0;         ///< opt-in STRATA_SSD_ASYNC_KHASH=1: async record_hashes job sequence, or 0
     };
     struct KhashJob {
         uint64_t seq = 0;
@@ -2268,12 +2379,14 @@ struct Engine::Impl {
     int32_t* samp_out = nullptr;                     ///< device: the sampled ids
     int32_t* h_hist = nullptr;                       ///< pinned
     int samp_hist_cap = 4096;
-    // moex (DSV41_PLAN §57): the parked conversations (park.cpp; opt.conv_cache_mib > 0, DeepSeek-V4 / V4.1)
+    // moex (DSV41_PLAN §57): the parked conversations (park.cpp; opt.conv_cache_mib > 0, DeepSeek-V4 / V4.1, Inkling 2)
     std::vector<std::unique_ptr<Parked>> parked;
     uint64_t park_clock = 0;
     int64_t park_evictions = 0;
     int64_t live_turn_pos = 0;                       ///< where the live conversation's last prompt's final turn began
-    bool park_on() const { return opt.conv_cache_mib > 0 && hp.arch == Arch::dsv4; }
+    bool park_on() const {
+        return opt.conv_cache_mib > 0 && (hp.arch == Arch::dsv4 || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3);
+    }
     void park_note_turn(const std::vector<int32_t>& prompt);   ///< live_turn_pos from a request's prompt
     /// A parked conversation this prompt continues 1,024+ tokens further than `cur` (what the live state and the checkpoints
     /// give): the live one parked by the leave rule, that one put back.  true: restored (the caller finds its reuse again).
@@ -2351,6 +2464,32 @@ struct Engine::Impl {
     bool run_window(const int32_t* tokens, int T, int64_t pos0, bool keep, std::string& err, bool defer_upkeep = false);   ///< forward + the tier's upkeep
     bool finish_spec_window(int accepted_rows, bool run_upkeep, std::string& err);
     void rollback_to(int n_keep);
+    // Pipelined two-GPU speculative verification (opt-in STRATA_SSD_SPEC_PIPE=1 / STRATA_X_SPEC_PIPE=1)
+    std::mutex pipe_spec_mu;
+    std::mutex pipe_cpu_mu;
+    std::thread pipe_worker;
+    std::mutex pipe_w_mu;
+    std::condition_variable pipe_w_cv;
+    std::function<void()> pipe_w_fn;
+    bool pipe_w_busy = false;
+    bool pipe_w_stop = false;
+    bool pipe_active = false;
+    bool pipe_alloc_failed = false;
+    void pipe_worker_start();
+    void pipe_worker_stop();
+    void pipe_worker_run(std::function<void()> fn);
+    void pipe_worker_wait();
+    struct PipeResult {
+        int accepted = 0;
+        int T0 = 0;
+        bool ran_b = false;
+        bool nonfinite = false;
+    };
+    bool spec_pipe_eligible(int T, int64_t pos0, bool keep) const;
+    bool spec_pipe_prepare(Stage& g0, Stage& g1, bool keep, std::string& err);
+    bool spec_pipe_verify(const SamplingParams& sp, const int32_t* win, int T, int64_t pos0, bool keep,
+                          const std::vector<int32_t>& hist, const std::vector<int32_t>& eos, int64_t produced,
+                          int64_t max_new, int32_t* y_out, PipeResult& out, std::string& err);
     void warm_decode();                                                                          ///< capture the graphs at load
     std::atomic<bool> res_dirty{true};  ///< the residency table changed since the stages' device copies were made
     bool graphs_on = true;              ///< decode windows through captured graphs (STRATA_X_NO_GRAPHS=1 / --no-graphs: eager)

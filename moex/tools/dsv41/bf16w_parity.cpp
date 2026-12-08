@@ -94,8 +94,9 @@ int main(int argc, char** argv) {
         cudaFree(dwb), cudaFree(dwf), cudaFree(dwide), cudaFree(dx), cudaFree(dy0), cudaFree(dy1);
     }
     const char* pre = std::getenv("STRATA_DSV41_PRELOAD");
-    const char* so = std::getenv("STRATA_DSV41_SPEC_OPT");
-    std::printf("%s: %ld of %ld cases byte for byte (STRATA_DSV41_PRELOAD=%s STRATA_DSV41_SPEC_OPT=%s)\n",
-                bad ? "FAIL" : "PASS", cases - bad, cases, pre ? pre : "unset", so ? so : "unset");
+    const char* so = std::getenv("STRATA_SSD_SPEC_OPT");
+    if (!so || !so[0]) so = std::getenv("STRATA_DSV41_SPEC_OPT");
+    std::printf("%s: %ld of %ld cases byte for byte (STRATA_DSV41_PRELOAD=%s SPEC_OPT=%s)\n",
+                bad ? "FAIL" : "PASS", cases - bad, cases, pre ? pre : "unset", (so && so[0]) ? so : "unset");
     return bad ? 1 : 0;
 }

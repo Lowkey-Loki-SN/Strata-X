@@ -44,10 +44,25 @@ MMQ = frozenset({42, 16, 17, 22, 18, 21, 20, 23, 8, 10, 11, 12, 13, 14, 39, 40, 
 CPU = frozenset(GPU | {3, 15, 34, 35, 41, F16, BF16})
 ARCHES = {"glm5next": "GLM-5.3-Flash", "glm5-next": "GLM-5.3-Flash", "deepseek4": "DeepSeek-V4-Flash",
           "deepseek41": "DeepSeek-V4.1-Flash", "mimo2": "MiMo-V2.6-Flash", "hy_v4_flash": "Hy4-flash",
-          "ernie55": "ERNIE-5.5-Flash"}
-# the families whose loaders take BF16 projections (src/x/dsv41.cpp:366, src/x/hy4.cpp:185, src/x/ernie.cpp:157); the others
-# take F32 or a GPU-kernel type only (src/x/engine.cpp:769 proj_ok, src/x/dsv4.cpp:161)
-BF16_DENSE = frozenset({"deepseek41", "hy_v4_flash", "ernie55"})
+          "ernie55": "ERNIE-5.5-Flash", "inkling2": "Inkling 2", "bailingmoe3": "Ling-3.1-flash"}
+# the families whose loaders take BF16 projections (src/x/dsv41.cpp:366, src/x/hy4.cpp:185, src/x/ernie.cpp:157,
+# src/x/inkling2.cpp, src/x/bailingmoe3.cpp); the others take F32 or a GPU-kernel type only
+BF16_DENSE = frozenset({"deepseek41", "hy_v4_flash", "ernie55", "inkling2", "bailingmoe3"})
+# CPU vec_dot activation format groups (ggml_type_traits_cpu::vec_dot_type): mixed gate/up types on a layer are
+# supported when both share the same CPU activation quantization format (src/kernels/cpu/native_expert.cpp).
+_Q8K_TYPES = frozenset({10, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29, 34, 35})
+_Q80_TYPES = frozenset({2, 6, 8, 20, 39, 40, 41, 42})
+_Q81_TYPES = frozenset({3, 7})
+
+
+def _act_group(t: int) -> int:
+    if t in _Q8K_TYPES:
+        return 15
+    if t in _Q80_TYPES:
+        return 8
+    if t in _Q81_TYPES:
+        return 9
+    return t
 # the Engram table's accepted types (per_layer_token_embd.weight): Hy4 F8_E4M3 or Q8_0 (src/x/hy4.cpp:726), DeepSeek-V4.1
 # MXFP8 or IQ4_NL (src/x/dsv41.cpp:2473; another file with STRATA_DSV41_ENGRAM_GGUF, or a pack's tables).  The engine's
 # load ran both loaders for V4.1 from 2026-11-18 to 2026-11-28, and Hy4's refused the type-67 tables this check accepts
@@ -61,7 +76,7 @@ DSV4_F32 = (".indexer.proj.weight", ".indexer_compressor_ape.weight", "output_hc
 DSV41_F32W = (".attn_compressor_kv.weight", ".attn_compressor_gate.weight", ".indexer.attn_k.weight",
               ".indexer.attn_q_b.weight", ".indexer.proj.weight")
 INDEX_TYPES = frozenset({24, 25, 26, 27, 28})
-EXPERT = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
+EXPERT = re.compile(r"^blk\.(\d+)\.ffn_(gate_up|gate|up|down)_exps\.weight$")
 BLOCK = re.compile(r"^blk\.(\d+)\.")
 SPLIT = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -158,6 +173,9 @@ def check(headers: list[tuple[dict, list]], env: dict | None = None, args: list[
             if arch == "deepseek4" and name.endswith(DSV4_F32) and t != F32:
                 bad.setdefault(f"{tname(t)} (F32 only there)", []).append(name)
                 continue
+            if arch in ("inkling2", "bailingmoe3") and name.endswith(".ffn_gate_inp.weight") and t not in (F32, BF16):
+                bad.setdefault(f"{tname(t)} (F32 or BF16 only there)", []).append(name)
+                continue
             if t == F32 or t in GPU:
                 continue
             if t == BF16 and (arch in BF16_DENSE or (arch == "deepseek4" and name.endswith("ffn_gate_inp.weight"))):
@@ -175,10 +193,18 @@ def check(headers: list[tuple[dict, list]], env: dict | None = None, args: list[
         (rep.errors if server else rep.notes).append(
             "no routed experts in these files (blk.N.ffn_*_exps.weight): they hold the dense part only, and the run "
             "config must name a --pack or an --experts-gguf set for the experts")
-    mismatched = [l for l, g in sorted(per_layer.items()) if "gate" in g and "up" in g and g["gate"] != g["up"]]
-    if mismatched:
-        rep.errors.append(f"gate and up experts of different types in {len(mismatched)} layer(s) (blk.{mismatched[0]}, ...): "
-                          "the engine needs one type for both (src/x/tiers.cpp)")
+    if arch == "bailingmoe3":
+        mismatched = [l for l, g in sorted(per_layer.items())
+                      if "gate" in g and "up" in g and _act_group(g["gate"]) != _act_group(g["up"])]
+        if mismatched:
+            rep.errors.append(f"gate and up experts of incompatible activation formats in {len(mismatched)} layer(s) "
+                              f"(blk.{mismatched[0]}, ...): gate and up must share a CPU vec_dot activation format "
+                              "(src/kernels/cpu/native_expert.cpp)")
+    else:
+        mismatched = [l for l, g in sorted(per_layer.items()) if "gate" in g and "up" in g and g["gate"] != g["up"]]
+        if mismatched:
+            rep.errors.append(f"gate and up experts of different types in {len(mismatched)} layer(s) (blk.{mismatched[0]}, ...): "
+                              "only Ling-3.1-flash (bailingmoe3) supports mixed gate and up expert types")
     types = {t for g in per_layer.values() for t in g.values()}
     for t in sorted(types):
         if t == F32:

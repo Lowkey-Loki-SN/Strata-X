@@ -5,7 +5,7 @@ and that is not in the engine: which tokenizer and pre-tokenizer, which chat tem
 end a reply, how the BOS is handled, how thinking is switched, how the output is parsed into reasoning, content and tool
 calls, which sampling the model asks for, and the facts the server needs about the engine's vocabulary.
 
-    "family": "glm5" | "deepseek4" | "deepseek41" | "mimo2" | "hy4" | "ernie55"     in strata-<model>.json (the run config)
+    "family": "glm5" | "deepseek4" | "deepseek41" | "mimo2" | "hy4" | "ernie55" | "inkling2" | "ling3"  in strata-<model>.json
 
 A config without `family` (or with "qwen3.8-flash-next") is the Qwen3.8-Flash-Next path exactly as before: serve/server.py
 then never touches this module's objects (`from_config` returns None) and uses tools/strata_tokenizer.py, serve/frontend.py's
@@ -336,6 +336,77 @@ class Ernie55(FamilySpec):
         return {"reasoning_effort": self.EFFORTS[level]}
 
 
+INKLING2_WRAP_UP = (
+    "\n\nI have thought about this long enough; time to give my answer.<|end_message|>"
+)
+
+
+@dataclass(frozen=True)
+class Inkling2(FamilySpec):
+    """Inkling 2 Small (arch inkling2).  Structured special-token turns (`<|message_system|>`, `<|message_user|>`,
+    `<|message_model|>`, `<|message_tool|>`, each closed by `<|end_message|>`), thinking effort system turn
+    (`Thinking effort level: 0..0.99`, default 0.9), and `<|content_model_end_sampling|>` (200006) as EOS."""
+
+    EFFORTS = {"none": "none", "minimal": "minimal", "low": "low", "medium": "medium", "high": "high",
+               "xhigh": "max", "max": "max"}
+
+    def load_template(self, path=None):
+        # Always use the packaged template (the exported GGUF template contains HF training-only {% generation %} tags).
+        from serve.family_template import FamilyChatTemplate
+        return FamilyChatTemplate(ROOT / "serve" / "family_templates" / self.template_file, self)
+
+    def thinking_on(self, kwargs):
+        if kwargs.get("enable_thinking") is False:
+            return False
+        level = kwargs.get("reasoning_effort")
+        if level in ("none", 0, 0.0):
+            return False
+        return True
+
+    def thinking_kwargs(self, kwargs):
+        if not self.thinking_on(kwargs):
+            return {"reasoning_effort": "none"}
+        level = kwargs.get("reasoning_effort")
+        if level is None:
+            return {}
+        if isinstance(level, (int, float)) and not isinstance(level, bool):
+            if 0.0 <= float(level) <= 0.99:
+                return {"reasoning_effort": float(level)}
+            raise ValueError(f"reasoning_effort {level!r} must be in [0.0, 0.99]")
+        if isinstance(level, str) and level in self.EFFORTS:
+            return {"reasoning_effort": self.EFFORTS[level]}
+        raise ValueError(f"unknown reasoning effort {level!r}: Inkling 2 takes none, minimal, low, medium, high, xhigh, max or a float in [0.0, 0.99]")
+
+    def image_rows(self, size, vision):
+        """Inkling 2's image plan (serve/vision_inkling2_plan.py) for the processor_config.json named in the vision
+        block's "model" and optional "max_tokens": merged token count, or max_rows when size is unknown."""
+        from serve.vision_inkling2_plan import image_rows, max_rows, processor_limits
+        lim = processor_limits(vision.get("model"))
+        limit = int(vision.get("max_tokens") or 0)
+        return max_rows(limit, lim) if size is None else image_rows(size[0], size[1], limit, lim)
+
+
+@dataclass(frozen=True)
+class Ling3(FamilySpec):
+    """Ling-3.1-flash (arch bailingmoe3).  Turns are `<role>ROLE</role>TEXT<|role_end|>`;
+    `enable_thinking` controls `detailed thinking on|off` in the system turn and opens `<role>ASSISTANT</role>\\n<think>`
+    (on) or `<role>ASSISTANT</role>\\n<think></think>` (off) at generation."""
+
+    def load_template(self, path=None):
+        from serve.family_template import FamilyChatTemplate
+        return FamilyChatTemplate(ROOT / "serve" / "family_templates" / self.template_file, self)
+
+    def thinking_on(self, kwargs):
+        if kwargs.get("enable_thinking") is False:
+            return False
+        if kwargs.get("reasoning_effort") in ("none", "off", "disabled"):
+            return False
+        return bool(kwargs.get("enable_thinking", self.thinking_default))
+
+    def thinking_kwargs(self, kwargs):
+        return {"enable_thinking": self.thinking_on(kwargs)}
+
+
 # ------------------------------------------------------------------------------------------------ the registry
 def _from_json(value):
     import json
@@ -509,6 +580,39 @@ register(Ernie55(
     reasoning_turns=True,
     reasoning_wrap_up=ERNIE_WRAP_UP,
     template_filters={"from_json": _from_json}, parser_name="ernie55"))
+
+register(Inkling2(
+    key="inkling2", title="Inkling 2 Small", model_name="inkling-2-small", arch="inkling2", pre="gpt-4o",
+    tokenizer_dir="inkling2", template_file="inkling2.jinja", n_vocab=200058,
+    bos_id=None, add_bos=False,
+    eos_ids=(200006, 199999), eog_ids=(199999, 200006),                  # <|content_model_end_sampling|>, <|endoftext|>
+    turn_token_ids=(200000, 200001, 200002, 200003),                     # <|message_{user,model,system,tool}|>
+    thinking_default=True,
+    default_sampling={"temperature": 1.0, "top_p": 1.0, "top_k": 0},
+    full_vocab=True,
+    dialect={"call_ids": True, "late_system": True, "reasoning_field": True,
+             "efforts": {"none": None, "off": None, "disabled": None, "false": None, "minimal": "minimal",
+                         "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}},
+    reasoning_turns=True,
+    image_marker_ids={"content_image": 200005, "image_pad": 200054},
+    image_tokens=("<|content_image|>", "<|unused_200054|>", 200054),
+    vision_ready=True, image_lead_pads=0, vision_optional=True, vision_engine=True,
+    reasoning_wrap_up=INKLING2_WRAP_UP,
+    template_filters={"from_json": _from_json}, parser_name="inkling2"))
+
+register(Ling3(
+    key="ling3", title="Ling-3.1-flash", model_name="ling-3.1-flash", arch="bailingmoe3", pre="bailingmoe2",
+    tokenizer_dir="ling3", template_file="ling3.jinja", n_vocab=157184,
+    bos_id=156891, add_bos=False,                                        # <|startoftext|>
+    eos_ids=(156895, 156892), eog_ids=(156892, 156895),                  # <|role_end|>, <|endoftext|>
+    turn_token_ids=(157151,),                                            # <role>
+    thinking_default=True,
+    default_sampling={"temperature": 1.0, "top_p": 0.95, "top_k": 0},
+    full_vocab=True,
+    dialect={"late_system": True, "reasoning_field": True, "inline_think": True},
+    reasoning_turns=True,
+    reasoning_wrap_up=THINK_WRAP_UP,
+    template_filters={"from_json": _from_json}, parser_name="ling3"))
 
 
 def get(key: str | None) -> FamilySpec | None:

@@ -16,6 +16,8 @@
 // every cache the block has is positional.
 #include "engine_impl.hpp"
 
+#include "ggml.h"
+
 #include <cstdio>
 #include <cstring>
 
@@ -27,20 +29,31 @@ void Stage::mtp_moe_resident(int il, int T) {
     const Layer& l = L[(size_t) il];
     const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used, nf = (int) hp.n_ff_exp;
     const kc::NativeFmt& f = l.fmt;
-    gemv_f32_w(l.gate_inp.f(), cur, router, n, E, T, s);
-    moe_route_w(router, l.probs_b.f(), E, k, hp.ew_norm, hp.ew_scale, ids, wts, T, s);
-    swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared);   // leaves cur's Q8_1 columns in xq
+    gemv_dt(l.gate_inp, cur, router, n, E, T);
+    route(il, T, nullptr, nullptr);
+    if (hp.shexp) swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared);   // leaves cur's Q8_1 columns in xq
+    else quant(cur, xq, n, T);
     hit_slots(ids, d_res + (size_t) il * E, d_hslot, T * k, s);
-    kn::native_mmvq_grouped(f.gu_type, m.nx_base, m.nx_bytes, 0, f.up_off, d_hslot, xq, k, hit_g, (size_t) nf, hit_u, (size_t) nf, n, nf,
-                            T * k, s);
-    swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
+    if (f.mixed_gu()) {
+        kn::native_mmvq_grouped(f.gu_type, m.nx_base, m.nx_bytes, 0, 0, d_hslot, xq, k, hit_g, (size_t) nf, nullptr, 0, n, nf,
+                                T * k, s);
+        kn::native_mmvq_grouped(f.up_type(), m.nx_base, m.nx_bytes, f.up_off, 0, d_hslot, xq, k, hit_u, (size_t) nf, nullptr, 0,
+                                n, nf, T * k, s);
+    } else {
+        kn::native_mmvq_grouped(f.gu_type, m.nx_base, m.nx_bytes, 0, f.up_off, d_hslot, xq, k, hit_g, (size_t) nf, hit_u, (size_t) nf, n, nf,
+                                T * k, s);
+    }
+    if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
+        bailingmoe3_swiglu_clamp(hit_g, hit_u, hit_g, (int64_t) T * k * nf, f.swiglu_limit, s);
+    else
+        swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
     quant(hit_g, hit_xq, T * k * nf, 1);
     kn::native_mmvq_grouped(f.d_type, m.nx_base, m.nx_bytes, f.down_off, 0, d_hslot, hit_xq, 1, hit_parts, (size_t) n, nullptr, 0, nf, n,
                             T * k, s);
-    moe_combine_pairs(hit_parts, hit_parts, d_zero_mask, wts, shared, out, n, k, T, s);
+    moe_combine_pairs(hit_parts, hit_parts, d_zero_mask, wts, hp.shexp ? shared : nullptr, out, n, k, T, s);
 }
 
-bool Stage::mtp_body(int head, int Tm, int64_t pos0, bool last_head, bool res, std::string& err) {
+bool Stage::mtp_body(int head, int Tm, int64_t pos0, bool last_head, bool res, std::string& err, bool run_head) {
     if (hp.arch == Arch::dsv4) return dsv4_mtp_body(Tm, pos0, last_head, err);   // dsv4_mtp.cpp
     const int n = (int) hp.n_embd, il = (int) hp.n_layer + head;
     const Layer& l = L[(size_t) il];
@@ -80,7 +93,8 @@ bool Stage::mtp_body(int head, int Tm, int64_t pos0, bool last_head, bool res, s
         quant(mtp_cat, xq, 2 * n, Tm);
         pj(m.eh_proj, mtp_cat, xq, mtp_z, Tm);
         rms_norm(mtp_z, l.attn_norm.f(), cur, Tm, n, hp.rms_eps, s);
-        dsa(il, pos0, Tm, cur, out);
+        if (hp.arch == Arch::bailingmoe3) bailingmoe3_mla(il, pos0, Tm, cur, out);
+        else dsa(il, pos0, Tm, cur, out);
         add_f32(mtp_z, out, mtp_z, Tm * n, s);
         rms_norm(mtp_z, l.ffn_norm.f(), cur, Tm, n, hp.rms_eps, s);
         if (res) mtp_moe_resident(il, Tm);
@@ -90,14 +104,30 @@ bool Stage::mtp_body(int head, int Tm, int64_t pos0, bool last_head, bool res, s
             const float* zl = mtp_z + (size_t) (Tm - 1) * n;
             cudaMemcpyAsync(mtp_zlast, zl, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, s);   // the chain's hidden
             rms_norm(zl, m.shead_norm.f(), mtp_hnlast, 1, n, hp.rms_eps, s);
-            quant(mtp_hnlast, xq, n, 1);
-            mm_t(m.output, xq, mtp_logits, 1);
-            draft_pick();
+            if (run_head) {
+                if (m.head_lo > 0 || m.draft_q4_on) {
+                    lm_head_draft(mtp_hnlast, mtp_logits, 1);
+                } else if (m.output.type == 0 || m.output.type == GGML_TYPE_BF16 || m.output.type == kDtFP8) {
+                    gemv_dt(m.output, mtp_hnlast, mtp_logits, n, (int) hp.n_vocab, 1);
+                } else {
+                    quant(mtp_hnlast, xq, n, 1);
+                    mm_t(m.output, xq, mtp_logits, 1);
+                }
+                draft_pick();
+            }
         } else {
             rms_norm(mtp_z, m.shead_norm.f(), mtp_h, Tm, n, hp.rms_eps, s);
-            quant(mtp_h, xq, n, Tm);
-            mm_t(m.output, xq, mtp_logits, Tm);
-            argmax_w(mtp_logits, (int) hp.n_vocab, mtp_amax, Tm, s);
+            if (run_head) {
+                if (m.head_lo > 0 || m.draft_q4_on) {
+                    lm_head_draft(mtp_h, mtp_logits, Tm);
+                } else if (m.output.type == 0 || m.output.type == GGML_TYPE_BF16 || m.output.type == kDtFP8) {
+                    gemv_dt(m.output, mtp_h, mtp_logits, n, (int) hp.n_vocab, Tm);
+                } else {
+                    quant(mtp_h, xq, n, Tm);
+                    mm_t(m.output, xq, mtp_logits, Tm);
+                }
+                argmax_w(mtp_logits, (int) hp.n_vocab, mtp_amax, Tm, s);
+            }
         }
     } catch (const std::exception& e) {
         return m.fail(err, e.what());
@@ -131,8 +161,11 @@ bool Stage::mtp_capture(int head, int Tm, bool draft, std::string& err) {
     std::string why;
     const int n = (int) hp.n_embd;
     window_load(mtp_in_pos_d, mtp_in_rows_d, nullptr, mtp_pos, nullptr, 0, mtp_e, Tm, n, n, s);   // the inputs (mapped)
-    const bool ok = mtp_body(head, Tm, 0, draft, true, why);
-    if (ok && draft) store_draft(mtp_amax, mtp_prob, mtp_out_tok_d, mtp_out_prob_d, s);             // the output (mapped)
+    // When the LM head is split across 2 GPUs (m.head_lo > 0), end the single-GPU graph right after shead_norm
+    // and execute the 2-GPU lm_head_draft + draft_pick immediately after cudaGraphLaunch in mtp_run.
+    const bool split_post = m.head_lo > 0;
+    const bool ok = mtp_body(head, Tm, 0, draft, true, why, !split_post);
+    if (ok && draft && !split_post) store_draft(mtp_amax, mtp_prob, mtp_out_tok_d, mtp_out_prob_d, s);   // the output (mapped)
     const cudaError_t ce = cudaStreamEndCapture(s, &g);
     gpos = nullptr;
     if (!ok || ce != cudaSuccess || !g) {
@@ -194,7 +227,19 @@ bool Stage::mtp_run(int head, int Tm, const int32_t* toks, const float* h_src, i
     if (timing) cudaEventRecord(e0, s);
     if (graph) {
         if (cudaGraphLaunch(gx_mtp[key], s) != cudaSuccess) return m.fail(err, "the drafter's graph launch failed");
+        if (m.head_lo > 0) {
+            m.set_dev(dev);
+            if (draft) {
+                lm_head_draft(mtp_hnlast, mtp_logits, 1);
+                draft_pick();
+                store_draft(mtp_amax, mtp_prob, mtp_out_tok_d, mtp_out_prob_d, s);
+            } else {
+                lm_head_draft(mtp_h, mtp_logits, Tm);
+                argmax_w(mtp_logits, (int) hp.n_vocab, mtp_amax, Tm, s);
+            }
+        }
     } else {
+        m.set_dev(dev);
         window_load(mtp_in_pos_d, mtp_in_rows_d, nullptr, mtp_pos, nullptr, 0, mtp_e, Tm, n, n, s);
         if (!mtp_body(head, Tm, pos0, draft, mtp_resident, err)) return false;
         if (draft) store_draft(mtp_amax, mtp_prob, mtp_out_tok_d, mtp_out_prob_d, s);
@@ -223,6 +268,7 @@ int Stage::mtp_heads() const {
     if (m.dsp) return m.dsp->block;   // DSpark: one block of drafts per step
     if (m.dfl) return m.dfl->block - 1;   // DFlash: the block's positions after the anchor
     if (m.dfy) return m.dfy->block - 1;   // DFly2: the block's positions after the bonus row
+    if (m.ik_dsp) return m.ik_dsp->block - 1;   // Inkling 2 DSpark: block positions after anchor
     return hp.arch == Arch::mimo2 ? (int) (m.n_load - hp.n_layer) : 1;
 }
 
@@ -230,6 +276,7 @@ bool Engine::Impl::drafter_read(int T, const int32_t* next_toks, int64_t pos0, s
     Stage& lg = last_stage();
     if (dsp) return lg.dspark_inject(T, pos0, err);
     if (dfl) return lg.dflash_inject(T, pos0, false, err);
+    if (ik_dsp) return lg.ik_dspark_inject_win(T, pos0, err);
     if (dfy) return true;   // DFly2 reads the trunk's own caches: nothing of the prompt to take in
     int32_t tok = 0;
     float prob = 0;
@@ -257,6 +304,12 @@ bool Stage::mtp_catchup(int T, const int32_t* toks, const float* h_src, int64_t 
         prob = df_n > 0 ? df_prob[0] : 0.0f;
         return true;
     }
+    if (m.ik_dsp) {   // Inkling 2 DSpark: inject kept rows + draft block after last emitted token
+        if (!ik_dspark_step(T, toks[T - 1], pos0, err)) return false;
+        tok = df_n > 0 ? df_tok[0] : 0;
+        prob = df_n > 0 ? df_prob[0] : 0.0f;
+        return true;
+    }
     if (m.dfy) {   // DFly2: the block after the window's last emitted token, from its last kept row
         if (!dfly_step(T, toks[T - 1], pos0, err)) return false;
         tok = dfy_n > 0 ? dfy_tok[0] : 0;
@@ -279,8 +332,8 @@ bool Stage::mtp_chain_step(int j, const int32_t* d, int64_t pos, int32_t& tok, f
         prob = dsp_prob[j];
         return true;
     }
-    if (m.dfl) {   // ... and DFlash
-        if (j >= df_n) return m.fail(err, "a DFlash chain step past its block");
+    if (m.dfl || m.ik_dsp) {   // ... and DFlash / Inkling 2 DSpark
+        if (j >= df_n) return m.fail(err, "a DFlash/DSpark chain step past its block");
         tok = df_tok[j];
         prob = df_prob[j];
         return true;
