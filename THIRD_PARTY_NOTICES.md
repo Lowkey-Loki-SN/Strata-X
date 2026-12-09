@@ -107,18 +107,33 @@ https://huggingface.co/thinkingmachines/Inkling-2-Small - Apache License 2.0 (`L
 
 ## inclusionAI / Ant Group (Ling-3 / BailingMoE3)
 
-https://huggingface.co/inclusionAI/Ling-3.1-flash:
-- Model release and chat template: MIT License (per the release's model card; it names no copyright line).
-- `modeling_bailing_moe_v3.py` (architecture reference): Apache License 2.0 (`LICENSES/Apache-2.0.txt`):
+https://huggingface.co/inclusionAI/Ling-3.1-flash and https://huggingface.co/inclusionAI/Ling-3.2-flash:
+- Model releases and chat templates: MIT License (per each release's model card; neither names a copyright line).
+- `modeling_bailing_moe_v3.py` and `modeling_bailing_moe_v3_vl.py` (architecture references): Apache License 2.0
+  (`LICENSES/Apache-2.0.txt`):
 
     Copyright 2025 Antgroup and The HuggingFace Inc. team. All rights reserved.
 
-- `serve/family_templates/ling3.jinja`: adapted from the release's `chat_template.jinja` (MIT; modified with
+- `image_processing_bailingmm2.py` (image preprocessor reference): Apache License 2.0 (`LICENSES/Apache-2.0.txt`):
+
+    Copyright 2024 The Qwen team, Alibaba Group and the HuggingFace Inc. team. All rights reserved.
+
+- `serve/family_templates/ling3.jinja`: adapted from Ling-3.1-flash's `chat_template.jinja` (MIT; modified with
   empty-message / `is string` guards, `content` local variable, and `from_json` for string `tool_calls[].arguments`,
   as noted at the top of the file).
+- `serve/family_templates/ling32.jinja`: adapted from Ling-3.2-flash's `chat_template.jinja` (MIT; modified with
+  `from_json` for string `tool_calls[].arguments` and OpenAI/Responses `image_url` / `input_image` / `input_text`
+  content part types, as noted at the top of the file).
 - `src/x/bailingmoe3.cpp`, `include/strata/x/bailingmoe3_kernels.hpp`, `src/x/bailingmoe3_kernels.cu`: BailingMoE3
-  model architecture (KDA + Gated MLA + grouped top-k MoE + post-SiLU SwiGLU clamp + NextN MTP), following
-  `modeling_bailing_moe_v3.py` (Apache-2.0) and llama.cpp's `src/models/bailingmoe3.cpp` (MIT).
+  model architecture (KDA + Gated MLA + grouped top-k MoE + post-SiLU SwiGLU clamp + NextN MTP + Ling-3.2 `[8, 12, 12]`
+  `video_rope` M-RoPE), following `modeling_bailing_moe_v3.py`, `modeling_bailing_moe_v3_vl.py` (Apache-2.0), and
+  llama.cpp's `src/models/bailingmoe3.cpp` (MIT).
+- `include/strata/x/ling32_vision.hpp`, `src/x/ling32_vision.cu`, `serve/vision_ling32_plan.py`: Ling-3.2-flash GPU
+  vision encoder (`BailingMoeV3VLVisionModel` + `linear_proj`) and image preprocessor, following
+  `modeling_bailing_moe_v3_vl.py` and `image_processing_bailingmm2.py` (Apache-2.0).
+- `moex/tools/ling3/ling3_stream_convert.cu`, `moex/tools/ling3/prep_meta_and_calib.py`,
+  `moex/tools/ling3/stream_pipeline.py`: streaming FP8-to-GGUF converter following llama.cpp's `bailingmoe3` GGUF
+  mapping and metadata conventions (MIT) and `modeling_bailing_moe_v3_vl.py` (Apache-2.0) for the calibration forward pass.
 
 ## vLLM and SGLang
 
@@ -285,7 +300,7 @@ Pillow (https://github.com/python-pillow/Pillow) - MIT-CMU License (also known a
 
 ## The MIT License
 
-The MIT notices above (llama.cpp / ggml, Project Maya, DeepSeek, Z.AI, Xiaomi, inclusionAI (Ling-3.1-flash), Xolotl and Delta) refer to this text:
+The MIT notices above (llama.cpp / ggml, Project Maya, DeepSeek, Z.AI, Xiaomi, inclusionAI (Ling-3.1-flash / Ling-3.2-flash), Xolotl and Delta) refer to this text:
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to deal

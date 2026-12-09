@@ -114,4 +114,18 @@ void bailingmoe3_gather_mixed_group(const uint8_t* const* blobs, int first, int 
                                     size_t down_off, size_t d_bytes,
                                     void* g_dst, void* u_dst, void* d_dst, void* stream);
 
+/// Ling-3.2 MLA KV row RMSNorm + video_rope 3D M-RoPE (mrope_section = [8, 12, 12]: pairs 0..23 interleave H/W,
+/// pairs 24..31 use T) + optional YaRN inv_freq[32] / attn_scale + FP16 cache write.
+/// `mpos` uses Hy4MPos layout ({b, e, shift, mode} + int32 (t, h, w) triples); null -> scalar token positions.
+void bailingmoe3_kv_row_mrope_w(float* kv, const float* norm_w, float eps, float rope_base,
+                                void* cache, int64_t rows, int64_t pos0, int T,
+                                void* stream, const int64_t* pos_dev, const int64_t* mpos,
+                                const float* inv_freq = nullptr, float attn_scale = 1.0f);
+
+/// Ling-3.2 video_rope 3D M-RoPE + optional YaRN inv_freq / attn_scale on Q consecutive pairs (mrope_section = [8, 12, 12]).
+void bailingmoe3_rope_mrope_w(float* x, int row_stride, int head_off, int n_heads, int head_dim,
+                              int rot_off, int n_rot, float rope_base, int64_t pos0, int T,
+                              void* stream, const int64_t* pos_dev, const int64_t* mpos,
+                              const float* inv_freq = nullptr, float attn_scale = 1.0f);
+
 }  // namespace strata::x

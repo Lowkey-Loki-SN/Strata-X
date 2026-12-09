@@ -17,6 +17,7 @@ templates. Each names the engine as the build makes it (`build-dsv41/strata-x`, 
 | `strata-ernie55.json` | ERNIE-5.5-Flash (our IQ3_S / IQ4_XS GGUF set; for the IQ3_XXS set, its `-m`) | `launch-ernie55-flash.sh` |
 | `strata-inkling2-ud-q2kxl.json` | Inkling 2 Small from Unsloth's UD-Q2_K_XL GGUF set with DSpark drafter | `launch-inkling2-small.sh` |
 | `strata-ling3-iq2m.json` | Ling-3.1-flash (`bailingmoe3`) IQ2_M GGUF set with builtin NextN MTP drafter | `serve/server.py --config` |
+| `strata-ling32-iq2m.json` | Ling-3.2-flash (`bailingmoe3`) IQ2_M GGUF set with native GPU vision (`vision.safetensors`), `iq2_xxs` NextN MTP drafter, and sigmoid-scaled route bias (`0.08`; remove `STRATA_SSD_ROUTE_BIAS*` for exact routing) | `launch-ling3.2-flash.sh` |
 
 The arguments (layer split, expert slots, RAM headroom, threads) were tuned on two RTX 3080 20 GB cards, 125 GB of RAM and a
 20-core Xeon. On other hardware, start from them and leave the layout to the engine where it decides it itself; see

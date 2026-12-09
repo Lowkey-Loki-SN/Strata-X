@@ -35,8 +35,9 @@ SOURCES = {
     "hy4": pathlib.Path(_os.path.join(_MODELS, "hy4-flash/q4_k_m/Hy4-flash-Q4_K_M-00001-of-00002.gguf")),
     # Inkling 2 Small: first GGUF shard carries full vocabulary and metadata (header only)
     "inkling2": pathlib.Path(_os.path.join(_MODELS, "inkling-2-small/ud-q2kxl/Inkling-2-Small-UD-Q2_K_XL-00001-of-00006.gguf")),
-    # Ling-3.1-flash (bailingmoe3): first GGUF shard carries full vocabulary and metadata (header only)
+    # Ling-3.1-flash / Ling-3.2-flash (bailingmoe3): first GGUF shard carries full vocabulary and metadata (header only)
     "ling3": pathlib.Path(_os.path.join(_MODELS, "ling-3.1-flash/iq2_m/Ling-3.1-flash-IQ2_M-00001-of-00006.gguf")),
+    "ling32": pathlib.Path(_os.path.join(_MODELS, "ling-3.2-flash/iq2_m/Ling-3.2-flash-IQ2_M-00001-of-00006.gguf")),
 }
 # the MiMo GGUF named in the task: metadata only, the tensors are in later shards
 MIMO_SHARD = pathlib.Path(_os.path.join(_MODELS, 'GGUFs/mimo-v2.6-flash/BPW3.0/MiMo-V2.6-Flash-MOPD-BPW3.0-00001-of-00004.gguf'))

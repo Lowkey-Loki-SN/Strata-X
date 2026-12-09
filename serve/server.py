@@ -2459,7 +2459,7 @@ def start_vision(cfg: dict, log=None, env: dict | None = None, lazy: bool = Fals
         if cfg.get("gpu") and getattr(family, "vision_engine", False):
             return EngineVision(cfg, log=log, env=env, lazy=lazy, early=early, family=family), None
         if not cfg.get("exe") and getattr(family, "vision_engine", False):
-            suffix = "" if getattr(family, "key", "") == "inkling2" else ' (or configure "exe" for a subprocess encoder)'
+            suffix = "" if getattr(family, "key", "") in ("inkling2", "ling32") else ' (or configure "exe" for a subprocess encoder)'
             raise RuntimeError(f'in-engine vision requires "gpu": true{suffix}')
         return Vision(cfg, log=log, env=env, lazy=lazy, early=early), None
     except (OSError, RuntimeError) as e:
@@ -2858,10 +2858,11 @@ class EngineVision(Vision):
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False, early: bool = False, family=None):
         from serve import vision_dsv41_plan as plan
-        # moex: Hy4-flash / Inkling 2 pictures - planned and patched without torch, the engine reading the mmproj GGUF
-        # directly (no manifest); the vision block's "model" is the release's processor_config.json
+        # moex: Hy4-flash / Inkling 2 / Ling-3.2 pictures - planned and patched without torch; Hy4 & Inkling 2 read
+        # an mmproj GGUF directly, Ling-3.2 reads vision.safetensors directly (no manifest)
         self.hy = getattr(family, "key", None) == "hy4"
         self.ik = getattr(family, "key", None) == "inkling2"
+        self.l32 = getattr(family, "key", None) == "ling32"
         self.dir = self.work_dir()
         self.cfg = dict(cfg)
         self.spawn = ([], log, env)
@@ -2874,7 +2875,21 @@ class EngineVision(Vision):
         self.engine = None
         self.ensure = None
         try:
-            if self.hy or self.ik:
+            if self.l32:
+                from serve import vision_ling32_plan as vplan
+                self.limits = vplan.processor_limits(cfg.get("model"))
+                self.max_n = int(cfg.get("max_tokens") or 0)
+                self.manifest = Path(os.path.abspath(cfg["mmproj"]))
+                with open(self.manifest, "rb") as f:
+                    hdr_raw = f.read(8)
+                    if len(hdr_raw) != 8:
+                        raise ValueError(f"{self.manifest} is not a safetensors file")
+                    hdr_len = int.from_bytes(hdr_raw, "little")
+                    if hdr_len < 2 or hdr_len > (64 << 20):
+                        raise ValueError(f"{self.manifest} has an invalid safetensors header")
+                    if f.read(1) != b"{":
+                        raise ValueError(f"{self.manifest} is not a safetensors file")
+            elif self.hy or self.ik:
                 if self.ik:
                     from serve import vision_inkling2_plan as vplan
                 else:
@@ -2953,7 +2968,10 @@ class EngineVision(Vision):
                     continue
                 try:
                     data = self.normalize(raw)
-                    if self.ik:
+                    if self.l32:
+                        from serve import vision_ling32_plan as lplan
+                        patches, vh, vw = lplan.patches_of(data, self.limits, self.max_n)
+                    elif self.ik:
                         from serve import vision_inkling2_plan as iplan
                         patches, vh, vw = iplan.patches_of(data, self.limits, self.max_n)
                     elif self.hy:
@@ -2973,7 +2991,9 @@ class EngineVision(Vision):
                     out.append(err)
                     continue
                 svp = self.dir / f"{key}.svp"
-                if self.ik:
+                if self.l32:
+                    lplan.write_patches(svp, patches, vh, vw)
+                elif self.ik:
                     iplan.write_patches(svp, patches, vh, vw)
                 elif self.hy:
                     hplan.write_patches(svp, patches, vh, vw)

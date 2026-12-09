@@ -23,6 +23,7 @@ constexpr int32_t kSvp = 0x31505653;   // "SVP1": int32 {magic, n_vit_h, n_vit_w
 constexpr int32_t kSve = 0x31455653;   // "SVE1": int32 {magic, rows, nx, ny, width}, then rows x width floats (read_images)
 constexpr int32_t kSvh = 0x31485653;   // "SVH1": int32 {magic, gh, gw, 768}, then Hy4-flash's gh x gw patches of 768 floats
 constexpr int32_t kSvi = 0x31495653;   // "SVI1": int32 {magic, gh, gw, 1200}, then Inkling 2's gh x gw patches of 1200 floats
+constexpr int32_t kSvl = 0x314C5653;   // "SVL1": int32 {magic, gh, gw, 1536}, then Ling-3.2's gh x gw patches of 1536 floats
 constexpr size_t kFreeMargin = 512ull << 20;   // free VRAM the encoder leaves untouched when it runs there (the desktop's, GPU 1)
 
 struct Picture {
@@ -120,6 +121,33 @@ bool read_ik_patches(const std::string& path, HyPicture& p, std::string& err) {
     return true;
 }
 
+/// moex: Ling-3.2-flash's picture (serve/vision_ling32_plan.py write_patches)
+bool read_l32_patches(const std::string& path, HyPicture& p, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "cannot open the picture's patches " + path;
+        return false;
+    }
+    int32_t h[4] = {};
+    const bool head = std::fread(h, sizeof(int32_t), 4, f) == 4;
+    if (!head || h[0] != kSvl || h[3] != Ling32Vision::kPatchIn || Ling32Vision::workspace_bytes(h[1], h[2]) == 0) {
+        std::fclose(f);
+        err = "the picture's patches " + path + " are not an SVL1 file the encoder takes";
+        return false;
+    }
+    p.gh = h[1], p.gw = h[2];
+    const size_t cnt = (size_t) p.gh * p.gw * Ling32Vision::kPatchIn;
+    p.patches.resize(cnt);
+    const bool body = std::fread(p.patches.data(), sizeof(float), cnt, f) == cnt;
+    const bool end = body && std::fgetc(f) == EOF;
+    std::fclose(f);
+    if (!body || !end) {
+        err = "the picture's patches " + path + (body ? " run past their header's size" : " are short");
+        return false;
+    }
+    return true;
+}
+
 /// The rows file, written whole before its name appears (a reader never sees half of one): n rows of `width`, the record's grid
 /// nx x ny (n x 1: a span, DeepSeek-V4.1's)
 bool write_rows(const std::string& path, const float* rows, int64_t n, std::string& err, int64_t nx = 0, int64_t ny = 1,
@@ -153,10 +181,11 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
     if (opt.vision_manifest.empty()) return fail(err, "this engine was started without --vision-weights (no image encoder)");
     if (stages.empty() || files.empty()) return fail(err, "no picture to encode");
     // every picture read and checked before anything is borrowed: a bad file refuses the call as it is
-    const bool hy = hp.arch == Arch::hy4;        // Hy4-flash: SVH1 patches, Hy4Vision (the mmproj GGUF's weights)
-    const bool ik = hp.arch == Arch::inkling2;   // Inkling 2: SVI1 patches, Inkling2Vision (the mmproj GGUF's weights)
-    std::vector<Picture> pics((hy || ik) ? 0 : files.size());
-    std::vector<HyPicture> hpics((hy || ik) ? files.size() : 0);
+    const bool hy = hp.arch == Arch::hy4;            // Hy4-flash: SVH1 patches, Hy4Vision (the mmproj GGUF's weights)
+    const bool ik = hp.arch == Arch::inkling2;       // Inkling 2: SVI1 patches, Inkling2Vision (the mmproj GGUF's weights)
+    const bool l32 = hp.arch == Arch::bailingmoe3;   // Ling-3.2: SVL1 patches, Ling32Vision (vision.safetensors)
+    std::vector<Picture> pics((hy || ik || l32) ? 0 : files.size());
+    std::vector<HyPicture> hpics((hy || ik || l32) ? files.size() : 0);
     size_t need = 0;
     int64_t most = 0;
     for (size_t i = 0; i < files.size(); ++i) {
@@ -172,11 +201,31 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
             most = std::max(most, Inkling2Vision::rows_of(hpics[i].gh, hpics[i].gw));
             continue;
         }
+        if (l32) {
+            if (!read_l32_patches(files[i].first, hpics[i], err)) return false;
+            need = std::max(need, Ling32Vision::workspace_bytes(hpics[i].gh, hpics[i].gw));
+            most = std::max(most, Ling32Vision::rows_of(hpics[i].gh, hpics[i].gw));
+            continue;
+        }
         if (!read_patches(files[i].first, pics[i], err)) return false;
         need = std::max(need, Dsv41Vision::workspace_bytes(pics[i].nh, pics[i].nw));
         most = std::max(most, Dsv41Vision::cells(pics[i].nh, pics[i].nw));
     }
-    if (hy || ik) {
+    if (l32) {
+        if (!l32vision)
+            l32vision = std::make_unique<Ling32Vision>(
+                [this](size_t b) {
+                    elastic_ensure_room(b);
+                    return host_buf(b);
+                },
+                [](void* p) { host_free(p); });
+        if (!l32vision->loaded()) {
+            const auto tl = clk::now();
+            if (!l32vision->load(opt.vision_manifest, err)) return false;
+            fprintf(stderr, "strata-x: the image encoder's weights read in %.0f ms (%.0f MiB, pinned)\n", ms_since(tl),
+                    l32vision->host_bytes() / 1048576.0);
+        }
+    } else if (hy || ik) {
         auto load_gguf = [&](auto& enc) -> bool {
             const auto tl = clk::now();
             try {
@@ -276,12 +325,21 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
             return failed ? false : fail(err, room + "lendable slots");
         }
     }
-    std::vector<float> cells((size_t) most * (ik ? Inkling2Vision::kOut : hy ? Hy4Vision::kOut : Dsv41Vision::kOut)), span;
+    std::vector<float> cells((size_t) most * (l32 ? Ling32Vision::kOut : ik ? Inkling2Vision::kOut : hy ? Hy4Vision::kOut : Dsv41Vision::kOut)), span;
     bool ok = true;
     for (size_t i = 0; i < hpics.size() && ok; ++i) {
         const HyPicture& p = hpics[i];
         const auto tp = clk::now();
-        if (ik) {
+        if (l32) {
+            ok = l32vision->encode(g.blas, g.s, g.cs, ws, need, p.patches.data(), p.gh, p.gw, cells.data(), err);
+            if (!ok) break;
+            const int64_t n = Ling32Vision::rows_of(p.gh, p.gw);
+            ok = write_rows(files[i].second, cells.data(), n, err, p.gw / Ling32Vision::kMerge, p.gh / Ling32Vision::kMerge,
+                            Ling32Vision::kOut);
+            rows.push_back(n);
+            fprintf(stderr, "strata-x: a picture of %d x %d patches -> %lld rows on GPU %d in %.0f ms\n", p.gh, p.gw, (long long) n,
+                    g.dev, ms_since(tp));
+        } else if (ik) {
             ok = ivision->encode(g.blas, g.s, g.cs, ws, need, p.patches.data(), p.gh, p.gw, cells.data(), err);
             if (!ok) break;
             const int64_t n = Inkling2Vision::rows_of(p.gh, p.gw);

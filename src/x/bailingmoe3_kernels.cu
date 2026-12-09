@@ -1541,4 +1541,119 @@ void bailingmoe3_heads_small(int ggml_type, const void* w, const void* x_q8_1, f
     check_launch("bailingmoe3_heads_small");
 }
 
+// ------------------------------------------------------------------ Ling-3.2 video_rope 3D M-RoPE ([8, 12, 12])
+
+namespace {
+
+/// Ling-3.2 video_rope coordinate lookup (modeling_bailing_moe_v3_vl.py apply_video_rope with mrope_section = [8, 12, 12]):
+/// pairs k in [0..23] interleave H (even k -> axis 1) and W (odd k -> axis 2); pairs k in [24..31] use T (axis 0).
+__device__ __forceinline__ int64_t b3_mrope_coord(const int64_t* __restrict__ mpos, int64_t p, int k) {
+    if (!mpos) return p;
+    const int64_t b = mpos[0], e = mpos[1];
+    if (p < b) return p;
+    if (p >= e) return p - mpos[2];
+    const int axis = k < 24 ? (1 + (k & 1)) : 0;
+    return reinterpret_cast<const int32_t*>(mpos + 4)[(p - b) * 3 + axis];
+}
+
+__device__ __forceinline__ void b3_rot_pair(float* v, float theta, float attn_scale) {
+    const float c = __fmul_rn(cosf(theta), attn_scale), s = __fmul_rn(sinf(theta), attn_scale);
+    const float x0 = v[0], x1 = v[1];
+    v[0] = __fsub_rn(__fmul_rn(x0, c), __fmul_rn(x1, s));
+    v[1] = __fadd_rn(__fmul_rn(x0, s), __fmul_rn(x1, c));
+}
+
+__device__ float b3_block_sum(float v) {
+    __shared__ float red[32];
+    __shared__ float total;
+    v = warp_sum(v);
+    const int nw = (int) (blockDim.x >> 5);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float w = (int) threadIdx.x < nw ? red[threadIdx.x] : 0.0f;
+        w = warp_sum(w);
+        if (threadIdx.x == 0) total = w;
+    }
+    __syncthreads();
+    const float r = total;
+    __syncthreads();
+    return r;
+}
+
+__global__ void b3_rope_mrope_kernel(float* __restrict__ x, int row_stride, int head_off, int n_heads, int head_dim,
+                                     int rot_off, int n_rot, float theta_scale, int64_t pos0,
+                                     const int64_t* __restrict__ pos_dev, const int64_t* __restrict__ mpos,
+                                     const float* __restrict__ inv_freq, float attn_scale) {
+    const int t = blockIdx.y;
+    const int64_t p = pos_of(pos_dev, pos0) + t;
+    const int half = n_rot / 2, pairs = n_heads * half;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < pairs; i += gridDim.x * blockDim.x) {
+        const int h = i / half, k = i % half;
+        float* v = x + (size_t) t * row_stride + head_off + (size_t) h * head_dim + rot_off + 2 * k;
+        const float freq = inv_freq ? inv_freq[k] : powf(theta_scale, (float) k);
+        b3_rot_pair(v, (float) b3_mrope_coord(mpos, p, k) * freq, attn_scale);
+    }
+}
+
+__global__ void __launch_bounds__(256) b3_kv_row_mrope_kernel(float* __restrict__ kv, const float* __restrict__ nw,
+                                                              float eps, float theta_scale, __half* __restrict__ cache,
+                                                              int64_t rows, int64_t pos0,
+                                                              const int64_t* __restrict__ pos_dev,
+                                                              const int64_t* __restrict__ mpos,
+                                                              const float* __restrict__ inv_freq, float attn_scale) {
+    constexpr int kLat = 512, kRope = 64, kRow = kLat + kRope;
+    const int t = blockIdx.x, i = threadIdx.x;
+    const int64_t p = pos_of(pos_dev, pos0) + t;
+    float* r = kv + (size_t) t * kRow;
+    const float a = r[i], b = r[i + 256];
+    const float scale = __fdiv_rn(1.0f, sqrtf(__fadd_rn(__fdiv_rn(b3_block_sum(__fadd_rn(__fmul_rn(a, a), __fmul_rn(b, b))), (float) kLat), eps)));
+    __half* c = cache ? cache + (size_t) (p % rows) * kRow : nullptr;
+    const float ya = __fmul_rn(__fmul_rn(a, scale), nw[i]), yb = __fmul_rn(__fmul_rn(b, scale), nw[i + 256]);
+    r[i] = ya;
+    r[i + 256] = yb;
+    if (c) {
+        c[i] = __float2half_rn(ya);
+        c[i + 256] = __float2half_rn(yb);
+    }
+    if (i < kRope / 2) {
+        float* v = r + kLat + 2 * i;
+        const float freq = inv_freq ? inv_freq[i] : powf(theta_scale, (float) i);
+        b3_rot_pair(v, (float) b3_mrope_coord(mpos, p, i) * freq, attn_scale);
+        if (c) {
+            c[kLat + 2 * i] = __float2half_rn(v[0]);
+            c[kLat + 2 * i + 1] = __float2half_rn(v[1]);
+        }
+    }
+}
+
+}  // namespace
+
+void bailingmoe3_kv_row_mrope_w(float* kv, const float* norm_w, float eps, float rope_base,
+                                void* cache, int64_t rows, int64_t pos0, int T,
+                                void* stream, const int64_t* pos_dev, const int64_t* mpos,
+                                const float* inv_freq, float attn_scale) {
+    if (T <= 0) return;
+    const float theta_scale = powf(rope_base, -2.0f / 64.0f);
+    b3_kv_row_mrope_kernel<<<(unsigned) T, 256, 0, st(stream)>>>(
+        kv, norm_w, eps, theta_scale, static_cast<__half*>(cache), rows, pos0, pos_dev, mpos, inv_freq, attn_scale);
+    check_launch("bailingmoe3_kv_row_mrope_w");
+}
+
+void bailingmoe3_rope_mrope_w(float* x, int row_stride, int head_off, int n_heads, int head_dim,
+                              int rot_off, int n_rot, float rope_base, int64_t pos0, int T,
+                              void* stream, const int64_t* pos_dev, const int64_t* mpos,
+                              const float* inv_freq, float attn_scale) {
+    if (T <= 0 || n_heads <= 0 || n_rot <= 0) return;
+    if (n_rot % 2 || rot_off + n_rot > head_dim)
+        throw std::runtime_error("bailingmoe3_rope_mrope_w: the rotated pairs leave the head");
+    if ((mpos || inv_freq) && n_rot != 64)
+        throw std::runtime_error("bailingmoe3_rope_mrope_w: M-RoPE/YaRN require n_rot == 64");
+    const float theta_scale = powf(rope_base, -2.0f / (float) n_rot);
+    const int pairs = n_heads * (n_rot / 2);
+    b3_rope_mrope_kernel<<<dim3(blocks(pairs, 256), (unsigned) T), 256, 0, st(stream)>>>(
+        x, row_stride, head_off, n_heads, head_dim, rot_off, n_rot, theta_scale, pos0, pos_dev, mpos, inv_freq, attn_scale);
+    check_launch("bailingmoe3_rope_mrope_w");
+}
+
 }  // namespace strata::x

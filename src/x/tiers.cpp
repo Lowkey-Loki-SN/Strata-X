@@ -951,7 +951,7 @@ bool Engine::Impl::init_cache(std::string& err) {
     size_t max_slice = 0;
     for (int64_t il = hp.n_dense; il < n_xl; ++il)
         max_slice = std::max({max_slice, L[(size_t) il].rec_fused ? 2 * L[(size_t) il].sg : L[(size_t) il].sg,
-                              L[(size_t) il].sd, (size_t) L[(size_t) il].rec_stride});
+                              L[(size_t) il].su, L[(size_t) il].sd, (size_t) L[(size_t) il].rec_stride});
     const size_t bounce_bytes = 16 * max_slice + 8192;
     const int nth = std::max(1, std::min(8, (int) std::thread::hardware_concurrency() / 4));
     const dsv41::DriveGuard* gd = dsv41::DriveGuard::get();   // moex (DSV41_PLAN §18): DeepSeek-V4.1's drive guard, or null

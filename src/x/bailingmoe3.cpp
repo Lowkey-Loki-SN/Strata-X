@@ -147,12 +147,103 @@ bool Engine::Impl::load_hparams_bailingmoe3(std::string& err) {
     if (!std::isfinite(h.rms_eps) || h.rms_eps <= 0.0f || !std::isfinite(h.rope_base) || h.rope_base <= 0.0f ||
         !std::isfinite(h.ew_scale) || h.ew_scale <= 0.0f)
         return fail(err, "bailingmoe3: invalid rms_eps / rope_base / expert_weights_scale");
-    if (get("rope.dimension_sections"))
-        return fail(err, "bailingmoe3: M-RoPE (rope.dimension_sections) is not supported");
-    if (const strata::MetaValue* v = get("rope.scaling.type"); v && v->type == strata::MetaType::STRING && !v->s.empty() && v->s != "none")
-        return fail(err, "bailingmoe3: rope.scaling.type '" + v->s + "' is not supported");
-    if (const strata::MetaValue* v = get("rope.scaling.factor"); v && v->is_num() && v->num() != 1.0)
-        return fail(err, "bailingmoe3: rope.scaling.factor != 1.0 is not supported");
+    if (const strata::MetaValue* v = get("rope.dimension_sections")) {
+        const std::vector<int64_t> sec = v->type == strata::MetaType::ARRAY ? m.ints(*v) : std::vector<int64_t>{};
+        const bool ok_8_12_12 = (sec.size() == 3 && sec[0] == 8 && sec[1] == 12 && sec[2] == 12) ||
+                                (sec.size() == 4 && sec[0] == 8 && sec[1] == 12 && sec[2] == 12 && sec[3] == 0);
+        if (!ok_8_12_12)
+            return fail(err, "bailingmoe3: only M-RoPE dimension_sections [8, 12, 12] is supported");
+    }
+    std::string rope_type = "none";
+    if (const strata::MetaValue* v = get("rope.scaling.type"); v && v->type == strata::MetaType::STRING && !v->s.empty())
+        rope_type = v->s;
+    float yarn_factor = 1.0f;
+    f("rope.scaling.factor", yarn_factor, 1.0f, false);
+    if (rope_type != "none" && rope_type != "yarn")
+        return fail(err, "bailingmoe3: rope.scaling.type '" + rope_type + "' is not supported (none or yarn)");
+    if (rope_type == "none" && yarn_factor != 1.0f)
+        return fail(err, "bailingmoe3: rope.scaling.factor != 1.0 requires rope.scaling.type == yarn");
+
+    // Opt-in runtime YaRN override (matching inclusionAI/Ling-3.2-flash 1M SGLang config:
+    // STRATA_B3_YARN_FACTOR=4, orig=262144, beta_fast=32, beta_slow=1, mscale=1, mscale_all_dim=0).
+    // Off by default so native 256K stays byte-identical.
+    double orig_ctx = 262144.0;
+    if (const strata::MetaValue* v = get("context_length"); v && v->is_num() && v->num() > 0)
+        orig_ctx = v->num();
+    if (const strata::MetaValue* v = get("rope.scaling.original_context_length"); v && v->is_num() && v->num() > 0)
+        orig_ctx = v->num();
+    double beta_fast = 32.0, beta_slow = 1.0, mscale = 1.0, mscale_all = 0.0;
+    {
+        float bf = 32.0f, bs = 1.0f, ms = 1.0f, msa = 0.0f;
+        f("rope.scaling.yarn_beta_fast", bf, 32.0f, false);
+        f("rope.scaling.yarn_beta_slow", bs, 1.0f, false);
+        f("rope.scaling.mscale", ms, 1.0f, false);
+        f("rope.scaling.mscale_all_dim", msa, 0.0f, false);
+        beta_fast = bf;
+        beta_slow = bs;
+        mscale = ms;
+        mscale_all = msa;
+    }
+    auto env_double = [](const char* k, double& dst) -> bool {
+        const char* e = std::getenv(k);
+        if (!e || !*e) return true;
+        char* end = nullptr;
+        const double v = std::strtod(e, &end);
+        if (!end || *end != '\0' || !std::isfinite(v)) return false;
+        dst = v;
+        return true;
+    };
+    double yf = (double) yarn_factor;
+    if (!env_double("STRATA_B3_YARN_FACTOR", yf) || !env_double("STRATA_B3_YARN_ORIG_CTX", orig_ctx) ||
+        !env_double("STRATA_B3_YARN_BETA_FAST", beta_fast) || !env_double("STRATA_B3_YARN_BETA_SLOW", beta_slow) ||
+        !env_double("STRATA_B3_YARN_MSCALE", mscale) || !env_double("STRATA_B3_YARN_MSCALE_ALL", mscale_all))
+        return fail(err, "bailingmoe3: invalid STRATA_B3_YARN_* value");
+    if (yf < 1.0 || orig_ctx < 1.0 || beta_fast <= 0.0 || beta_slow <= 0.0)
+        return fail(err, "bailingmoe3: invalid YaRN parameters (factor >= 1, orig_ctx >= 1, betas > 0)");
+    b3_yarn_on = false;
+    b3_yarn_attn_scale = 1.0f;
+    b3_yarn_qk_scale = 1.0f;
+    b3_yarn_inv_freq.clear();
+    if (yf > 1.0) {
+        // Exact match to transformers ROPE_INIT_FUNCTIONS["yarn"] (_compute_yarn_parameters, truncate=True)
+        // and BailingMoeV3MultiLatentAttention mscale_all_dim handling.
+        constexpr double kTwoPi = 6.28318530717958647692;
+        const int dim = (int) h.n_rot;
+        const int half = dim / 2;
+        const double base = (double) h.rope_base;
+        auto corr_dim = [&](double n_rot) {
+            return (dim * std::log(orig_ctx / (n_rot * kTwoPi))) / (2.0 * std::log(base));
+        };
+        double low = std::max(0.0, std::floor(corr_dim(beta_fast)));
+        double high = std::min((double) (dim - 1), std::ceil(corr_dim(beta_slow)));
+        if (low == high) high += 0.001;
+        b3_yarn_inv_freq.resize((size_t) half);
+        for (int k = 0; k < half; ++k) {
+            const double pos_freq = std::pow(base, (2.0 * k) / (double) dim);
+            const double inv_extrap = 1.0 / pos_freq;
+            const double inv_interp = 1.0 / (yf * pos_freq);
+            const double ramp = std::clamp(((double) k - low) / (high - low), 0.0, 1.0);
+            const double extrap_f = 1.0 - ramp;
+            b3_yarn_inv_freq[(size_t) k] = (float) (inv_interp * (1.0 - extrap_f) + inv_extrap * extrap_f);
+        }
+        auto get_mscale = [](double sc, double ms) { return sc <= 1.0 ? 1.0 : 0.1 * ms * std::log(sc) + 1.0; };
+        if (mscale != 0.0 && mscale_all != 0.0) {
+            b3_yarn_attn_scale = (float) (get_mscale(yf, mscale) / get_mscale(yf, mscale_all));
+        } else {
+            b3_yarn_attn_scale = (float) get_mscale(yf, 1.0);
+        }
+        if (mscale_all != 0.0) {
+            const double ma = get_mscale(yf, mscale_all);
+            b3_yarn_qk_scale = (float) (ma * ma);
+        }
+        b3_yarn_on = true;
+        h.rope_scale = (float) (1.0 / yf);
+        h.n_ctx_orig = (int64_t) std::llround(orig_ctx);
+        if (opt.verbose)
+            fprintf(stderr, "strata-x: bailingmoe3 YaRN %.2fx (orig %lld -> %lld, low %.0f, high %.0f, attn_scale %.6f, qk_scale %.6f)\n",
+                    yf, (long long) h.n_ctx_orig, (long long) std::llround(orig_ctx * yf), low, high,
+                    b3_yarn_attn_scale, b3_yarn_qk_scale);
+    }
     h.ew_norm = true;
     if (const strata::MetaValue* v = get("expert_weights_norm")) h.ew_norm = v->u != 0;
     bool safe_gate = true;
@@ -479,6 +570,28 @@ bool Engine::Impl::alloc_state_bailingmoe3(std::string& err) {
                 state_bytes += kv_vmm[(size_t) il].mapped;
     }
 
+    if (opt.images) {
+        for (auto& gp : stages) {
+            set_dev(gp->dev);
+            const size_t bytes = Hy4MPos::bytes(opt.n_ctx);
+            if (!(gp->hy_mpos = gp->dalloc<int64_t>((bytes + 7) / 8, err))) return fail(err, "the M-RoPE table: " + err);
+            if (cudaMemset(gp->hy_mpos, 0, Hy4MPos::kHeader * sizeof(int64_t)) != cudaSuccess)
+                return fail(err, "the M-RoPE table's header");
+        }
+        reset_dev_cache();
+    }
+    if (b3_yarn_on) {
+        for (auto& gp : stages) {
+            set_dev(gp->dev);
+            if (!(gp->b3_inv_freq = gp->dalloc<float>(b3_yarn_inv_freq.size(), err)))
+                return fail(err, "bailingmoe3: YaRN inv_freq: " + err);
+            if (cudaMemcpy(gp->b3_inv_freq, b3_yarn_inv_freq.data(), b3_yarn_inv_freq.size() * sizeof(float),
+                           cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail(err, "bailingmoe3: YaRN inv_freq copy");
+        }
+        reset_dev_cache();
+    }
+
     if (opt.verbose) {
         int64_t n_kda = 0, n_mla = 0;
         for (int64_t il = 0; il < n_load; ++il) (hp.is_bailing_kda(il) ? ++n_kda : ++n_mla);
@@ -600,11 +713,17 @@ void Stage::bailingmoe3_mla(int il, int64_t pos0, int T, const float* in, float*
         pj(l.attn_gate, in, xq, hgate, T);
     }
 
-    // Norm latent [0..512), apply NORM RoPE to k_pe [512..576), and store FP16 row into cache
-    hy4_kv_row_w(hkv, l.kv_a_norm.f(), hp.rms_eps, hp.rope_base, l.kv_cache, l.kv_rows, pos0, T, s, gpos);
-
-    // Apply NORM RoPE to q_pe [Dn..Dk) per head, then split into head-major q_nope [H, T, Dn] + q_pe in hqf [T, H, 576]
-    hy4_rope_w(q, H * Dk, 0, H, Dk, Dn, Dr, hp.rope_base, pos0, T, s, gpos);
+    // Norm latent [0..512), apply NORM RoPE (or Ling-3.2 [8, 12, 12] video_rope M-RoPE / YaRN when enabled)
+    // to k_pe [512..576) and q_pe [Dn..Dk), then split into head-major q_nope [H, T, Dn] + q_pe in hqf [T, H, 576].
+    if (hy_mpos || b3_inv_freq) {
+        bailingmoe3_kv_row_mrope_w(hkv, l.kv_a_norm.f(), hp.rms_eps, hp.rope_base, l.kv_cache, l.kv_rows, pos0, T, s, gpos, hy_mpos,
+                                   b3_inv_freq, m.b3_yarn_attn_scale);
+        bailingmoe3_rope_mrope_w(q, H * Dk, 0, H, Dk, Dn, Dr, hp.rope_base, pos0, T, s, gpos, hy_mpos,
+                                 b3_inv_freq, m.b3_yarn_attn_scale);
+    } else {
+        hy4_kv_row_w(hkv, l.kv_a_norm.f(), hp.rms_eps, hp.rope_base, l.kv_cache, l.kv_rows, pos0, T, s, gpos);
+        hy4_rope_w(q, H * Dk, 0, H, Dk, Dn, Dr, hp.rope_base, pos0, T, s, gpos);
+    }
     bailingmoe3_q_split(q, q_hm, hqf, H, Dn, Dr, T, s);
 
     // Absorb wk_b: [H, T, Dn=128] x [H, 512, 128]^T -> [H, T, 512], then join into hqf [T, H, 0..512)
@@ -613,7 +732,7 @@ void Stage::bailingmoe3_mla(int il, int64_t pos0, int T, const float* in, float*
 
     // Full-context causal MLA attention over cache [rows, 576] FP16 -> ctx [T, H, 512]
     const int n_chunks = (T <= kTmax && hpart) ? m.b3_chunks : 1;
-    bailingmoe3_attend_w(hqf, l.kv_cache, l.kv_rows, 1.0f / std::sqrt((float) Dk),
+    bailingmoe3_attend_w(hqf, l.kv_cache, l.kv_rows, (1.0f / std::sqrt((float) Dk)) * m.b3_yarn_qk_scale,
                          ctx, n_chunks > 1 ? hpart : nullptr, n_chunks, H, pos0, T, s, gpos);
 
     // Project values through wv_b: [H, T, 512] x [H, 128, 512]^T -> [H, T, 128] -> [T, H, 128]

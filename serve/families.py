@@ -5,7 +5,7 @@ and that is not in the engine: which tokenizer and pre-tokenizer, which chat tem
 end a reply, how the BOS is handled, how thinking is switched, how the output is parsed into reasoning, content and tool
 calls, which sampling the model asks for, and the facts the server needs about the engine's vocabulary.
 
-    "family": "glm5" | "deepseek4" | "deepseek41" | "mimo2" | "hy4" | "ernie55" | "inkling2" | "ling3"  in strata-<model>.json
+    "family": "glm5" | "deepseek4" | "deepseek41" | "mimo2" | "hy4" | "ernie55" | "inkling2" | "ling3" | "ling32"  in strata-<model>.json
 
 A config without `family` (or with "qwen3.8-flash-next") is the Qwen3.8-Flash-Next path exactly as before: serve/server.py
 then never touches this module's objects (`from_config` returns None) and uses tools/strata_tokenizer.py, serve/frontend.py's
@@ -406,6 +406,16 @@ class Ling3(FamilySpec):
     def thinking_kwargs(self, kwargs):
         return {"enable_thinking": self.thinking_on(kwargs)}
 
+    def image_rows(self, size, vision):
+        """Ling-3.2-flash's image plan (serve/vision_ling32_plan.py) for the preprocessor_config.json named in the
+        vision block's "model" and optional "max_tokens"."""
+        if not self.vision_ready:
+            return None
+        from serve.vision_ling32_plan import image_rows, max_rows, processor_limits
+        lim = processor_limits(vision.get("model"))
+        limit = int(vision.get("max_tokens") or 0)
+        return max_rows(limit, lim) if size is None else image_rows(size[0], size[1], limit, lim)
+
 
 # ------------------------------------------------------------------------------------------------ the registry
 def _from_json(value):
@@ -608,6 +618,24 @@ register(Ling3(
     turn_token_ids=(157151,),                                            # <role>
     thinking_default=True,
     default_sampling={"temperature": 1.0, "top_p": 0.95, "top_k": 0},
+    full_vocab=True,
+    dialect={"late_system": True, "reasoning_field": True, "inline_think": True},
+    reasoning_turns=True,
+    reasoning_wrap_up=THINK_WRAP_UP,
+    template_filters={"from_json": _from_json}, parser_name="ling3"))
+
+register(Ling3(
+    key="ling32", title="Ling-3.2-flash", model_name="ling-3.2-flash", arch="bailingmoe3", pre="bailingmoe2",
+    tokenizer_dir="ling32", template_file="ling32.jinja", n_vocab=157184,
+    bos_id=156891, add_bos=False,                                        # <|startoftext|>
+    eos_ids=(156895, 156892), eog_ids=(156892, 156895),                  # <|role_end|>, <|endoftext|>
+    turn_token_ids=(157151,),                                            # <role>
+    image_marker_ids={"vision_start": 157158, "image_pad": 157157, "vision_end": 157159,
+                      "video_start": 157160, "video_pad": 156909, "video_end": 157161},
+    image_tokens=("<|vision_start|>", "<|image_pad|>", 157157),
+    vision_ready=True, vision_engine=True,
+    thinking_default=True,
+    default_sampling={"temperature": 1.0, "top_p": 0.95, "top_k": 20},
     full_vocab=True,
     dialect={"late_system": True, "reasoning_field": True, "inline_think": True},
     reasoning_turns=True,

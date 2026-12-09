@@ -4561,7 +4561,12 @@ bool Stage::prompt_nextn(int T, int n_next, int64_t pos0, const int32_t* next_to
             rms_norm(z + (size_t) b0 * n, l.attn_norm.f(), cr, tn, n, hp.rms_eps, s);
             quant(cr, xq, n, tn);
             pj(l.kv_a, cr, xq, hkv, tn);
-            hy4_kv_row_w(hkv, l.kv_a_norm.f(), hp.rms_eps, hp.rope_base, l.kv_cache, l.kv_rows, pos0 + b0, tn, s, gpos);
+            if (hy_mpos || b3_inv_freq) {
+                bailingmoe3_kv_row_mrope_w(hkv, l.kv_a_norm.f(), hp.rms_eps, hp.rope_base, l.kv_cache, l.kv_rows,
+                                           pos0 + b0, tn, s, gpos, hy_mpos, b3_inv_freq, m.b3_yarn_attn_scale);
+            } else {
+                hy4_kv_row_w(hkv, l.kv_a_norm.f(), hp.rms_eps, hp.rope_base, l.kv_cache, l.kv_rows, pos0 + b0, tn, s, gpos);
+            }
         }
         return true;
     }

@@ -9,7 +9,7 @@ computed by a CPU pool, and the prompt read by streaming the experts through VRA
 
 - **`strata-x`** (`src/x/`, `include/strata/x/`): one engine for eight model families - GLM-5.3-Flash,
   DeepSeek-V4-Flash, DeepSeek-V4.1-Flash, MiMo-V2.6-Flash, Hy4-flash, ERNIE-5.5-Flash, Inkling 2 Small and
-  Ling-3.1-flash. Which model files each one loads, and which quantizations work, is in
+  Ling-3.1-flash / Ling-3.2-flash. Which model files each one loads, and which quantizations work, is in
   [`moex/docs/QUANTS.md`](docs/QUANTS.md) - read it before downloading anything.
 - **The server's model families** (`serve/families.py`, `serve/family_templates/`, `serve/family_parsers.py`): each
   family's chat template, reply parser and request dialect, checked against the release's own encoder and decoder

@@ -512,8 +512,8 @@ bool Engine::run_request(const std::vector<int32_t>& prompt, int max_new, const 
         ~ImageScope() { m.img.clear(); }
     } image_scope{m};
     m.img = images ? *images : std::vector<ImageSpan>{};
-    // Hy4-flash reads its pictures with M-RoPE (vLLM's get_mrope_input_positions): the request's table to every stage
-    if (m.hp.arch == Arch::hy4 && !m.hy4_mpos_set(err)) return false;
+    // Hy4-flash and Ling-3.2 (bailingmoe3) read their pictures with M-RoPE: copy the request's table to every stage
+    if ((m.hp.arch == Arch::hy4 || m.hp.arch == Arch::bailingmoe3) && !m.hy4_mpos_set(err)) return false;
     SamplingParams sp = sp_in;
     if (sp.seed == 0) sp.seed = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
     // DeepSeek-V4.1: a client's top_p / min_p act on the tempered distribution, as in the serving stacks its release names

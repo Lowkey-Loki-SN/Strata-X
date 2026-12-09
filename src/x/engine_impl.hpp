@@ -17,6 +17,7 @@
 #include "strata/x/ernie_kernels.hpp"
 #include "strata/x/hy4_vision.hpp"
 #include "strata/x/inkling2_vision.hpp"
+#include "strata/x/ling32_vision.hpp"
 #include "strata/x/inkling2_kernels.hpp"
 #include "strata/x/bailingmoe3_kernels.hpp"
 #include "strata/x/engine.hpp"
@@ -635,6 +636,8 @@ public:
     /// moex vision (opt.images): the request's M-RoPE table on this stage's GPU (hy4_kernels.hpp Hy4MPos; Impl::hy4_mpos_set
     /// writes it as a request starts), passed to every rotation; null: the token indices
     int64_t* hy_mpos = nullptr;
+    /// moex bailingmoe3 opt-in YaRN inv_freq[n_rot/2] on this stage's GPU; null when unscaled
+    float* b3_inv_freq = nullptr;
     /// DeepSeek-V4's hash layers route by token: the rows' token ids on the device for the MoE that runs next - the decode
     /// graph's mapped in_tok_d, or tok_buf (the eager windows, the prompt path's chunk), set by the caller of the layers
     const int32_t* d_toks = nullptr;
@@ -1462,6 +1465,10 @@ struct Engine::Impl {
     bool bailingmoe3_kv_grow_want() const;
     uint64_t bailingmoe3_state_bytes(int64_t il) const;
     int b3_chunks = 1;
+    bool b3_yarn_on = false;
+    float b3_yarn_attn_scale = 1.0f;
+    float b3_yarn_qk_scale = 1.0f;
+    std::vector<float> b3_yarn_inv_freq;
     /// moex vision: the request's M-RoPE table from `img` into every stage's hy_mpos (a no-op while both this request and the
     /// last have no picture); false when a picture's grid does not fit its span
     bool hy4_mpos_set(std::string& err);
@@ -1854,6 +1861,7 @@ struct Engine::Impl {
     /// moex: Hy4-flash's (its mmproj GGUF as --vision-weights; vision.cpp), the same borrowed workspace
     std::unique_ptr<Hy4Vision> hvision;
     std::unique_ptr<Inkling2Vision> ivision;
+    std::unique_ptr<Ling32Vision> l32vision;
     bool encode_pictures(const std::vector<std::pair<std::string, std::string>>& files, std::vector<int64_t>& rows, double& ms,
                          std::string& how, std::string& err);
     /// layer il predicts layer il + 1's experts on its GPU (DeepSeek-V4.1's records with read-ahead on, the next layer there)

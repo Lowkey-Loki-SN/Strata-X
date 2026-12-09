@@ -158,22 +158,48 @@ Two ways to give it the model:
   Inkling 2's on-GPU vision path (`mmproj-BF16.gguf` + `processor_config.json`, `"vision": {"gpu": true}`) is wired and
   deterministic, but is left opt-in (off in the template) until reference-checked against llama.cpp `mtmd` embeddings.
 
-## Ling-3.1-flash
+## Ling-3.1-flash / Ling-3.2-flash
 
-- **Files**: llama.cpp `bailingmoe3` GGUF conversion (`general.architecture` `bailingmoe3`), with KDA safe-gate
-  (`kda.safe_gate=true`, `kda.gate_lower_bound < 0`) and plain NORM RoPE (YaRN scaling and M-RoPE / VL variants are
-  refused). Sets streamed from SSD via `--ssd-cache-gib` use `O_DIRECT` (requires a drive with 512-byte logical sectors;
-  a 4Kn drive is refused).
+- **Files**: `bailingmoe3` GGUF conversion (`general.architecture` `bailingmoe3`), with KDA safe-gate
+  (`kda.safe_gate=true`, `kda.gate_lower_bound < 0`) and plain NORM RoPE, Ling-3.2 `[8, 12, 12]` `video_rope` M-RoPE,
+  and opt-in YaRN scaling (`STRATA_B3_YARN_FACTOR=4` for 1M context matching upstream's `factor=4.0, orig=262144,
+  beta_fast=32, beta_slow=1, mscale=1, mscale_all_dim=0` SGLang recipe; off by default so native 256K is byte-identical;
+  other M-RoPE sections or scaling types are refused). For `inclusionAI/Ling-3.2-flash`,
+  `moex/tools/ling3/stream_pipeline.py` + `ling3_stream_convert` stream-converts the block-FP8 text backbone directly
+  into 4096-byte aligned `IQ2_M` GGUF shards with an FP8-calibrated imatrix while archiving `model.visual.*` and
+  `linear_proj.*` into `vision.safetensors`. Sets streamed from SSD via `--ssd-cache-gib` use `O_DIRECT` (requires a
+  drive with 512-byte logical sectors; a 4Kn drive is refused).
+- **Vision (Ling-3.2-flash)**: in-engine GPU encoder (`src/x/ling32_vision.cu`, `"vision": {"mmproj": ".../vision.safetensors",
+  "model": ".../preprocessor_config.json", "gpu": true}`), keeping weights (~870.5 MiB) in pinned RAM and borrowing GPU
+  workspace only during `VENC` encoding (0 idle encoder VRAM; enabling vision holds ~3 MiB/GPU at 256K or ~12 MiB/GPU
+  at 1M for the M-RoPE position table), paired with `bailingmoe3` `[8, 12, 12]` `video_rope` M-RoPE (`--image-pad 157157`).
+  Verified bit-exact across repeated runs and against PyTorch FP32 `BailingMoeV3VLVisionModel + linear_proj` (TF32 off):
+  `cos = 1.00000000`, `mean_abs = 1.77e-7`–`1.89e-7`, `max_abs = 2.55e-5`–`3.02e-5` on `640×480` (`179.6 ms`, `153 MiB`
+  workspace) and `512×768` (`236.3 ms`, `162 MiB` workspace); `serve/vision_ling32_plan.py` matches `BailingMM2ImageProcessor`
+  within `4.77e-7` on both unresized (`640×480`, `512×768`) and bicubic-resized (`1000×700`, `333×555`) images; live
+  end-to-end multimodal server test passed across two `640×480` images + KV prefix reuse + same-size `ImageKey` invalidation.
+- **1M YaRN 4× check (`STRATA_B3_YARN_FACTOR=4 --max-context 1048576`)**: matches PyTorch `BailingMoeV3VLRotaryEmbedding`
+  (`inv_freq max_abs = 1.49e-8`, `attn_scale diff = 3.81e-10`, `[8, 12, 12]` M-RoPE `Q·K^T max_abs = 7.63e-6`); loads at
+  the same `0.81 GiB` initial state (`KV_GROW_INIT=20480`, 0 VRAM expert slots lost) and measures `mean KLD = 0.0323 ±
+  0.0022` (`median 0.0028`, `95.10%` same top-1, `PPL 2.1178` vs native 256K `2.1205`, ratio `0.9987`) on `6 × 512`
+  unseen prose+code tokens (`kld-mixed.txt`, `RB=0`).
 - **Dense weights**: F32, BF16, or a GPU decode type; the router (`ffn_gate_inp`) F32 or BF16 (`STRATA_B3_BF16_ROUTER=1`
   keeps exact BF16-valued F32 routers as BF16 and falls back to F32 otherwise). **Experts**: separate or fused
   `ffn_gate_up_exps`, including mixed gate/up types sharing a CPU `vec_dot` activation format (`serve/quant_check.py`),
   packed per-layer with `STRATA_SSD_SLOT_SIZES=1`.
 - **Tokenizer**: exported from the first GGUF shard:
-  `"$STRATA_PYTHON" tools/strata_tokenizer_families.py --gguf FIRST_SHARD.gguf --out "$STRATA_X_DATA/tokenizers/ling3"`.
+  `"$STRATA_PYTHON" tools/strata_tokenizer_families.py --gguf FIRST_SHARD.gguf --out "$STRATA_X_DATA/tokenizers/ling32"`
+  (or `tokenizers/ling3` for Ling-3.1-flash).
 - **Builtin MTP drafter**: enabled with `--spec N` (e.g. `--spec 4`) when the GGUF carries the NextN layer (`blk.72`);
-  `STRATA_B3_MTP_CPU=1` keeps the drafter's experts off VRAM on the CPU pool.
-- **Template**: `moex/configs/strata-ling3-iq2m.json` (for an `IQ2_M` 6-shard set). End-to-end KLD against llama.cpp has
-  not been recorded yet.
+  `STRATA_DSV41_DRAFT_EXPS_QTYPE=iq2_xxs` + `STRATA_SSD_DRAFT_EXPS_CACHE` compacts `blk.72`'s `Q4_0` routed experts from
+  `4.22` to `1.93 GiB` VRAM, and `STRATA_B3_MTP_CPU=1` keeps them off VRAM on the CPU pool.
+- **Templates**: `moex/configs/strata-ling3-iq2m.json` (Ling-3.1-flash) and `moex/configs/strata-ling32-iq2m.json`
+  (Ling-3.2-flash, `"family": "ling32"`, tuned with `STRATA_IQ512_ZMM=1` without `STRATA_IQ512_BW`, `iq2_xxs` NextN cache,
+  and sigmoid-scaled route bias `STRATA_SSD_ROUTE_BIAS=0.08` + `STRATA_SSD_ROUTE_BIAS_PROMPT=1` +
+  `STRATA_SSD_ROUTE_BIAS_PROMPT_MARGIN=0.08`). Route bias **changes outputs**: measured on `Ling-3.2-flash-IQ2_M` over
+  `6 × 512` unseen prose+code tokens against `strata-x`'s own exact routing (`PPL 5.0266`), `0.08` adds `0.0598 ± 0.0029`
+  KLD (`90.98%` same top-1, `PPL 5.0247`, ratio `0.9996`); unset `STRATA_SSD_ROUTE_BIAS*` for exact routing. End-to-end
+  KLD against llama.cpp has not been recorded yet for either Ling-3.1-flash or Ling-3.2-flash.
 
 ## Qwen3.8-Flash-Next (upstream Strata's engine)
 
