@@ -452,6 +452,14 @@ void test_candidates() {
         Dev<uint8_t> cand(init);
         g::dsv41_candidates(dsc.p, c.max_rows, c.ratio, c.keep, bsize, cand.p, cbytes, c.pos0, c.T, nullptr);
         const auto got = cand.down();
+        {   // the blocks' keys once, then the selection over them (dsv41_candidates' keys): the one kernel's bits
+            Dev<uint32_t> keys((size_t) c.T * g::dsv41_cand_key_stride(c.max_rows, bsize));
+            Dev<uint8_t> cand_k(init);
+            g::dsv41_candidates(dsc.p, c.max_rows, c.ratio, c.keep, bsize, cand_k.p, cbytes, c.pos0, c.T, nullptr, nullptr, keys.p);
+            char name_k[200];
+            snprintf(name_k, sizeof name_k, "dsv41_candidates: %s - from the blocks' keys, the one kernel's bits", c.what);
+            report_bool(name_k, cand_k.down() == got);
+        }
         bool ok = true, neg_equal = true;
         for (int t = 0; t < c.T; ++t) {
             const int n_vis = (int) std::min<int64_t>((c.pos0 + t + 1) / c.ratio, c.max_rows);
@@ -485,6 +493,86 @@ void test_candidates() {
             report_bool_neg(name, eq);
         }
         (void) neg_equal;
+    }
+    {   // the keys' path at the lengths that reach it in use, and the shapes its ranges and ties can meet
+        struct Long {
+            const char* what;
+            int keep, ratio, max_rows, T;
+            int64_t pos0;
+            int kind;   // 0 random; 1 a few distinct values (many ties, several kept); 2 every row one value; 3 one tie far up
+        };
+        const Long longs[] = {
+            {"400K rows, 6 tokens", 2048, 1, 400016, 6, 399990, 0},
+            {"1M rows (the context's limit), 8 tokens", 2048, 1, 1048577, 8, 1048560, 0},
+            {"ratio 2 at 700K positions", 2048, 2, 400016, 5, 700001, 0},
+            {"one block past the fast path (2,049 blocks)", 2048, 1, 400016, 4, 2048 * 8 + 1, 0},
+            {"a row count that is no multiple of 8, of 64 or of the threads", 2048, 1, 400016, 7, 300003, 0},
+            {"many ties, several kept (a few distinct values)", 2048, 1, 400016, 6, 250000, 1},
+            {"every row one value (the ties are every block)", 2048, 1, 400016, 3, 123457, 2},
+            {"a small keep of many blocks", 7, 1, 400016, 4, 300000, 0},
+            {"64 rows a call (a prompt block)", 2048, 1, 131080, 64, 100000, 0},
+        };
+        for (const Long& c : longs) {
+            const int cbytes = g::dsv41_cand_bytes(c.max_rows, bsize);
+            auto sc = randn((size_t) c.T * c.max_rows, 1.0f);
+            if (c.kind == 1)
+                for (auto& v : sc) v = std::round(v * 2.0f) / 2.0f;
+            if (c.kind == 2)
+                for (auto& v : sc) v = 0.25f;
+            Dev<float> dsc(sc);
+            std::vector<uint8_t> init((size_t) c.T * cbytes, 0xA5);
+            Dev<uint8_t> cand_a(init), cand_b(init);
+            Dev<uint32_t> keys((size_t) c.T * g::dsv41_cand_key_stride(c.max_rows, bsize));
+            g::dsv41_candidates(dsc.p, c.max_rows, c.ratio, c.keep, bsize, cand_a.p, cbytes, c.pos0, c.T, nullptr);
+            g::dsv41_candidates(dsc.p, c.max_rows, c.ratio, c.keep, bsize, cand_b.p, cbytes, c.pos0, c.T, nullptr, nullptr, keys.p);
+            const auto a = cand_a.down(), b = cand_b.down();
+            bool ref_ok = true;
+            for (int t = 0; t < c.T; ++t) {
+                const int n_vis = (int) std::min<int64_t>((c.pos0 + t + 1) / c.ratio, c.max_rows);
+                const auto ref = ref_candidates(sc.data() + (size_t) t * c.max_rows, n_vis, c.keep, bsize, cbytes);
+                ref_ok = ref_ok && std::memcmp(b.data() + (size_t) t * cbytes, ref.data(), (size_t) cbytes) == 0;
+            }
+            char name[200];
+            snprintf(name, sizeof name, "dsv41_candidates from the blocks' keys: %s - the one kernel's bits", c.what);
+            report_bool(name, a == b);
+            snprintf(name, sizeof name, "  ... and the reference's (%s)", c.what);
+            report_bool(name, ref_ok);
+            // the negative control: one kept block's rows lowered must change the keys' path's row
+            if (c.kind == 0 && c.keep == 2048) {
+                const int n_vis = (int) std::min<int64_t>((c.pos0 + 1) / c.ratio, c.max_rows);
+                int kept = -1;
+                for (int bb = 0; bb < (n_vis - 1) / bsize; ++bb)
+                    if ((b[(size_t) bb / 8] >> (bb % 8)) & 1) {
+                        kept = bb;
+                        break;
+                    }
+                if (kept >= 0) {
+                    for (int j = kept * bsize; j < (kept + 1) * bsize; ++j) sc[(size_t) j] = -60.0f;
+                    dsc.up(sc);
+                    Dev<uint8_t> cand_c(init);
+                    g::dsv41_candidates(dsc.p, c.max_rows, c.ratio, c.keep, bsize, cand_c.p, cbytes, c.pos0, c.T, nullptr, nullptr, keys.p);
+                    const auto cc = cand_c.down();
+                    snprintf(name, sizeof name, "  ... and with a kept block's rows lowered the keys' path's row changes (%s)", c.what);
+                    report_bool_neg(name, std::memcmp(cc.data(), b.data(), (size_t) cbytes) == 0);
+                }
+            }
+        }
+    }
+    {   // the positions from the device (a captured decode window's; the host's pos0 then 0): the keys' path, the one kernel and
+        // the host's positions give the same bits
+        const int max_rows = 400016, T = 6, keep = 2048;
+        const int64_t pos0 = 399990;
+        const int cbytes = g::dsv41_cand_bytes(max_rows, bsize);
+        Dev<float> dsc(randn((size_t) T * max_rows, 1.0f));
+        Dev<int64_t> dpos(std::vector<int64_t>{pos0});
+        Dev<uint32_t> keys((size_t) T * g::dsv41_cand_key_stride(max_rows, bsize));
+        Dev<uint8_t> a((size_t) T * cbytes), b((size_t) T * cbytes), c((size_t) T * cbytes);
+        g::dsv41_candidates(dsc.p, max_rows, 1, keep, bsize, a.p, cbytes, pos0, T, nullptr);
+        g::dsv41_candidates(dsc.p, max_rows, 1, keep, bsize, b.p, cbytes, 0, T, nullptr, dpos.p, keys.p);
+        g::dsv41_candidates(dsc.p, max_rows, 1, keep, bsize, c.p, cbytes, 0, T, nullptr, dpos.p);
+        const auto ha = a.down(), hb = b.down(), hc = c.down();
+        report_bool("dsv41_candidates with the positions on the device: the keys' path and the one kernel = the host's positions",
+                    ha == hb && ha == hc);
     }
     {   // the mask: unkept blocks' visible rows to -inf, everything else untouched
         const int max_rows = 1024, T = 5, ratio = 1, keep = 16;
@@ -1376,21 +1464,33 @@ void test_cand_only() {
                                 std::fill(q32.begin() + ((size_t) t * 64 + h) * 128, q32.begin() + ((size_t) t * 64 + h + 1) * 128, 0.0f);
                                 w32[(size_t) t * 64 + h] = 0.0f;
                             }
-                        Dev<float> dq32(q32), dw32(w32), f64((size_t) T * max_rows), f32((size_t) T * max_rows),
-                            c64((size_t) T * max_rows), c32((size_t) T * max_rows);
-                        for (Dev<float>* d : {&f64, &f32, &c64, &c32}) CK(cudaMemset(d->p, 0x7f, d->n * 4));
+                        std::vector<float> qu32((size_t) T * 32 * 128), wu32((size_t) T * 32);
+                        for (int t = 0; t < T; ++t) {
+                            std::copy_n(q32.data() + (size_t) t * 64 * 128, 32 * 128, qu32.data() + (size_t) t * 32 * 128);
+                            std::copy_n(w32.data() + (size_t) t * 64, 32, wu32.data() + (size_t) t * 32);
+                        }
+                        Dev<float> dq32(q32), dw32(w32), dqu32(qu32), dwu32(wu32), f64((size_t) T * max_rows), f32((size_t) T * max_rows),
+                            fu32((size_t) T * max_rows), c64((size_t) T * max_rows), c32((size_t) T * max_rows), cu32((size_t) T * max_rows);
+                        for (Dev<float>* d : {&f64, &f32, &fu32, &c64, &c32, &cu32}) CK(cudaMemset(d->p, 0x7f, d->n * 4));
                         g::dsv4_lid_scores_mma(dq32.p, K, dw32.p, f64.p, max_rows, pos0, T, nullptr, nullptr, ratio, packed);
                         g::dsv4_lid_scores_mma(dq32.p, K, dw32.p, f32.p, max_rows, pos0, T, nullptr, nullptr, ratio, packed, nullptr,
                                                nullptr, 0, 0, 32);
+                        g::dsv4_lid_scores_mma(dqu32.p, K, dwu32.p, fu32.p, max_rows, pos0, T, nullptr, nullptr, ratio, packed, nullptr,
+                                               nullptr, 0, 0, 32, 32);
                         g::dsv4_lid_scores_mma(dq32.p, K, dw32.p, c64.p, max_rows, pos0, T, nullptr, nullptr, ratio, packed, list.p,
                                                count.p, keep, bsize);
                         g::dsv4_lid_scores_mma(dq32.p, K, dw32.p, c32.p, max_rows, pos0, T, nullptr, nullptr, ratio, packed, list.p,
                                                count.p, keep, bsize, 32);
-                        const auto a64 = f64.down(), a32 = f32.down(), b64 = c64.down(), b32 = c32.down();
-                        snprintf(name, sizeof name, "dsv4_lid_scores_mma, 32 heads (ratio %d, T %d, keep %d, %s keys): the padded "
-                                 "64-head tile's bits, full and over the candidates", ratio, T, keep, packed ? "packed" : "F16");
+                        g::dsv4_lid_scores_mma(dqu32.p, K, dwu32.p, cu32.p, max_rows, pos0, T, nullptr, nullptr, ratio, packed, list.p,
+                                               count.p, keep, bsize, 32, 32);
+                        const auto a64 = f64.down(), a32 = f32.down(), au32 = fu32.down();
+                        const auto b64 = c64.down(), b32 = c32.down(), bu32 = cu32.down();
+                        snprintf(name, sizeof name, "dsv4_lid_scores_mma, 32 heads (ratio %d, T %d, keep %d, %s keys): padded and unpadded "
+                                 "match the 64-head tile's bits, full and over the candidates", ratio, T, keep, packed ? "packed" : "F16");
                         report_bool(name, std::memcmp(a64.data(), a32.data(), a64.size() * 4) == 0 &&
-                                              std::memcmp(b64.data(), b32.data(), b64.size() * 4) == 0);
+                                              std::memcmp(a64.data(), au32.data(), a64.size() * 4) == 0 &&
+                                              std::memcmp(b64.data(), b32.data(), b64.size() * 4) == 0 &&
+                                              std::memcmp(b64.data(), bu32.data(), b64.size() * 4) == 0);
                     }
                     if (keep == 40 && !packed) {   // a list one block off must not give the same scores
                         auto bad = list.down();
@@ -1470,6 +1570,168 @@ void bench_cand() {
     }
 }
 
+/// dsv4_lid_select_list (an index source after the candidates' source, its scores computed inside the candidates alone): the
+/// rows of dsv41_cand_mask + dsv4_lid_select, in the same order - with the rows outside the candidates holding anything.
+void test_sel_list() {
+    struct Case {
+        const char* what;
+        int keep, bsize, top_k, ratio, max_rows, T;
+        int64_t pos0;
+        int kind;   // 0 random; 1 a few distinct values (ties at the threshold); 2 most candidates' rows -inf (the listed rows
+                    // cannot fill the top_k above -inf); 3 every candidate row -inf
+    };
+    const Case cases[] = {
+        {"V4.1's shape at 400K rows, 6 tokens", 2048, 8, 512, 1, 400016, 6, 399990, 0},
+        {"1M rows, 8 tokens", 2048, 8, 512, 1, 1048577, 8, 1048560, 0},
+        {"every block a candidate (10K rows)", 2048, 8, 512, 1, 400016, 5, 10000, 0},
+        {"a row count that is no multiple of 8", 2048, 8, 512, 1, 400016, 7, 300003, 0},
+        {"ties at the threshold (a few distinct values)", 2048, 8, 512, 1, 400016, 6, 250000, 1},
+        {"fewer listed rows than the top_k (keep 16 x 8 rows, top 512)", 16, 8, 512, 1, 100016, 4, 90000, 0},
+        {"most candidates' rows -inf (the rest's lowest rows fill the top_k)", 2048, 8, 512, 1, 400016, 4, 200000, 2},
+        {"every candidate row -inf", 2048, 8, 512, 1, 400016, 3, 150001, 3},
+        {"the visible rows at most the top_k", 2048, 8, 512, 1, 4096, 6, 400, 0},
+        {"64 rows a call (a prompt block)", 2048, 8, 512, 1, 131080, 64, 100000, 0},
+    };
+    for (const Case& c : cases) {
+        const int cbytes = g::dsv41_cand_bytes(c.max_rows, c.bsize);
+        // the candidates as their source layer picks them: from other scores
+        Dev<float> src(randn((size_t) c.T * c.max_rows, 1.0f));
+        Dev<uint8_t> cand((size_t) c.T * cbytes);
+        g::dsv41_candidates(src.p, c.max_rows, c.ratio, c.keep, c.bsize, cand.p, cbytes, c.pos0, c.T, nullptr);
+        Dev<int32_t> list((size_t) c.T * c.keep), count((size_t) c.T);
+        g::dsv41_cand_list(cand.p, cbytes, c.max_rows, c.ratio, c.bsize, list.p, count.p, c.keep, c.pos0, c.T, nullptr);
+        const auto bits = cand.down();
+        auto sc = randn((size_t) c.T * c.max_rows, 1.0f);
+        if (c.kind == 1)
+            for (auto& v : sc) v = std::round(v * 2.0f) / 2.0f;
+        if (c.kind == 2 || c.kind == 3)
+            for (int t = 0; t < c.T; ++t)
+                for (int j = 0; j < c.max_rows; ++j)
+                    if (c.kind == 3 || (j % 97) != 0) sc[(size_t) t * c.max_rows + j] = -INFINITY;
+        // the list's arm reads the scores as an index source leaves them: anything outside the candidates
+        auto sc_b = sc;
+        for (int t = 0; t < c.T; ++t)
+            for (int j = 0; j < c.max_rows; ++j) {
+                const int b = j / c.bsize;
+                if (!((bits[(size_t) t * cbytes + b / 8] >> (b % 8)) & 1)) sc_b[(size_t) t * c.max_rows + j] = 1e30f;
+            }
+        Dev<float> da(sc), db(sc_b);
+        std::vector<int32_t> init((size_t) c.T * c.top_k, -7);
+        Dev<int32_t> sel_a(init), sel_b(init);
+        g::dsv41_cand_mask(da.p, c.max_rows, c.ratio, cand.p, cbytes, c.bsize, c.pos0, c.T, nullptr);
+        g::dsv4_lid_select(da.p, c.max_rows, c.top_k, sel_a.p, nullptr, c.pos0, c.T, nullptr, nullptr, c.ratio);
+        g::dsv4_lid_select_list(db.p, c.max_rows, c.top_k, sel_b.p, list.p, count.p, c.keep, c.bsize, cand.p, cbytes, c.pos0, c.T,
+                                nullptr, nullptr, c.ratio);
+        const auto a = sel_a.down(), b = sel_b.down();
+        char name[220];
+        snprintf(name, sizeof name, "dsv4_lid_select_list: %s - the mask + select's rows, in order", c.what);
+        report_bool(name, a == b);
+        if (c.kind == 0 && c.keep == 2048 && c.pos0 > 20000) {   // the negative control: a selected row's score lowered
+            const int row = b[0];   // token 0's lowest selected row: inside a candidate block
+            if (row >= 0) {
+                sc_b[(size_t) row] = -1e30f;
+                db.up(sc_b);
+                Dev<int32_t> sel_c(init);
+                g::dsv4_lid_select_list(db.p, c.max_rows, c.top_k, sel_c.p, list.p, count.p, c.keep, c.bsize, cand.p, cbytes, c.pos0,
+                                        c.T, nullptr, nullptr, c.ratio);
+                const auto cc = sel_c.down();
+                snprintf(name, sizeof name, "  ... and with a selected row's score lowered its rows change (%s)", c.what);
+                report_bool_neg(name, std::memcmp(cc.data(), b.data(), (size_t) c.top_k * sizeof(int32_t)) == 0);
+            }
+        }
+    }
+}
+
+/// dsv4_lid_select_list with the positions on the device (a captured decode window's; the host's pos0 then 0) = with the host's
+void test_sel_list_pos_dev() {
+    const int bsize = 8, keep = 2048, top_k = 512, max_rows = 400016, T = 6;
+    const int64_t pos0 = 399990;
+    const int cbytes = g::dsv41_cand_bytes(max_rows, bsize);
+    Dev<float> src(randn((size_t) T * max_rows, 1.0f)), sc(randn((size_t) T * max_rows, 1.0f));
+    Dev<uint8_t> cand((size_t) T * cbytes);
+    Dev<int32_t> list((size_t) T * keep), count((size_t) T), a((size_t) T * top_k), b((size_t) T * top_k);
+    Dev<int64_t> dpos(std::vector<int64_t>{pos0});
+    g::dsv41_candidates(src.p, max_rows, 1, keep, bsize, cand.p, cbytes, pos0, T, nullptr);
+    g::dsv41_cand_list(cand.p, cbytes, max_rows, 1, bsize, list.p, count.p, keep, pos0, T, nullptr);
+    g::dsv4_lid_select_list(sc.p, max_rows, top_k, a.p, list.p, count.p, keep, bsize, cand.p, cbytes, pos0, T, nullptr, nullptr, 1);
+    g::dsv4_lid_select_list(sc.p, max_rows, top_k, b.p, list.p, count.p, keep, bsize, cand.p, cbytes, 0, T, nullptr, dpos.p, 1);
+    report_bool("dsv4_lid_select_list with the positions on the device = the host's positions", a.down() == b.down());
+}
+
+/// DSV41_PARITY_ONLY=sel_list_bench - an index source's top-k after the candidates' source: the mask + the select over every
+/// visible row against the select over the candidates' rows, at 100K, 400K and 1M visible rows, 1, 3 and 6 tokens.
+void bench_sel_list() {
+    const int bsize = 8, keep = 2048, top_k = 512;
+    for (int rows : {16000, 100000, 400000, 1000000}) {
+        const int max_rows = 1048577;
+        const int64_t pos0 = rows - 1;
+        const int cbytes = g::dsv41_cand_bytes(max_rows, bsize);
+        for (int T : {1, 3, 6}) {
+            Dev<float> src(randn((size_t) T * max_rows)), sc(randn((size_t) T * max_rows));
+            Dev<uint8_t> cand((size_t) T * cbytes);
+            Dev<int32_t> list((size_t) T * keep), count((size_t) T), sel((size_t) T * top_k);
+            g::dsv41_candidates(src.p, max_rows, 1, keep, bsize, cand.p, cbytes, pos0, T, nullptr);
+            g::dsv41_cand_list(cand.p, cbytes, max_rows, 1, bsize, list.p, count.p, keep, pos0, T, nullptr);
+            cudaEvent_t e0, e1;
+            CK(cudaEventCreate(&e0));
+            CK(cudaEventCreate(&e1));
+            float ms[2] = {0, 0};
+            for (int arm = 0; arm < 2; ++arm) {
+                for (int it = 0; it < 60; ++it) {
+                    if (it == 10) CK(cudaEventRecord(e0));
+                    if (arm == 0) {
+                        g::dsv41_cand_mask(sc.p, max_rows, 1, cand.p, cbytes, bsize, pos0, T, nullptr);
+                        g::dsv4_lid_select(sc.p, max_rows, top_k, sel.p, nullptr, pos0, T, nullptr, nullptr, 1);
+                    } else {
+                        g::dsv4_lid_select_list(sc.p, max_rows, top_k, sel.p, list.p, count.p, keep, bsize, cand.p, cbytes, pos0, T,
+                                                nullptr, nullptr, 1);
+                    }
+                }
+                CK(cudaEventRecord(e1));
+                CK(cudaEventSynchronize(e1));
+                CK(cudaEventElapsedTime(&ms[arm], e0, e1));
+            }
+            printf("  %7d visible rows, %d tokens: the mask + the select over every row %.3f ms, over the candidates' rows %.3f ms a call\n",
+                   rows, T, ms[0] / 50, ms[1] / 50);
+            CK(cudaEventDestroy(e0));
+            CK(cudaEventDestroy(e1));
+        }
+    }
+}
+
+/// DSV41_PARITY_ONLY=cand_sel_bench - the candidates' selection alone (layer cand_src's step after its scores): the one kernel
+/// against the blocks' keys + the selection over them, at 100K, 400K and 1M visible rows, 1, 3 and 6 tokens.
+void bench_cand_sel() {
+    const int bsize = 8, keep = 2048;
+    for (int rows : {16000, 100000, 400000, 1000000}) {
+        const int max_rows = 1048577;
+        const int64_t pos0 = rows - 1;
+        const int cbytes = g::dsv41_cand_bytes(max_rows, bsize);
+        for (int T : {1, 3, 6}) {
+            Dev<float> src(randn((size_t) T * max_rows));
+            Dev<uint8_t> cand((size_t) T * cbytes);
+            Dev<uint32_t> keys((size_t) T * g::dsv41_cand_key_stride(max_rows, bsize));
+            cudaEvent_t e0, e1;
+            CK(cudaEventCreate(&e0));
+            CK(cudaEventCreate(&e1));
+            float ms[2] = {0, 0};
+            for (int arm = 0; arm < 2; ++arm) {
+                for (int it = 0; it < 60; ++it) {
+                    if (it == 10) CK(cudaEventRecord(e0));
+                    g::dsv41_candidates(src.p, max_rows, 1, keep, bsize, cand.p, cbytes, pos0, T, nullptr, nullptr, arm ? keys.p : nullptr);
+                }
+                CK(cudaEventRecord(e1));
+                CK(cudaEventSynchronize(e1));
+                CK(cudaEventElapsedTime(&ms[arm], e0, e1));
+            }
+            printf("  %7d visible rows, %d tokens: the one kernel %.3f ms, the keys + the selection %.3f ms a call\n", rows, T,
+                   ms[0] / 50, ms[1] / 50);
+            CK(cudaEventDestroy(e0));
+            CK(cudaEventDestroy(e1));
+        }
+    }
+}
+
 int main() {
     int nd = 0;
     if (cudaGetDeviceCount(&nd) != cudaSuccess || nd == 0) {
@@ -1484,6 +1746,25 @@ int main() {
         bench_cand();
         return 0;
     }
+    if (const char* only = std::getenv("DSV41_PARITY_ONLY"); only && std::string(only) == "sel_list_bench") {
+        bench_sel_list();
+        return 0;
+    }
+    if (const char* only = std::getenv("DSV41_PARITY_ONLY"); only && std::string(only) == "sel_list") {
+        test_sel_list();
+        test_sel_list_pos_dev();
+        printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (const char* only = std::getenv("DSV41_PARITY_ONLY"); only && std::string(only) == "cand_sel_bench") {
+        bench_cand_sel();
+        return 0;
+    }
+    if (const char* only = std::getenv("DSV41_PARITY_ONLY"); only && std::string(only) == "cand_sel") {
+        test_candidates();
+        printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (const char* only = std::getenv("DSV41_PARITY_ONLY"); only && std::string(only) == "cand") {
         test_cand_only();
         printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
@@ -1497,6 +1778,8 @@ int main() {
     test_fake_quants();
     test_compressor();
     test_candidates();
+    test_sel_list();
+    test_sel_list_pos_dev();
     test_strong_mark();
     test_route_publish_strong();
     test_rope_shift();

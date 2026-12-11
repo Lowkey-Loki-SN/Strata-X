@@ -2221,8 +2221,12 @@ int Engine::Impl::ssd_take_for(int64_t key) {
 // last so LRU retains them longest; thereafter the cache adapts normally. Exact math is unchanged (VRAM swaps may draw
 // from cache sooner under SWAP_CACHE).
 void Engine::Impl::ssd_warm(const std::vector<int64_t>& rank, size_t n_prof, const std::vector<int32_t>* planned) {
+    warm_slot.clear();
+    warm_done.clear();
     if (!rio || !rio->io || n_prof == 0) return;
-    if (const char* e = ssd_env("CACHE_WARM"); !(e && e[0] == '1')) return;
+    const char* e = ssd_env("CACHE_WARM");
+    if (!(e && (e[0] == '1' || e[0] == '2'))) return;   // (a value that starts with 1 is mode 1, as before)
+    const bool fused_pass = e[0] == '2';
     RecordIo& r = *rio;
     const int64_t NE = hp.n_expert;
     std::vector<std::vector<int>> free_slots(r.pool_slots.size());   // each pool's empty slots
@@ -2263,6 +2267,14 @@ void Engine::Impl::ssd_warm(const std::vector<int64_t>& rank, size_t n_prof, con
         if (slot >= 0) warm_picks.push_back({key, slot});
     }
     warm_t0 = clk::now();
+    if (fused_pass) {
+        warm_hs.clear();
+        warm_slot.assign((size_t) (n_load * NE), -1);
+        warm_done.assign(warm_slot.size(), 0);   // (init_cache's pass marks each record it copied whole)
+        for (const auto& [key, slot] : warm_picks)
+            if (key >= 0 && (size_t) key < warm_slot.size()) warm_slot[(size_t) key] = slot;
+        return;
+    }
     warm_hs.assign(warm_picks.size(), nullptr);
     const bool warm_seq = ssd_env("WARM_SEQ") && ssd_env("WARM_SEQ")[0] == '1';
     // the reads submitted by a thread of their own, each once its slot's block is faulted in (§73: the fault-in writes a byte of
@@ -2299,10 +2311,48 @@ void Engine::Impl::ssd_warm(const std::vector<int64_t>& rank, size_t n_prof, con
 
 void Engine::Impl::ssd_warm_finish() {
     if (warm_submit.joinable()) warm_submit.join();
-    if (warm_picks.empty() || !rio) return;
+    if (warm_picks.empty() || !rio) {
+        warm_slot.clear();
+        warm_done.clear();
+        return;
+    }
     RecordIo& r = *rio;
     const int64_t NE = hp.n_expert;
-    for (auto& h : warm_hs) r.io->wait(h);
+    const bool fused_pass = warm_hs.empty() && !warm_slot.empty();
+    if (!fused_pass) {
+        for (auto& h : warm_hs) r.io->wait(h);
+    }
+    // (the fused pass: its first four whole records, the hottest, against the load pass's hashes of the file - a difference and
+    // the pass's slots stay empty, every one, as if none had been copied)
+    bool fused_bad = false;
+    if (fused_pass) {
+        int checked = 0;
+        const int64_t NE_ = hp.n_expert;
+        for (size_t j = 0; j < warm_picks.size() && checked < 4; ++j) {
+            const auto [key, slot] = warm_picks[j];
+            if (key < 0 || (size_t) key >= warm_done.size() || !warm_done[(size_t) key] || (size_t) key >= khash_ok.size() ||
+                !khash_ok[(size_t) key])
+                continue;
+            const Layer& l = L[(size_t) (key / NE_)];
+            const uint8_t* q = r.cs[(size_t) slot].p;
+            const bool same = slices_hash_host(q, l.sg) == khash[(size_t) key * 3 + 0] &&
+                              slices_hash_host(q + l.fmt.up_off, l.su) == khash[(size_t) key * 3 + 1] &&
+                              slices_hash_host(q + l.fmt.down_off, l.sd) == khash[(size_t) key * 3 + 2];
+            ++checked;
+            if (!same) {
+                fused_bad = true;
+                fprintf(stderr, "strata-x: ERROR: SSD tier: a warm slot the load pass filled (layer %lld expert %lld) differs from its "
+                                "record as that pass read it: the warm fill's slots are left empty (STRATA_DSV41_CACHE_WARM=1 reads them on "
+                                "their own)\n",
+                        (long long) (key / NE_), (long long) (key % NE_));
+                break;
+            }
+            if (opt.verbose)
+                fprintf(stderr, "strata-x: SSD tier: a warm slot the load pass filled (layer %lld expert %lld): byte for byte its record as "
+                                "that pass read it (STRATA_DSV41_CACHE_WARM=2, check %d of 4)\n", (long long) (key / NE_), (long long) (key % NE_),
+                        checked);
+        }
+    }
     size_t ok = 0, bad = 0;
     uint64_t bytes = 0;
     {
@@ -2315,8 +2365,12 @@ void Engine::Impl::ssd_warm_finish() {
                 warm_prob_rem[pi] = r.pool_slots[pi].size() * (size_t) prob_pct / 100;
         for (size_t j = warm_picks.size(); j-- > 0;) {   // the coldest first: the hottest get the latest ticks
             const auto [key, slot] = warm_picks[j];
-            if (warm_hs[j]->error.load() || r.where.count(key)) {
-                bad += warm_hs[j]->error.load() ? 1 : 0;
+            // (the fused pass: a pick the load pass did not copy whole - a layer it skips, a key it never reached - stays empty)
+            const bool failed = fused_pass ? (fused_bad || key < 0 || (size_t) key >= warm_slot.size() || warm_slot[(size_t) key] != slot ||
+                                              (size_t) key >= warm_done.size() || !warm_done[(size_t) key])
+                                           : (warm_hs[j]->error.load() != 0);
+            if (failed || r.where.count(key)) {
+                bad += failed ? 1 : 0;
                 continue;
             }
             RecordIo::Slot& c = r.cs[(size_t) slot];
@@ -2341,11 +2395,15 @@ void Engine::Impl::ssd_warm_finish() {
     }
     if (opt.verbose || bad)
         fprintf(stderr, "strata-x: SSD tier: the cache filled at the start with the profile's %zu hottest experts outside VRAM and the "
-                        "RAM copy, beside the VRAM experts' load (%.1f GiB in %.1f s%s; STRATA_DSV41_CACHE_WARM=1)\n", ok,
-                bytes / 1073741824.0, ms_since(warm_t0) / 1000.0,
-                bad ? (", " + std::to_string(bad) + " reads failed and left their slots empty").c_str() : "");
+                        "RAM copy, %s the VRAM experts' load (%.1f GiB in %.1f s%s; STRATA_DSV41_CACHE_WARM=%d)\n", ok,
+                fused_pass ? "in" : "beside", bytes / 1073741824.0, ms_since(warm_t0) / 1000.0,
+                bad ? (", " + std::to_string(bad) + (fused_pass ? " not copied whole by the load pass" : " reads failed") +
+                       " and left their slots empty").c_str() : "",
+                fused_pass ? 2 : 1);
     warm_picks.clear();
     warm_hs.clear();
+    warm_slot.clear();
+    warm_done.clear();
 }
 
 void Engine::Impl::ssd_publish(int slot, int64_t key) {

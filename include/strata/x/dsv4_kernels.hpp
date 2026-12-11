@@ -149,7 +149,9 @@ void dsv4_lid_scores(const float* iq, const uint16_t* lid_k, const float* w, flo
 bool dsv4_lid_scores_mma(const float* iq, const uint16_t* lid_k, const float* w, float* score, int max_rows, int64_t pos0,
                          int T, void* stream, const int64_t* pos_dev = nullptr, int ratio = 4, bool packed = false,
                          const int32_t* clist = nullptr, const int32_t* ccount = nullptr, int ccap = 0, int cbsize = 0,
-                         int heads = 64);   // moex (DSV41_PLAN §59 P2): 32 = V4.1's heads (q and w still padded to 64)
+                         int heads = 64, int q_stride_heads = 64);   // moex (DSV41_PLAN §59 P2): 32 = V4.1's heads
+/// Whether dsv4_lid_scores_mma is active on this device (dsv4_mma_supported() and STRATA_DSV4_MMA_LID != 0).
+bool dsv4_lid_mma_on();
 /// Whether the *_mma kernels run here (compute capability 8.0+ and STRATA_DSV4_MMA != 0).
 bool dsv4_mma_supported();
 /// The rows token t attends among the compressed CSA rows: every visible row when n_vis(t) <= top_k, else the top_k
@@ -162,6 +164,15 @@ bool dsv4_mma_supported();
 /// attend apart (0: V4's and V4.1's, unchanged).
 void dsv4_lid_select(const float* score, int max_rows, int top_k, int32_t* sel, int32_t* count, int64_t pos0, int T,
                      void* stream, const int64_t* pos_dev = nullptr, int ratio = 4, int excl = 0);
+
+/// dsv4_lid_select for scores that count only inside listed blocks (DeepSeek-V4.1's index sources after its candidates'
+/// source): the rows dsv4_lid_select picks once every row outside the blocks is -inf, in the same order, read from the listed
+/// blocks' rows alone.  list: (T, cap) blocks of `bsize` rows, ascending, count[t] of them; cand: (T, cand_bytes) the same
+/// blocks as bits (bit b of byte b / 8) - read only when the listed rows cannot fill the top_k with scores above -inf, where
+/// the lowest rows of the rest count too.  The scores of rows outside the listed blocks are not read otherwise.
+void dsv4_lid_select_list(const float* score, int max_rows, int top_k, int32_t* sel, const int32_t* list, const int32_t* count,
+                          int cap, int bsize, const uint8_t* cand, int cand_bytes, int64_t pos0, int T, void* stream,
+                          const int64_t* pos_dev = nullptr, int ratio = 1);
 
 // ------------------------------------------------------------------ sparse attention with sinks (DSV4_SPEC 3.7)
 

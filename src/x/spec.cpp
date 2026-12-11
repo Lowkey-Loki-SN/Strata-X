@@ -598,20 +598,31 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
             !finish_spec_window(a + 1, want_filter_tier || used_pipe, err))
             return false;
         r.accepted += a;
+        // moex (opt-in STRATA_DSV41_SPEC_SLOW_SKIP=1): a window run while the drive guard holds the drive at its slow mode's
+        // level is left out of the gate's cost and rate model and the lookahead policy's (its times are the drive's, not the
+        // window's)
+        static const bool slow_skip = [] {
+            const char* e = std::getenv("STRATA_DSV41_SPEC_SLOW_SKIP");
+            return e && e[0] == '1';
+        }();
+        const bool slow_now = slow_skip && (spec_filter || miss_budget) &&
+                              (drive_slow || (dsv41::DriveGuard::get() && dsv41::DriveGuard::get()->engaged()));
         if ((dfl || dfy || ik_dsp || dsp_v41_opt || (miss_budget && dsp)) && use_mtp) {   // DFlash/DFly2/Inkling 2 DSpark/V4.1 DSpark window policy
-            const double raw_vms = ms_since(tv);
-            const double ssd_wait_ms = std::max(0.0, ssd_st.ms_ssd_wait - ssd0);
-            double vms = raw_vms;
-            if (spec_opt || miss_budget) vms = std::max(5.0, raw_vms - ssd_wait_ms);
-            const double sms = have_draft ? ((dfl || ik_dsp) ? lg.df_last_ms : dfy ? lg.dfy_last_ms : lg.dsp_last_ms) : 0.0;
-            dgate.observe_cost(T, vms, sms);
-            if (miss_budget) {
-                const int total_ssd = (int) std::max<int64_t>(0, ssd_st.cpu_ssd - ssd_reads0);
-                dgate.observe_ssd(T, ssd_wait_ms, total_ssd, draft_only_ssd);
-            }
-            if (!spec_opt || !from_sfx) {
-                const double rate_ms = miss_budget ? (vms + std::min(ssd_wait_ms, 25.0 * (double) T) + sms) : (vms + sms);
-                dgate.observe_rate(a + 1, rate_ms);
+            if (!slow_now) {
+                const double raw_vms = ms_since(tv);
+                const double ssd_wait_ms = std::max(0.0, ssd_st.ms_ssd_wait - ssd0);
+                double vms = raw_vms;
+                if (spec_opt || miss_budget) vms = std::max(5.0, raw_vms - ssd_wait_ms);
+                const double sms = have_draft ? ((dfl || ik_dsp) ? lg.df_last_ms : dfy ? lg.dfy_last_ms : lg.dsp_last_ms) : 0.0;
+                dgate.observe_cost(T, vms, sms);
+                if (miss_budget) {
+                    const int total_ssd = (int) std::max<int64_t>(0, ssd_st.cpu_ssd - ssd_reads0);
+                    dgate.observe_ssd(T, ssd_wait_ms, total_ssd, draft_only_ssd);
+                }
+                if (!spec_opt || !from_sfx) {
+                    const double rate_ms = miss_budget ? (vms + std::min(ssd_wait_ms, 25.0 * (double) T) + sms) : (vms + sms);
+                    dgate.observe_rate(a + 1, rate_ms);
+                }
             }
             if (have_draft && !from_sfx)
                 dgate.observe((cost_gate || miss_budget) ? gate_p : d_prob, nd_mtp, std::min(a, nd_mtp));
@@ -675,7 +686,7 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
             have_draft = true;
             r.draft_ms += ms_since(td);
         }
-        if (lk_on && !stopped && r.windows > 1) {
+        if (lk_on && !stopped && r.windows > 1 && !slow_now) {
             if (chain_k > 0) policy->observe_chain(T_mtp, chain_k, a, chain_match, ms_since(t_round));
             else policy->observe(from_sfx, T, a, sfx_match, ms_since(t_round));
         }

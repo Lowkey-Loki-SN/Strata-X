@@ -980,8 +980,9 @@ bool Engine::Impl::init_cache(std::string& err) {
                 const int di = ldev[(size_t) il];
                 bool any_vram = false, any = false;
                 for (int64_t e = 0; e < NE; ++e) {
-                    any_vram |= plan_slot[(size_t) (il * NE + e)] >= 0;
-                    any |= plan_slot[(size_t) (il * NE + e)] >= 0 || ram_off[(size_t) (il * NE + e)] >= 0;
+                    const size_t k2 = (size_t) (il * NE + e);
+                    any_vram |= plan_slot[k2] >= 0;
+                    any |= plan_slot[k2] >= 0 || ram_off[k2] >= 0 || (!warm_slot.empty() && warm_slot[k2] >= 0);
                 }
                 if (!any) continue;
                 if (any_vram && !cst[di]) {
@@ -1017,7 +1018,8 @@ bool Engine::Impl::init_cache(std::string& err) {
                     }
                     for (int64_t e0 = 0, ne = 0; e0 < NE && !bad; e0 += ne) {
                         auto planned = [&](int64_t e) {
-                            return plan_slot[(size_t) (il * NE + e)] >= 0 || ram_off[(size_t) (il * NE + e)] >= 0;
+                            const size_t k2 = (size_t) (il * NE + e);
+                            return plan_slot[k2] >= 0 || ram_off[k2] >= 0 || (!warm_slot.empty() && warm_slot[k2] >= 0);
                         };
                         if (rec || l.rec_gguf) {
                             // moex: a GGUF set's virtual records the same way, each role's slices of the planned runs only - the
@@ -1056,6 +1058,7 @@ bool Engine::Impl::init_cache(std::string& err) {
                             // moex (§18): in the drive's slow mode 128 KB a call (one NVMe request)
                             const size_t call = gd ? (size_t) std::min<uint64_t>(kReadCall, gd->call_bytes()) : kReadCall;
                             const ssize_t rd = pread(fd, bounce[k] + got, std::min(call, want - got), (off_t) (a0 + got));
+                            if (rd < 0 && errno == EINTR) continue;
                             if (rd <= 0) break;   // an O_DIRECT read past the file's end comes back short: fine once `needb` is in
                             got += (size_t) rd;
                         }
@@ -1091,6 +1094,18 @@ bool Engine::Impl::init_cache(std::string& err) {
                             tq = clk::now();
                             if (ram_off[(size_t) key] >= 0)
                                 memcpy(arena->data() + ram_off[(size_t) key] + part[r], sb + (size_t) i * slice[r], clen[r]);
+                            if (!warm_slot.empty() && warm_slot[(size_t) key] >= 0) {
+                                const int ws = warm_slot[(size_t) key];
+                                const int blk = rio->slot_block[(size_t) ws];
+                                if (blk >= 0) {
+                                    while (rio->blocks_faulted.load(std::memory_order_acquire) <= (size_t) blk)
+                                        std::this_thread::sleep_for(std::chrono::microseconds(200));
+                                }
+                                memcpy(rio->cs[(size_t) ws].p + part[r], sb + (size_t) i * slice[r], clen[r]);
+                                // the record whole once its last part is in (khash_ok's rule: one reader takes a layer, its parts in
+                                // order; a read that fails ends the load)
+                                if (rec || r == n_roles - 1) warm_done[(size_t) key] = 1;
+                            }
                             t_copy += (int64_t) (ms_since(tq) * 1e6);
                             const int32_t slot = plan_slot[(size_t) key];
                             if (slot >= 0) {

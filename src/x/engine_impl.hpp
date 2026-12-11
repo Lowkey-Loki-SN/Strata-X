@@ -114,6 +114,36 @@ inline bool dsv41_cand_only() {
     return on;
 }
 
+/// moex: DeepSeek-V4.1's candidate blocks from the blocks' keys computed once (dsv41_candidates' `keys`): the same bits, a
+/// selection whose time no longer grows with the context's rows times its steps.  On; STRATA_DSV41_CAND_KEYS=0: the one kernel.
+inline bool dsv41_cand_keys() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DSV41_CAND_KEYS");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+/// DSpark's (V4.1) captured draft graphs: STRATA_DSV41_DSPARK_GRAPH=1 (read once; dspark.cpp and the drafter's load ask it)
+inline bool dsv41_dspark_graph_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DSV41_DSPARK_GRAPH");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
+/// moex: DeepSeek-V4.1's top-k at an index source that scored only its candidates' rows (STRATA_DSV41_CAND_ONLY) read from
+/// those rows alone (dsv4_lid_select_list): the rows the mask and the select over every visible row give, in the same order.
+/// On; STRATA_DSV41_SEL_LIST=0: the mask and the select over every row.
+inline bool dsv41_sel_list() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DSV41_SEL_LIST");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
 /// moex (DSV41_PLAN §62), opt-in STRATA_DSV41_BF16_W=1: DeepSeek-V4.1's F32 weights that hold BF16 values - the routers (BF16
 /// in the GGUF, an F32 copy beside them otherwise), the compressors' kv and gate, the index keys', the indexer's q_b and its
 /// weights' projection (F32 in the GGUF, every lower half zero) - kept as BF16 on the GPUs and read by Stage::gemv_dt: the
@@ -268,6 +298,7 @@ struct Scratch {
     float* cpre_b = nullptr;   ///< moex (#105): the carried pre's second buffer (a decode window's halves alternate)
     uint8_t* dcand = nullptr;
     int32_t *dclist = nullptr, *dccount = nullptr;   ///< moex (§56 C, CAND_ONLY): a score block's rows' candidate lists, counts
+    uint32_t* dckeys = nullptr;                      ///< moex (CAND_KEYS): a score block's rows' block keys (dsv41_candidates)
     // Hy4-flash (hy4.cpp), per sub-batch token: the attention's query rows [q_abs | q_pe] (H x 576), its gate (H x 256), the
     // kv_a row (576), the indexer's pooled-value projection (128), the latent MoE's input and combined output (per row of the
     // window / chunk: n_ex), the Engram's normed rows (cols x dim) and its fused projection (5 x n_embd); per decode window the
@@ -590,6 +621,7 @@ public:
     float* cpre_b = nullptr;   ///< moex (#105): the carried pre's second buffer
     uint8_t* dcand = nullptr;
     int32_t *dclist = nullptr, *dccount = nullptr;   ///< moex (§56 C): CAND_ONLY's lists (Scratch)
+    uint32_t* dckeys = nullptr;                      ///< moex: the candidates' block keys (Scratch)
     float *hqf = nullptr, *hgate = nullptr, *hkv = nullptr, *hiv = nullptr, *hxl = nullptr, *hml = nullptr;   ///< Hy4 (Scratch)
     float *hegr = nullptr, *hegkv = nullptr, *hpart = nullptr;
     int32_t* ecnt = nullptr;         ///< ERNIE-5.5 (Scratch)
@@ -689,6 +721,8 @@ public:
     bool dspark_inject(int rows, int64_t pos0, std::string& err, bool use_graph = false);
     /// A block of n drafts after `anchor` at position pos (dsp_tok / dsp_prob).
     bool dspark_draft(int32_t anchor, int64_t pos, int n, std::string& err);
+    /// STRATA_DSV41_DSPARK_VRAM_MIB: between draft steps, the drafter's most routed experts into its VRAM slots (dspark.cpp)
+    bool dspark_vram_promote(std::string& err);
     bool dspark_moe(int il, int T, std::string& err);
     int32_t *in_tok_h = nullptr, *in_tok_d = nullptr;       ///< the decode window's token ids in mapped memory (the first stage)
     // MiMo's DFlash drafter (dflash.cpp): the trunk's residual at the input of each target layer (n_layer: its output) for
@@ -795,16 +829,19 @@ public:
     bool ik_dspark_step(int rows, int32_t anchor, int64_t pos0, std::string& err);
 
     bool alloc(std::string& err);    ///< streams, events, the decode scratch and buffers
-    static size_t scratch_bytes(const Engine::Impl& m, int rows, int sub, bool cand_rows = true, int ik_blks = -1);
+    static size_t scratch_bytes(const Engine::Impl& m, int rows, int sub, int cand_rows = 1, int ik_blks = -1);
     void carve(Scratch& x, uint8_t* base, int rows, int sub) const;
     /// moex (DSV41_PLAN §59 P3), STRATA_DSV41_CAND_STAGE=1: DeepSeek-V4.1's candidate masks (16,385 bytes a row at 1M) only on a
-    /// stage that has the candidates' source layer or a later one - GPU 0's layers 0-19 never write or read them
-    bool cand_rows() const {
+    /// stage that has the candidates' source layer or a later one - GPU 0's layers 0-19 never write or read them.  A flag set,
+    /// read as a bool by its callers: 1 = the masks' rows; 2 (moex, CAND_KEYS) = also the block keys dsv41_candidates takes,
+    /// only on the stage that holds the candidates' source layer
+    int cand_rows() const {
         static const bool on = [] {
             const char* e = std::getenv("STRATA_DSV41_CAND_STAGE");
             return e && e[0] == '1';
         }();
-        return !(on && hp.v41 && hp.cand_src >= 0 && le <= hp.cand_src);
+        if (on && hp.v41 && hp.cand_src >= 0 && le <= hp.cand_src) return 0;
+        return hp.v41 && hp.cand_src >= lb && hp.cand_src < le ? 3 : 1;
     }
 
     // probes (synchronous; only with a recorder)
@@ -971,7 +1008,7 @@ public:
 
     // ---- the prompt path (prompt.cpp)
     static size_t prompt_bytes(const Engine::Impl& m, int rows, int sub, int ring, bool last = false, int di = -1,
-                               size_t stride = 0, bool cand_rows = true);   ///< last: + DFlash's tails; di: the stage (its
+                               size_t stride = 0, int cand_rows = 1);   ///< last: + DFlash's tails; di: the stage (its
                                                                             ///< ring's stride); stride: that stride; cand_rows()
     bool lend(int rows, int sub, int ring_slots, std::string& err);   ///< carve pr / mb / the ring in lent slots
     /// The fewest top slots whose bytes hold `need`, at most `cap` of them, lent (their experts not resident meanwhile; with
@@ -1794,6 +1831,8 @@ struct Engine::Impl {
     void ssd_warm_finish();                        ///< moex (§73): ... its reads waited for and the slots published
     std::vector<std::pair<int64_t, int>> warm_picks;   ///< moex (§73): the warm fill's (expert, slot) in flight
     std::vector<dsv41::ExpertIo::Handle> warm_hs;
+    std::vector<int32_t> warm_slot;                    ///< opt-in STRATA_DSV41_CACHE_WARM=2: [key] -> cache slot filled by init_cache's pass
+    std::vector<uint8_t> warm_done;                    ///< ... and [key] = 1 once that pass has copied the record's last part there
     std::thread warm_submit;                       ///< moex (§73): submits the warm fill's reads as their blocks are faulted in
     std::chrono::steady_clock::time_point warm_t0;
     void ssd_publish(int slot, int64_t key);       ///< ... its copy landed: the cache holds key there
@@ -2067,6 +2106,20 @@ struct Engine::Impl {
         bool v41 = false;                           ///< DeepSeek-V4.1's drafter (dsv41.cpp): from the trunk's GGUF and pack
         DT conf;                                    ///< V4.1: the confidence head, F32 [n_embd + rank] on the last GPU
         uint16_t *w1_bf16 = nullptr, *w2_bf16 = nullptr;   ///< opt-in BF16 copies of Markov embed/head (STRATA_DSV41_DSPARK_BF16_MARKOV=1)
+        /// opt-in STRATA_DSV41_DSPARK_VRAM_MIB=N (V4.1, the captured blocks graph): the most routed experts' blobs on the last
+        /// GPU.  A block's routed pairs whose expert is resident run in the grouped GPU kernels, as the trunk's VRAM tier's
+        /// hits do; the others in the CPU pool.  The host counts the routings (halved every 256 draft steps) and, between
+        /// draft steps, gives up to two of the hottest experts not yet resident a free slot or a colder resident's.  Drafts
+        /// only: the trunk verifies every draft.
+        struct Vram {
+            uint8_t* base = nullptr;            ///< slots x blob bytes
+            int slots = 0;
+            int32_t* d_res = nullptr;           ///< the device's table for hit_slots: [block * E + expert] -> slot, or -1
+            std::vector<int32_t> res;           ///< the host's copy of it (as of the last upload queued)
+            std::vector<int32_t> owner;         ///< slot -> block * E + expert, or -1
+            std::vector<float> heat;            ///< routed pairs per expert
+            int64_t steps = 0, hit_pairs = 0, miss_pairs = 0, uploads = 0, blocks = 0, blocks_gpu = 0;
+        } vram;
     };
     std::unique_ptr<Dspark> dsp;
     bool load_dspark_v41(std::string& err);   ///< dsv41.cpp: the deepseek41 GGUF's dspark.* tensors, the pack's M<j>.bin
@@ -2501,6 +2554,9 @@ struct Engine::Impl {
     void warm_decode();                                                                          ///< capture the graphs at load
     std::atomic<bool> res_dirty{true};  ///< the residency table changed since the stages' device copies were made
     bool graphs_on = true;              ///< decode windows through captured graphs (STRATA_X_NO_GRAPHS=1 / --no-graphs: eager)
+    /// moex (CAND_KEYS, SEL_LIST): a self-check found a replacement kernel's rows differ - the trunk's captured decode graphs
+    /// hold it, so its windows run eagerly from then on, with the kernels it replaced (forward, spec_pipe_eligible)
+    std::atomic<bool> dsv41_fast_off{false};
     void sync_residency();
     void push_static_res();             ///< the NextN layer's slice of the device table, once (its experts are pinned)
     bool forward_graph(const int32_t* toks, int T, int64_t pos0, bool keep, std::string& err);

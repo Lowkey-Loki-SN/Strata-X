@@ -1250,6 +1250,7 @@ void Engine::Impl::pipe_worker_wait() {
 
 bool Engine::Impl::spec_pipe_eligible(int T, int64_t pos0, bool keep) const {
     if (pipe_alloc_failed || stages.size() != 2 || !graphs_on || rec) return false;
+    if (dsv41_fast_off.load(std::memory_order_relaxed)) return false;   // (moex: the trunk's graphs hold a refused kernel; forward goes eager)
     if (T < 4 || T > kTmax || pos0 + T > opt.n_ctx) return false;
     if (heg || dfy || hp.arch == Arch::glm5 || hp.arch == Arch::bailingmoe3) return false;
     if (hp.arch == Arch::inkling2 && !img.empty()) {
@@ -1600,6 +1601,11 @@ bool Engine::Impl::forward(const int32_t* toks, int T, int64_t pos0, bool keep, 
     if (hp.arch == Arch::inkling2 && !img.empty())
         for (int t = 0; t < T; ++t)
             if (image_row(pos0 + t) != nullptr) ik_has_img = true;
+    if (graphs_on && dsv41_fast_off.load(std::memory_order_relaxed)) {   // (moex: the graphs hold a kernel a self-check refused)
+        fprintf(stderr, "strata-x: decode graphs off: a self-check found a replacement kernel differ (STRATA_DSV41_CAND_KEYS / "
+                        "SEL_LIST): eager windows with the old kernels from here on\n");
+        graphs_on = false;
+    }
     if (graphs_on && !rec && !ik_has_img && T <= kTmax) {   // captured graphs, once every stage has a graph for this window variant
         bool ready = true;
         for (auto& gp : stages) {

@@ -209,7 +209,7 @@ size_t Engine::Impl::ring_blob(int di) const {
     return (b + 255) & ~(size_t) 255;
 }
 
-size_t Stage::prompt_bytes(const Engine::Impl& m, int rows, int sub, int ring, bool last, int di, size_t stride, bool cand_rows) {
+size_t Stage::prompt_bytes(const Engine::Impl& m, int rows, int sub, int ring, bool last, int di, size_t stride, int cand_rows) {
     const Hparams& hp = m.hp;
     const int64_t n = hp.n_embd, nf = hp.n_ff_exp, E = hp.n_expert, R = (int64_t) rows * hp.n_used;
     const int64_t max_in = max_proj_in(hp);
@@ -1820,7 +1820,7 @@ void start_issuer(Stage& g, Stream& str) {
                     if (g.m.src(key).pinned || g.m.lend_buf_ptr(key) || (en.l == pf.lm_gl && pf.lm_b.count(en.e)) ||
                         (!pf.q.empty() && pf.q.front().idx == idx))
                         return false;
-                    return g.m.on_ssd(key) && !g.m.ssd_cached(key, false);
+                    return g.m.on_ssd(key) && !g.m.ssd_has_nonblocking(key);
                 };
                 while (g.m.eg_hold() && needs_drive()) {
                     if (str.stop.load(std::memory_order_acquire)) return;

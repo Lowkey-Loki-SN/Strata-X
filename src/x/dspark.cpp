@@ -42,13 +42,7 @@
 namespace strata::x {
 
 namespace {
-bool dspark_graph_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_DSV41_DSPARK_GRAPH");
-        return e && e[0] == '1';
-    }();
-    return on;
-}
+bool dspark_graph_on() { return dsv41_dspark_graph_env(); }
 
 void bf16_rows_to_f32(const uint16_t* src, float* dst, size_t n) {
     for (size_t i = 0; i < n; ++i) {
@@ -439,6 +433,60 @@ bool Stage::dspark_moe(int il, int T, std::string& err) {
     return arena_moe(il, T, src, err);   // dsv4_mtp.cpp
 }
 
+/// STRATA_DSV41_DSPARK_VRAM_MIB, between two draft steps (the stream idle: the last step's results are read): at most two
+/// experts not yet resident - the most routed first - take a free slot, or a resident's whose count theirs leads by half and
+/// two.  The blob and then the table are copied on the stage's stream, so the next step's graph finds both.
+bool Stage::dspark_vram_promote(std::string& err) {
+    Engine::Impl::Dspark& d = *m.dsp;
+    Engine::Impl::Dspark::Vram& v = d.vram;
+    if ((++v.steps & 255) == 0)
+        for (float& h : v.heat) h *= 0.5f;
+    const int64_t E = hp.E_of((int) d.base);
+    bool changed = false, upload_failed = false;
+    for (int pass = 0; pass < 2; ++pass) {
+        int best = -1;
+        float hb = 2.5f;
+        for (size_t key = 0; key < v.heat.size(); ++key)
+            if (v.res[key] < 0 && v.heat[key] > hb) {
+                hb = v.heat[key];
+                best = (int) key;
+            }
+        if (best < 0) break;
+        int slot = -1;
+        for (int si = 0; si < v.slots && slot < 0; ++si)
+            if (v.owner[(size_t) si] < 0) slot = si;
+        if (slot < 0) {
+            float hmin = 0.0f;
+            for (int si = 0; si < v.slots; ++si) {
+                const float h = v.heat[(size_t) v.owner[(size_t) si]];
+                if (slot < 0 || h < hmin) {
+                    hmin = h;
+                    slot = si;
+                }
+            }
+            if (slot < 0 || hb <= 1.5f * hmin + 2.0f) break;
+            v.res[(size_t) v.owner[(size_t) slot]] = -1;   // (the victim out, its slot free until the upload below is queued)
+            v.owner[(size_t) slot] = -1;
+            changed = true;
+        }
+        const size_t bytes = L[(size_t) (d.base + best / E)].fmt.bytes;
+        if (cudaMemcpyAsync(v.base + (size_t) slot * d.blob, d.arena->data() + (uint64_t) best * d.blob, bytes, cudaMemcpyHostToDevice,
+                            s) != cudaSuccess) {
+            upload_failed = true;   // (the table below still goes up: the host's and the device's agree on what is resident)
+            break;
+        }
+        v.owner[(size_t) slot] = best;
+        v.res[(size_t) best] = slot;
+        ++v.uploads;
+        changed = true;
+    }
+    // (a pageable source of a few KB: cudaMemcpyAsync stages it before it returns, so the host's table may change again)
+    if (changed && cudaMemcpyAsync(v.d_res, v.res.data(), v.res.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess)
+        return m.fail(err, "DSpark: the residency table's upload failed");
+    if (upload_failed) return m.fail(err, "DSpark: an expert's upload to the GPU failed");
+    return true;
+}
+
 /// llama.cpp's draft(): the noise block [anchor, mask x (n - 1)] at positions pos.. through the drafter (graph_dsv4, the token
 /// batch: hc_init, three blocks with non-causal attention, the head reduce, its output norm, the trunk's output head), then the
 /// Markov head along the block (build_dspark_markov_head: prev = the anchor; logits_i + w2 . w1[prev]; prev = their argmax) -
@@ -451,6 +499,9 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
     const auto t_start = clk::now();
     const double pool0 = st.ms_pool;
     const int n = (int) hp.n_embd, V = (int) hp.n_vocab, T = std::min(n_draft, std::min(d.block, kTmax));
+    // (STRATA_DSV41_DSPARK_VRAM_MIB) the same for the engine's life, so a captured graph and the host agree on the path
+    Engine::Impl::Dspark::Vram& dv = d.vram;
+    const bool dv_on = dv.base && dv.slots > 0 && hit_g && hit_u && hit_xq && hit_parts && d_hslot && dd_mask && db_mask;
     dsp_n = 0;
     if (T < 1) return true;
     use(win);
@@ -459,6 +510,13 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
     for (int i = 1; i < T; ++i) toks[i] = d.mask;
     const bool use_dsp_graph = dspark_graph_on() && d.v41 && m.graphs_on && !dsp_graphs_off && !m.rec &&
                                dsp_emb_h && dsp_tok_h && dsp_pos_h && db_seq && db_flag && d_pub_cnt && d_wait_cnt;
+    if (dv.base && dv.slots > 0 && (!dv_on || !use_dsp_graph)) {   // (the reserved experts idle: said once a run)
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            fprintf(stderr, "strata-x: STRATA_DSV41_DSPARK_VRAM_MIB: the drafter's VRAM experts are not used for %s - its experts run on "
+                            "the CPU\n", !dv_on ? "this run (the drafter's GPU has no grouped expert buffers)"
+                                                : "drafts outside its captured graphs (graphs off, or a recorder's run)");
+    }
     if (use_dsp_graph) {
         m.set_dev(dev);
         if (dsp_mask_cached < T) {
@@ -515,9 +573,23 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                             route(il, T, nullptr);
                             doorbell_publish(ids, T * k, cur, T * n, dd_ids, dd_x, dd_seq, d_pub_cnt, s);
                         }
-                        swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared);
-                        doorbell_wait(dd_flag, dd_abort, d_wait_cnt, s);
-                        moe_combine_w(dd_rows, wts, shared, out, n, k, T, s);
+                        swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared);   // leaves cur's Q8_1 in xq
+                        if (dv_on) {   // (STRATA_DSV41_DSPARK_VRAM_MIB) the resident pairs here, beside the CPU's: a decode layer's hits
+                            const kc::NativeFmt& f = l.fmt;
+                            const int nf = (int) hp.n_ff_exp;
+                            hit_slots(ids, dv.d_res + (size_t) j * E, d_hslot, T * k, s);
+                            kn::native_mmvq_grouped(f.gu_type, dv.base, (size_t) d.blob, 0, f.up_off, d_hslot, xq, k, hit_g, (size_t) nf,
+                                                    hit_u, (size_t) nf, n, nf, T * k, s);
+                            swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
+                            quant(hit_g, hit_xq, T * k * nf, 1);
+                            kn::native_mmvq_grouped(f.d_type, dv.base, (size_t) d.blob, f.down_off, 0, d_hslot, hit_xq, 1, hit_parts,
+                                                    (size_t) n, nullptr, 0, nf, n, T * k, s);
+                            doorbell_wait(dd_flag, dd_abort, d_wait_cnt, s);
+                            moe_combine_pairs(hit_parts, dd_rows, dd_mask, wts, shared, out, n, k, T, s);
+                        } else {
+                            doorbell_wait(dd_flag, dd_abort, d_wait_cnt, s);
+                            moe_combine_w(dd_rows, wts, shared, out, n, k, T, s);
+                        }
                         mix_out(il, T, out, R, coef, false);
                     }
                     mhc_pre_w(R, cpre, h, n, T, s);
@@ -601,6 +673,17 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                                 release_gpu_waits();
                                 return m.fail(err, "DSpark: block router produced expert " + std::to_string(e));
                             }
+                            if (dv_on) {   // a resident expert's pair is the GPU's (the mask tells the combine whose row to take)
+                                const size_t key = (size_t) j * (size_t) E + (size_t) e;
+                                dv.heat[key] += 1.0f;
+                                if (dv.res[key] >= 0) {
+                                    db_mask[t * k + q] = 0;
+                                    ++dv.hit_pairs;
+                                    continue;
+                                }
+                                db_mask[t * k + q] = 1;
+                                ++dv.miss_pairs;
+                            }
                             auto it = std::find_if(jobs_e.begin(), jobs_e.end(), [&](const Job& x) { return x.e == e && x.nt < kc::MAXT; });
                             if (it == jobs_e.end()) {
                                 jobs_e.push_back(Job{e, 0, {}, {}});
@@ -610,8 +693,13 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                             it->j[it->nt] = q;
                             it->nt++;
                         }
-                    for (int t = 0; t < T; ++t)
-                        kc::native_quant_act(l.fmt, db_x + (size_t) t * n, m.act_q.data() + (size_t) t * kc::kNativeActBytes);
+                    if (dv_on) {
+                        ++dv.blocks;
+                        if (jobs_e.empty()) ++dv.blocks_gpu;
+                    }
+                    if (!jobs_e.empty())
+                        for (int t = 0; t < T; ++t)
+                            kc::native_quant_act(l.fmt, db_x + (size_t) t * n, m.act_q.data() + (size_t) t * kc::kNativeActBytes);
                     const uint8_t* gbase = d.arena->data() + (uint64_t) (j * E) * d.blob;
                     std::vector<kc::ExpertJobMulti> jobs(jobs_e.size());
                     for (size_t i = 0; i < jobs_e.size(); ++i) {
@@ -626,7 +714,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                         }
                     }
                     const auto t1 = clk::now();
-                    {
+                    if (!jobs.empty()) {   // (a block whose pairs are all the GPU's has none)
                         std::lock_guard<std::mutex> lk(m.pool_mu);
                         m.pool->run_split_multi_native(l.fmt, jobs.data(), (int) jobs.size());
                     }
@@ -656,6 +744,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                     dsp_conf[i] = *(volatile float*) (dsp_conf_h + i);
                 }
                 dsp_last_ms = ms_since(t_start);
+                if (dv_on && !dspark_vram_promote(err)) return false;
                 static const bool print = std::getenv("STRATA_X_DSPARK_PRINT") != nullptr;
                 if (print) {
                     fprintf(stderr, "strata-x: DSpark round at %lld (anchor %d):", (long long) pos, anchor);
@@ -670,6 +759,11 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                         fprintf(stderr, "strata-x: DSpark draft step (%d positions, graph): %.1f ms, of which its experts on the CPU %.1f ms, "
                                         "the Markov head %.1f ms (mean of %d)\n",
                                 T, t_all / t_cnt, t_pool / t_cnt, t_markov / t_cnt, t_cnt);
+                    if (dv_on && t_cnt % 100 == 0)
+                        fprintf(stderr, "strata-x: DSpark experts in VRAM: %lld of %lld routed pairs on the GPU, %lld of %lld blocks with no "
+                                        "CPU expert, %lld uploads\n",
+                                (long long) dv.hit_pairs, (long long) (dv.hit_pairs + dv.miss_pairs), (long long) dv.blocks_gpu,
+                                (long long) dv.blocks, (long long) dv.uploads);
                 }
             } catch (const std::exception& e) {
                 return m.fail(err, std::string("DSpark draft (graph): ") + e.what());

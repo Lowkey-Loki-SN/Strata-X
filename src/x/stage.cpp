@@ -155,7 +155,7 @@ struct Lay {   // carves 256-byte aligned buffers out of a region (base null: on
 };
 
 void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, uint8_t* base, int rows, int sub, size_t* bytes,
-                bool cand_rows = true, int ik_chunks = 0, int ik_blks = -1, int b3_chunks = 1) {
+                int cand_rows = 1, int ik_chunks = 0, int ik_blks = -1, int b3_chunks = 1) {
     const int64_t n = hp.n_embd, H = hp.n_head, D = hp.hd_kda, din = H * D;
     const int64_t Lq = hp.q_lora, Lkv = hp.kv_lora, Dk = hp.k_mla, Dv = hp.v_mla, IH = hp.idx_heads, ID = hp.idx_dim;
     const int64_t max_in = max_proj_in(hp);
@@ -246,13 +246,18 @@ void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, ui
             x.dlat = c.take<float>((size_t) sub * Dh);
             x.dik = c.take<float>((size_t) sub * IDd);
             // per row; moex (DSV41_PLAN §59 P3): none on a stage whose layers all come before the candidates' source
-            x.dcand = cand_rows ? c.take<uint8_t>((size_t) rows * dsv41_cand_bytes((int) lid_rows, std::max(1, hp.cand_bsize)))
+            x.dcand = (cand_rows & 1) ? c.take<uint8_t>((size_t) rows * dsv41_cand_bytes((int) lid_rows, std::max(1, hp.cand_bsize)))
                                 : nullptr;
             x.cpre_b = c.take<float>((size_t) rows * 24);   // moex (#105): taken last, the other buffers' places unchanged
             if (dsv41_cand_only() && hp.cand_src >= 0 && hp.cand_blocks > 0) {   // moex (§56 C): after it, and only when on
                 x.dclist = c.take<int32_t>((size_t) kDsv41ScoreRows * hp.cand_blocks);
                 x.dccount = c.take<int32_t>((size_t) kDsv41ScoreRows);
             }
+            // moex (CAND_KEYS): a score block's rows' block keys, on the stage that holds the candidates' source (Stage::cand_rows's
+            // 2) - taken last
+            if (dsv41_cand_keys() && (cand_rows & 2) && hp.cand_src >= 0 && hp.cand_blocks > 0 && hp.cand_bsize > 0)
+                x.dckeys = c.take<uint32_t>((size_t) std::min(sub, kDsv41ScoreRows) *
+                                            (size_t) dsv41_cand_key_stride((int) lid_rows, hp.cand_bsize));
         }
     }
     if (hp.arch == Arch::hy4 || ernie) {   // hy4.cpp's buffers (H = n_head, the most heads a layer has)
@@ -319,7 +324,7 @@ void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, ui
 }
 }  // namespace
 
-size_t Stage::scratch_bytes(const Engine::Impl& m, int rows, int sub, bool cand_rows, int ik_blks) {
+size_t Stage::scratch_bytes(const Engine::Impl& m, int rows, int sub, int cand_rows, int ik_blks) {
     Scratch x;
     size_t b = 0;
     carve_into(m.hp, m.opt.n_ctx, m.gqa_chunks, x, nullptr, rows, sub, &b, cand_rows, m.ik_chunks, ik_blks, m.b3_chunks);
@@ -356,7 +361,7 @@ void Stage::use(const Scratch& x) {
     dq = x.dq; dkv = x.dkv; dakv = x.dakv; dgs = x.dgs; dlakv = x.dlakv; dlgs = x.dlgs; diq = x.diq; dw = x.dw;
     dscore = x.dscore; datt = x.datt; doa = x.doa; doa_hm = x.doa_hm; dapart = x.dapart; dsel = x.dsel; dhash = x.dhash;
     cpre = x.cpre; dlat = x.dlat; dik = x.dik; dcand = x.dcand; cpre_b = x.cpre_b;
-    dclist = x.dclist; dccount = x.dccount;
+    dclist = x.dclist; dccount = x.dccount; dckeys = x.dckeys;
     hqf = x.hqf; hgate = x.hgate; hkv = x.hkv; hiv = x.hiv; hxl = x.hxl; hml = x.hml; hegr = x.hegr; hegkv = x.hegkv; hpart = x.hpart;
     ecnt = x.ecnt;
     ik_blk = x.ik_blk; ik_mix = x.ik_mix; ik_q = x.ik_q; ik_k = x.ik_k; ik_v = x.ik_v;
@@ -538,28 +543,76 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
     static const bool tc3 = std::getenv("STRATA_X_TC3") && std::getenv("STRATA_X_TC3")[0] == '1';
     if (tc3 && T > kTmax && blas && bf16_f32 && (w.type == kDtFP8 || w.type == GGML_TYPE_BF16)) {
         const size_t scb = bf16_f32_n * sizeof(float);
+        const size_t row_wb = w.type == kDtFP8 ? (size_t) n_in * sizeof(uint16_t) : 0;
         const size_t wbytes = w.type == kDtFP8 ? (((size_t) n_in * n_out * sizeof(uint16_t) + 255) & ~(size_t) 255) : 0;
-        const size_t xbytes = 3 * (size_t) T * n_in * sizeof(uint16_t);
-        if (wbytes + xbytes <= scb) {
-            uint8_t* sc = reinterpret_cast<uint8_t*>(bf16_f32);
-            const uint16_t* wb = static_cast<const uint16_t*>(w.d);
-            if (w.type == kDtFP8) {
-                fp8_bf16(static_cast<const uint8_t*>(w.d), static_cast<const uint8_t*>(w.s), reinterpret_cast<uint16_t*>(sc),
-                         (size_t) n_in * n_out, s);
-                wb = reinterpret_cast<const uint16_t*>(sc);
+        const size_t tok_xb = 3 * (size_t) n_in * sizeof(uint16_t);
+        uint8_t* sc = reinterpret_cast<uint8_t*>(bf16_f32);
+        cublasHandle_t hb = (cublasHandle_t) blas;
+        const float one = 1.0f, zero = 0.0f;
+        // moex (opt-in STRATA_X_TC3_TILES=1): the tiles below - a sub-batch in token tiles, a matrix larger than the scratch in
+        // row and token tiles; without it TC3 runs only where the whole sub-batch fits, as before
+        static const bool tiles = std::getenv("STRATA_X_TC3_TILES") && std::getenv("STRATA_X_TC3_TILES")[0] == '1';
+        // Case 1: whole weight (if FP8) + at least min(T, 256) tokens of 3-plane BF16 x fit in scratch: widen weight once, tile T.
+        const int min_tb = std::min(T, 256);
+        if (wbytes + (size_t) min_tb * tok_xb <= scb) {
+            size_t max_tb = (scb - wbytes) / tok_xb;
+            if (max_tb >= (size_t) T) max_tb = (size_t) T;
+            else if (max_tb >= 64) max_tb &= ~(size_t) 63;
+            const int Tb = (int) max_tb;
+            if (Tb > kTmax && (Tb == T || tiles)) {
+                const uint16_t* wb = static_cast<const uint16_t*>(w.d);
+                if (w.type == kDtFP8) {
+                    fp8_bf16(static_cast<const uint8_t*>(w.d), static_cast<const uint8_t*>(w.s), reinterpret_cast<uint16_t*>(sc),
+                             (size_t) n_in * n_out, s);
+                    wb = reinterpret_cast<const uint16_t*>(sc);
+                }
+                uint16_t* xp = reinterpret_cast<uint16_t*>(sc + wbytes);
+                bool ok = cublasSetStream(hb, s) == CUBLAS_STATUS_SUCCESS;
+                for (int t0 = 0; ok && t0 < T; t0 += Tb) {
+                    const int nt = std::min(Tb, T - t0);
+                    split3_bf16(x + (size_t) t0 * n_in, xp, (size_t) nt * n_in, s);
+                    for (int p = 2; ok && p >= 0; --p)
+                        ok = cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, n_out, nt, n_in, &one, wb, CUDA_R_16BF, n_in,
+                                          xp + (size_t) p * nt * n_in, CUDA_R_16BF, n_in, p == 2 ? &zero : &one,
+                                          y_ + (size_t) t0 * n_out, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
+                }
+                if (ok) return;
+                static std::atomic<int> said{0};
+                if (said.fetch_add(1) == 0) fprintf(stderr, "strata-x: cuBLAS refused a BF16 GEMM (STRATA_X_TC3): the F32 path ran it\n");
             }
-            uint16_t* xp = reinterpret_cast<uint16_t*>(sc + wbytes);
-            split3_bf16(x, xp, (size_t) T * n_in, s);
-            cublasHandle_t hb = (cublasHandle_t) blas;
-            bool ok = cublasSetStream(hb, s) == CUBLAS_STATUS_SUCCESS;
-            const float one = 1.0f, zero = 0.0f;
-            for (int p = 2; ok && p >= 0; --p)
-                ok = cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &one, wb, CUDA_R_16BF, n_in, xp + (size_t) p * T * n_in,
-                                  CUDA_R_16BF, n_in, p == 2 ? &zero : &one, y_, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F,
-                                  CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
-            if (ok) return;
-            static std::atomic<int> said{0};
-            if (said.fetch_add(1) == 0) fprintf(stderr, "strata-x: cuBLAS refused a BF16 GEMM (STRATA_X_TC3): the F32 path ran it\n");
+        } else if (tiles && w.type == kDtFP8 && row_wb > 0 && scb >= 64 * row_wb + (size_t) min_tb * tok_xb) {
+            // Case 2: huge FP8 matrix (e.g. engram_kv 6144x25600 = 300 MiB > 192 MiB scratch): tile both tokens Tb and output rows R.
+            size_t max_tb = std::min<size_t>((size_t) T, (scb / 2) / tok_xb);
+            if (max_tb < (size_t) T && max_tb >= 64) max_tb &= ~(size_t) 63;
+            const int Tb = (int) max_tb;
+            const size_t xb_tile = (((size_t) Tb * tok_xb) + 255) & ~(size_t) 255;
+            size_t max_r = std::min<size_t>((size_t) n_out, (scb - xb_tile) / row_wb);
+            if (max_r < (size_t) n_out && max_r >= 64) max_r &= ~(size_t) 63;
+            const int R = (int) max_r;
+            if (Tb > kTmax && R >= 64) {
+                const uint8_t* wq = static_cast<const uint8_t*>(w.d);
+                const uint8_t* ws = static_cast<const uint8_t*>(w.s);
+                uint16_t* xp = reinterpret_cast<uint16_t*>(sc);
+                uint16_t* wb = reinterpret_cast<uint16_t*>(sc + xb_tile);
+                bool ok = cublasSetStream(hb, s) == CUBLAS_STATUS_SUCCESS;
+                for (int t0 = 0; ok && t0 < T; t0 += Tb) {
+                    const int nt = std::min(Tb, T - t0);
+                    split3_bf16(x + (size_t) t0 * n_in, xp, (size_t) nt * n_in, s);
+                    for (int r0 = 0; ok && r0 < n_out; r0 += R) {
+                        const int nr = std::min(R, n_out - r0);
+                        fp8_bf16(wq + (size_t) r0 * n_in, ws + (size_t) r0 * (n_in / 32), wb, (size_t) nr * n_in, s);
+                        for (int p = 2; ok && p >= 0; --p)
+                            ok = cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, nr, nt, n_in, &one, wb, CUDA_R_16BF, n_in,
+                                              xp + (size_t) p * nt * n_in, CUDA_R_16BF, n_in, p == 2 ? &zero : &one,
+                                              y_ + (size_t) t0 * n_out + r0, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F,
+                                              CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
+                    }
+                }
+                if (ok) return;
+                static std::atomic<int> said2{0};
+                if (said2.fetch_add(1) == 0) fprintf(stderr, "strata-x: cuBLAS refused a tiled BF16 GEMM (STRATA_X_TC3): the F32 path ran it\n");
+            }
         }
     }
     if (w.type == kDtFP8) {   // moex (DSV41_PLAN §70): the BF16 path below, step for step, from the FP8 copy of the same values

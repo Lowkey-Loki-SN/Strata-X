@@ -1216,6 +1216,48 @@ bool Engine::Impl::load_dspark_v41(std::string& err) {
             fprintf(stderr, "%s\n", bf16_markov ? " (BF16 Markov head)" : "");
         }
     }
+    // opt-in STRATA_DSV41_DSPARK_VRAM_MIB=N: N MiB of the last GPU for the drafter's most routed experts (Dspark::Vram), taken
+    // here, before the trunk's expert slots are sized from what is left
+    // (only the drafter's captured graphs run them - STRATA_DSV41_DSPARK_GRAPH=1: without it nothing is taken)
+    const bool dsp_graphs = dsv41_dspark_graph_env() && graphs_on;   // (dspark_draft's own test, as far as the load can tell)
+    if (const char* ev = std::getenv("STRATA_DSV41_DSPARK_VRAM_MIB"); ev && std::atoi(ev) > 0 && !dsp_graphs) {
+        fprintf(stderr, "strata-x: STRATA_DSV41_DSPARK_VRAM_MIB: not used (it needs the drafter's graphs: STRATA_DSV41_DSPARK_GRAPH=1, "
+                        "and the decode graphs on)\n");
+    } else if (ev && std::atoi(ev) > 0) {
+        const kc::NativeFmt& f0 = L[(size_t) base].fmt;
+        bool same = true;
+        for (int64_t j = 1; j < nb; ++j)
+            same = same && L[(size_t) (base + j)].fmt.gu_type == f0.gu_type && L[(size_t) (base + j)].fmt.d_type == f0.d_type;
+        const int64_t want = std::min<int64_t>(nb * E, ((int64_t) std::atoi(ev) << 20) / (int64_t) blob);
+        if (want > 0 && same && !f0.mixed_gu() && kn::native_mmvq_grouped_supported(f0.gu_type, (int) n) &&
+            kn::native_mmvq_grouped_supported(f0.d_type, (int) hp.n_ff_exp)) {
+            Dspark::Vram& v = d->vram;
+            set_dev(lg.dev);
+            if (!(v.base = lg.dalloc<uint8_t>((size_t) want * blob, err)) || !(v.d_res = lg.dalloc<int32_t>((size_t) (nb * E), err))) {
+                // (an opt-in that does not fit: said, and the drafter runs as without it - dspark_draft's dv_on needs v.base)
+                if (v.base) lg.dfree(v.base);
+                v = Dspark::Vram{};
+                cudaGetLastError();
+                fprintf(stderr, "strata-x: STRATA_DSV41_DSPARK_VRAM_MIB: not used (%lld MiB do not fit on GPU %d: %s)\n",
+                        (long long) ((want * (int64_t) blob) >> 20), lg.dev, err.c_str());
+                err.clear();
+            } else {
+                v.slots = (int) want;
+                v.res.assign((size_t) (nb * E), -1);
+                v.owner.assign((size_t) want, -1);
+                v.heat.assign((size_t) (nb * E), 0.0f);
+                if (cudaMemcpy(v.d_res, v.res.data(), v.res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fail(err, "the DSpark drafter: its residency table's upload");
+                if (opt.verbose)
+                    fprintf(stderr, "strata-x: DSpark drafter (V4.1): %lld slots (%.0f MiB) on GPU %d for its most routed experts "
+                                    "(STRATA_DSV41_DSPARK_VRAM_MIB)\n",
+                            (long long) want, (double) (want * (int64_t) blob) / 1048576.0, lg.dev);
+            }
+        } else {
+            fprintf(stderr, "strata-x: STRATA_DSV41_DSPARK_VRAM_MIB: not used (under one expert's size, mixed expert types, or no "
+                            "grouped GPU kernel for the drafter's expert type)\n");
+        }
+    }
     // the last stage's buffers: the features of up to max(kTmax, the window) rows; the confidence head's rows
     lg.dsp_rows = (int) std::max<int64_t>(kTmax, hp.n_swa);
     const int64_t ntg = (int64_t) d->tl.size();
@@ -2945,6 +2987,51 @@ void Stage::ahead_predict(int il, int T) {
     store_mapped(reinterpret_cast<const float*>(apred_ids), reinterpret_cast<float*>(dd_pred), (size_t) T * hp.k_of(il + m.ahead_d), s);
 }
 
+namespace {
+/// moex (CAND_KEYS, SEL_LIST): the replacement kernels turned off for the rest of the run once a self-check found them differ
+std::atomic<bool> g_cand_keys_off{false}, g_sel_list_off{false};
+
+/// moex (CAND_KEYS, SEL_LIST): a run's self-checks of an exact replacement kernel (as STRATA_DSV41_SWAP_CACHE checks its first
+/// swaps) - up to four of its calls outside captured graphs: the first, then the first past 64K, 256K and 768K visible rows.
+/// `ref` queues the kernel it replaces on stream s into a buffer of `bytes`, compared with the replacement's output `got` byte
+/// for byte.  Rows that differ are replaced by the kernel's own (the request goes on right), `off` is set so the run keeps the
+/// old kernel from then on, and `what` is logged.  The check's number (1-4) when one ran and matched; 0 when none ran; -1 on
+/// a difference.
+template <typename Ref>
+int dsv41_self_check(std::atomic<int>& done, std::atomic<bool>& off, int64_t n_vis, void* got, size_t bytes, cudaStream_t s, Ref&& ref,
+                     const char* what) {
+    static const int64_t kAt[4] = {0, 65536, 262144, 786432};
+    const int due = done.load(std::memory_order_relaxed);
+    if (due >= 4 || n_vis < kAt[due]) return 0;
+    if (cudaPeekAtLastError() != cudaSuccess) return 0;   // (an error of the layer's own calls is pending: theirs to report)
+    const int idx = done.fetch_add(1, std::memory_order_relaxed);   // (two stages may pass the test together: the count decides)
+    if (idx >= 4) return 0;
+    struct Buf {   // (freed on every way out, a launch's throw included)
+        void* p = nullptr;
+        ~Buf() {
+            if (p) cudaFree(p);
+        }
+    } buf;
+    if (cudaMalloc(&buf.p, bytes) != cudaSuccess) {   // (no room for the check: skipped, and its error not left for the next launch)
+        buf.p = nullptr;
+        cudaGetLastError();
+        return 0;
+    }
+    ref(buf.p);
+    std::vector<uint8_t> a(bytes), b(bytes);
+    const bool copied = cudaStreamSynchronize(s) == cudaSuccess && cudaMemcpy(a.data(), got, bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                        cudaMemcpy(b.data(), buf.p, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (!copied) return 0;   // (the error stays for the next launch's check to report)
+    if (a == b) return idx + 1;
+    off.store(true, std::memory_order_relaxed);
+    // (this call's rows: the old kernel's, on the stage's stream, before its next kernels)
+    if (cudaMemcpyAsync(got, buf.p, bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess)
+        throw std::runtime_error(std::string(what) + " (and its rows could not be replaced)");
+    fprintf(stderr, "strata-x: ERROR: %s - the old kernel's rows were used, and it runs from now on\n", what);
+    return -1;
+}
+}  // namespace
+
 /// DeepSeek-V4.1's attention over T tokens at positions pos0.. (model.py Attention.forward):
 ///   qr = RMS(q_a . x);  q = RoPE(q_b . qr)                         64 heads of 512, RoPE on dims [448, 512), no head norm
 ///   kv = FP8(RoPE(RMS(attn_kv . x)))  -> the raw ring              the one shared K = V row (act_quant of the whole row)
@@ -3067,14 +3154,23 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
         gemv_dt(l.idx_proj, in, dlakv, n, IH, T);
         scale_f32(dlakv, T * IH, 1.0f / std::sqrt((float) (ID * IH)), s);
         probe("idx_w", il, dlakv, IH);
-        if (IH < kIH) {
-            cudaMemsetAsync(diq, 0, (size_t) T * kIH * ID * sizeof(float), s);
-            cudaMemsetAsync(dw, 0, (size_t) T * kIH * sizeof(float), s);
+        // moex (DSV41_PLAN §59 P2), STRATA_DSV41_IDX32=1: the tensor-core scores over V4.1's 32 heads, not the padded 64 (the
+        // zero heads' half of each tile left out; the same bits) — when dsv4_lid_mma_on() holds, read datt and dlakv directly
+        // at stride 32 without zero-filling or 2D-copying into diq / dw
+        static const bool idx32 = std::getenv("STRATA_DSV41_IDX32") && std::getenv("STRATA_DSV41_IDX32")[0] == '1';
+        const int lid_heads = idx32 && IH == 32 ? 32 : kIH;
+        const bool direct32 = lid_heads == 32 && dsv4_lid_mma_on() && !(m.rec && T == 1);
+        const int q_stride = direct32 ? 32 : kIH;
+        if (!direct32) {
+            if (IH < kIH) {
+                cudaMemsetAsync(diq, 0, (size_t) T * kIH * ID * sizeof(float), s);
+                cudaMemsetAsync(dw, 0, (size_t) T * kIH * sizeof(float), s);
+            }
+            cudaMemcpy2DAsync(diq, (size_t) kIH * ID * sizeof(float), datt, (size_t) IH * ID * sizeof(float),
+                              (size_t) IH * ID * sizeof(float), (size_t) T, cudaMemcpyDeviceToDevice, s);
+            cudaMemcpy2DAsync(dw, (size_t) kIH * sizeof(float), dlakv, (size_t) IH * sizeof(float), (size_t) IH * sizeof(float),
+                              (size_t) T, cudaMemcpyDeviceToDevice, s);
         }
-        cudaMemcpy2DAsync(diq, (size_t) kIH * ID * sizeof(float), datt, (size_t) IH * ID * sizeof(float),
-                          (size_t) IH * ID * sizeof(float), (size_t) T, cudaMemcpyDeviceToDevice, s);
-        cudaMemcpy2DAsync(dw, (size_t) kIH * sizeof(float), dlakv, (size_t) IH * sizeof(float), (size_t) IH * sizeof(float),
-                          (size_t) T, cudaMemcpyDeviceToDevice, s);
         // the scores, the candidates and the top-k list in blocks of kDsv41ScoreRows rows (the score buffer's rows; a decode
         // window is one block): every kernel computes a row on its own, so the blocks give the bits one launch would
         if (gpos && T > kDsv41ScoreRows)   // a graph's positions come from the device: its window must be one block
@@ -3082,28 +3178,77 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
         // moex (DSV41_PLAN §56 C), STRATA_DSV41_CAND_ONLY=1: after cand_src, the candidates' rows only (their scores the same
         // bits; the mask below sets the others to -inf as it does after a full scan, so the top-k is the same)
         const bool cand_only = dclist && hp.cand_src >= 0 && il > hp.cand_src && hp.cand_bsize > 0 && 64 % hp.cand_bsize == 0;
-        // moex (DSV41_PLAN §59 P2), STRATA_DSV41_IDX32=1: the tensor-core scores over V4.1's 32 heads, not the padded 64 (the
-        // zero heads' half of each tile left out; the same bits)
-        static const bool idx32 = std::getenv("STRATA_DSV41_IDX32") && std::getenv("STRATA_DSV41_IDX32")[0] == '1';
-        const int lid_heads = idx32 && IH == 32 ? 32 : kIH;
         for (int b0 = 0; b0 < T; b0 += kDsv41ScoreRows) {
             const int bt = std::min(kDsv41ScoreRows, T - b0);
-            const float* biq = diq + (size_t) b0 * kIH * ID;
-            const float* bw = dw + (size_t) b0 * kIH;
+            const float* biq = (direct32 ? datt : diq) + (size_t) b0 * q_stride * ID;
+            const float* bw = (direct32 ? dlakv : dw) + (size_t) b0 * q_stride;
             uint8_t* bcand = cand ? cand + (size_t) b0 * cbytes : nullptr;
             const int64_t bp = pos0 + b0;
             bool scored = false;
             if (cand_only) {
                 dsv41_cand_list(bcand, cbytes, srows, ratio, hp.cand_bsize, dclist, dccount, hp.cand_blocks, bp, bt, s, gpos);
                 scored = dsv4_lid_scores_mma(biq, src->lcache, bw, dscore, srows, bp, bt, s, gpos, ratio, kv_pack(), dclist, dccount,
-                                             hp.cand_blocks, hp.cand_bsize, lid_heads);
+                                             hp.cand_blocks, hp.cand_bsize, lid_heads, q_stride);
             }
+            // moex (SEL_LIST): the candidates' rows scored alone - their top-k from those rows alone (no mask, no pass over
+            // every visible row): the same rows in the same order.  A recorder's run keeps the mask: dump_selection records the
+            // scores, and the other rows of the buffer hold earlier layers' values
+            const bool listed = scored && dsv41_sel_list() && !m.rec && !g_sel_list_off.load(std::memory_order_relaxed);
             if (!scored && !dsv4_lid_scores_mma(biq, src->lcache, bw, dscore, srows, bp, bt, s, gpos, ratio, kv_pack(), nullptr,
-                                                nullptr, 0, 0, lid_heads))
+                                                nullptr, 0, 0, lid_heads, q_stride)) {
+                if (direct32)   // (the SIMT scorer reads the padded 64-head rows, which direct32 did not fill)
+                    throw std::runtime_error("dsv41: the indexer's rows at stride 32 need the tensor-core scorer (STRATA_DSV41_IDX32)");
                 dsv4_lid_scores(biq, src->lcache, bw, dscore, srows, bp, bt, s, gpos, ratio, kv_pack());
-            if (il == hp.cand_src) dsv41_candidates(dscore, srows, ratio, hp.cand_blocks, hp.cand_bsize, bcand, cbytes, bp, bt, s, gpos);
-            else if (hp.cand_src >= 0 && il > hp.cand_src) dsv41_cand_mask(dscore, srows, ratio, bcand, cbytes, hp.cand_bsize, bp, bt, s, gpos);
-            dsv4_lid_select(dscore, srows, (int) hp.idx_topk, sel + (size_t) b0 * hp.idx_topk, nullptr, bp, bt, s, gpos, ratio);
+            }
+            if (il == hp.cand_src) {   // (dckeys: the blocks' keys once, then the selection - the same bits; none: the one kernel)
+                uint32_t* keys = g_cand_keys_off.load(std::memory_order_relaxed) ? nullptr : dckeys;
+                dsv41_candidates(dscore, srows, ratio, hp.cand_blocks, hp.cand_bsize, bcand, cbytes, bp, bt, s, gpos, keys);
+                // (the selections past the fast path, outside a captured graph, against the one kernel's rows: dsv41_self_check)
+                static std::atomic<int> cand_checks{0};
+                const int64_t n_vis = std::min<int64_t>((bp + bt) / ratio, srows);
+                const int ck = keys && !gpos && (n_vis + hp.cand_bsize - 1) / hp.cand_bsize > hp.cand_blocks
+                                   ? dsv41_self_check(
+                                         cand_checks, g_cand_keys_off, n_vis, bcand, (size_t) bt * cbytes, s,
+                                         [&](void* ref) {
+                                             dsv41_candidates(dscore, srows, ratio, hp.cand_blocks, hp.cand_bsize, static_cast<uint8_t*>(ref),
+                                                              cbytes, bp, bt, s, nullptr);
+                                         },
+                                         "dsv41: the candidates from the blocks' keys differ from the one kernel's (STRATA_DSV41_CAND_KEYS=0 "
+                                         "runs the one kernel from the start)")
+                                   : 0;
+                if (ck < 0) m.dsv41_fast_off.store(true, std::memory_order_relaxed);   // (the decode graphs hold the keys' path)
+                else if (ck > 0 && m.opt.verbose)
+                    fprintf(stderr, "strata-x: the candidates from the blocks' keys (%d rows, %lld visible): the one kernel's rows, "
+                                    "bit for bit (STRATA_DSV41_CAND_KEYS, check %d of 4)\n", bt, (long long) n_vis, ck);
+            }
+            else if (hp.cand_src >= 0 && il > hp.cand_src && !listed)
+                dsv41_cand_mask(dscore, srows, ratio, bcand, cbytes, hp.cand_bsize, bp, bt, s, gpos);
+            if (listed) {
+                int32_t* bsel = sel + (size_t) b0 * hp.idx_topk;
+                dsv4_lid_select_list(dscore, srows, (int) hp.idx_topk, bsel, dclist, dccount, hp.cand_blocks, hp.cand_bsize, bcand, cbytes,
+                                     bp, bt, s, gpos, ratio);
+                // (the list selections outside a captured graph against the mask and the select over every row: dsv41_self_check)
+                static std::atomic<int> sel_checks{0};
+                const int64_t n_vis = std::min<int64_t>((bp + bt) / ratio, srows);
+                const int ck = !gpos && n_vis > hp.idx_topk
+                                   ? dsv41_self_check(
+                                         sel_checks, g_sel_list_off, n_vis, bsel, (size_t) bt * hp.idx_topk * sizeof(int32_t), s,
+                                         [&](void* ref) {
+                                             dsv41_cand_mask(dscore, srows, ratio, bcand, cbytes, hp.cand_bsize, bp, bt, s, nullptr);
+                                             dsv4_lid_select(dscore, srows, (int) hp.idx_topk, static_cast<int32_t*>(ref), nullptr, bp, bt, s,
+                                                             nullptr, ratio);
+                                         },
+                                         "dsv41: the top-k from the candidates' rows differs from the select over every row "
+                                         "(STRATA_DSV41_SEL_LIST=0 runs that one from the start)")
+                                   : 0;
+                if (ck < 0) m.dsv41_fast_off.store(true, std::memory_order_relaxed);   // (the decode graphs hold the list's path)
+                else if (ck > 0 && m.opt.verbose)
+                    fprintf(stderr, "strata-x: the top-k from the candidates' rows (layer %lld, %d rows, %lld visible): the select over "
+                                    "every row's, row for row (STRATA_DSV41_SEL_LIST, check %d of 4)\n",
+                            (long long) il, bt, (long long) n_vis, ck);
+            } else {
+                dsv4_lid_select(dscore, srows, (int) hp.idx_topk, sel + (size_t) b0 * hp.idx_topk, nullptr, bp, bt, s, gpos, ratio);
+            }
         }
         probe_i32("idx_sel", il, sel, hp.idx_topk);
         if (m.rec && T == 1) dump_selection(il, ratio, src->lcache, srows, cand, cbytes, pos0);

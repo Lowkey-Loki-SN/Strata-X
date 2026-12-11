@@ -305,6 +305,135 @@ __global__ void __launch_bounds__(kCandThreads) candidates_kernel(const float* _
     }
 }
 
+constexpr int kCandKeyThreads = 256;
+constexpr int kCandPickThreads = 1024;
+
+/// Block (x, t): token t's block keys, as candidates_kernel's bkey gives them (a block's rows read in the same order, the
+/// newest block pinned), one block of rows a thread at a time over the whole grid.  Nothing where every block is kept: the
+/// selection's fast path does not read them.
+__global__ void __launch_bounds__(kCandKeyThreads) cand_keys_kernel(const float* __restrict__ score, int max_rows, int ratio, int keep,
+                                                                   int bsize, uint32_t* __restrict__ keys, int key_stride,
+                                                                   int64_t pos0_arg, const int64_t* __restrict__ pos_ptr) {
+    const int t = blockIdx.y;
+    const int64_t p = pos_of(pos_ptr, pos0_arg) + t;
+    const int n_vis = (int) min((p + 1) / ratio, (int64_t) max_rows);
+    const int nblk = (n_vis + bsize - 1) / bsize, last = n_vis > 0 ? (n_vis - 1) / bsize : -1;
+    if (nblk <= keep) return;
+    const float* sc = score + (size_t) t * max_rows;
+    uint32_t* k = keys + (size_t) t * key_stride;
+    for (int b = blockIdx.x * blockDim.x + threadIdx.x; b < nblk; b += gridDim.x * blockDim.x) {
+        uint32_t v = 0xFFFFFFFFu;
+        if (b != last) {
+            float m = -INFINITY;
+            const int j1 = min(n_vis, (b + 1) * bsize);
+            for (int j = b * bsize; j < j1; ++j) m = fmaxf(m, sc[j]);
+            v = okey(m);
+        }
+        k[b] = v;
+    }
+}
+
+/// Block t: candidates_kernel's selection over token t's keys from cand_keys_kernel - the same threshold (the keep-th largest
+/// key), the same blocks above it, the same ties (the lower blocks first).  The threshold by its digits, four bits a pass from
+/// the top: each thread counts its keys that share the digits found so far by their next digit, and the digit at which the
+/// count from the top reaches the rank is the threshold's - eight passes over the keys where the binary search takes 32.  A
+/// thread's blocks are a run of whole bytes of the row of bits, so its keys are read in order and no two threads write one byte.
+__global__ void __launch_bounds__(kCandPickThreads) cand_pick_kernel(const uint32_t* __restrict__ keys, int key_stride, int max_rows,
+                                                                    int ratio, int keep, int bsize, uint8_t* __restrict__ cand,
+                                                                    int cand_bytes, int64_t pos0_arg,
+                                                                    const int64_t* __restrict__ pos_ptr) {
+    __shared__ uint32_t s_hist[8 * 16];   // a pass's counts by digit, a row a pass
+    __shared__ int s_low;
+    const int t = blockIdx.x;
+    const int64_t p = pos_of(pos_ptr, pos0_arg) + t;
+    const int n_vis = (int) min((p + 1) / ratio, (int64_t) max_rows);
+    const int nblk = (n_vis + bsize - 1) / bsize;
+    uint8_t* c = cand + (size_t) t * cand_bytes;
+    if (nblk <= keep) {   // (candidates_kernel's fast path)
+        for (int i = threadIdx.x; i < cand_bytes; i += blockDim.x) {
+            const int lo = i * 8;
+            c[i] = lo + 8 <= nblk ? 0xFF : lo >= nblk ? 0 : (uint8_t) ((1u << (nblk - lo)) - 1u);
+        }
+        return;
+    }
+    const uint32_t* k = keys + (size_t) t * key_stride;
+    const int nbytes = min((nblk + 7) / 8, cand_bytes);
+    const int per = (nbytes + (int) blockDim.x - 1) / (int) blockDim.x;
+    const int y0 = min(nbytes, (int) threadIdx.x * per), y1 = min(nbytes, y0 + per);
+    const int b0 = y0 * 8, b1 = min(nblk, y1 * 8);
+    if (threadIdx.x < 8 * 16) s_hist[threadIdx.x] = 0;
+    if (threadIdx.x == 0) s_low = INT_MAX;
+    __syncthreads();
+    uint32_t prefix = 0;                // the threshold's digits so far
+    uint32_t want = (uint32_t) keep;    // its rank, from the top, among the keys that share them (>= 1: nblk > keep)
+    for (int pass = 0; pass < 8; ++pass) {
+        const int shift = 28 - 4 * pass;
+        const uint32_t hi_mask = pass == 0 ? 0u : 0xFFFFFFFFu << (shift + 4);
+        uint32_t* hist = s_hist + pass * 16;
+        for (int bb = b0; bb < b1; bb += 32768) {   // 16 counts of 16 bits in four words: added up before any can overflow
+            uint64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+            const int be = min(b1, bb + 32768);
+            for (int b = bb; b < be; ++b) {
+                const uint32_t key = k[b];
+                if ((key & hi_mask) != prefix) continue;
+                const uint32_t d = (key >> shift) & 15u;
+                const uint64_t inc = 1ull << ((d & 3u) * 16);
+                const uint32_t w = d >> 2;
+                c0 += w == 0 ? inc : 0ull;
+                c1 += w == 1 ? inc : 0ull;
+                c2 += w == 2 ? inc : 0ull;
+                c3 += w == 3 ? inc : 0ull;
+            }
+            for (int d = 0; d < 16; ++d) {
+                const uint64_t word = (d >> 2) == 0 ? c0 : (d >> 2) == 1 ? c1 : (d >> 2) == 2 ? c2 : c3;
+                const uint32_t v = (uint32_t) ((word >> ((d & 3) * 16)) & 0xFFFFull);
+                if (v) atomicAdd(&hist[d], v);
+            }
+        }
+        __syncthreads();
+        uint32_t acc = 0;   // the keys above the threshold's digit: every thread reads the same counts
+        int digit = 0;
+        for (int d = 15; d > 0; --d) {
+            const uint32_t h = hist[d];
+            if (acc + h >= want) {
+                digit = d;
+                break;
+            }
+            acc += h;
+        }
+        want -= acc;
+        prefix |= (uint32_t) digit << shift;
+    }
+    const uint32_t thr = prefix;
+    const int need = (int) want;   // >= 1: the ties at the threshold that are kept, lower blocks first
+    int first_tie = INT_MAX;       // this thread's lowest block at the threshold
+    for (int i = y0; i < y1; ++i) {
+        uint32_t byte = 0;
+        for (int q = 0; q < 8; ++q) {
+            const int b = i * 8 + q;
+            if (b >= nblk) break;
+            const uint32_t key = k[b];
+            if (key > thr) byte |= 1u << q;
+            else if (key == thr && first_tie == INT_MAX) first_tie = b;
+        }
+        c[i] = (uint8_t) byte;
+    }
+    for (int i = nbytes + (int) threadIdx.x; i < cand_bytes; i += blockDim.x) c[i] = 0;   // past the visible blocks
+    if (first_tie != INT_MAX) atomicMin(&s_low, first_tie);
+    __syncthreads();
+    if (threadIdx.x != 0 || s_low == INT_MAX) return;
+    if (need == 1) {   // one tie - distinct block maxima, the usual case: the lowest block at the threshold
+        c[s_low >> 3] |= (uint8_t) (1u << (s_low & 7));
+    } else {           // several: the lower blocks first, from the lowest
+        int left = need;
+        for (int b = s_low; b < nblk && left > 0; ++b)
+            if (k[b] == thr) {
+                c[b >> 3] |= (uint8_t) (1u << (b & 7));
+                --left;
+            }
+    }
+}
+
 __global__ void cand_mask_kernel(float* __restrict__ score, int max_rows, int ratio, const uint8_t* __restrict__ cand,
                                  int cand_bytes, int bsize, int64_t pos0_arg, const int64_t* __restrict__ pos_ptr) {
     const int t = blockIdx.y;
@@ -514,10 +643,20 @@ void dsv41_store_rows(int ratio, const float* rows, uint16_t* cache, int width, 
 }
 
 void dsv41_candidates(const float* score, int max_rows, int ratio, int keep, int bsize, uint8_t* cand, int cand_bytes,
-                      int64_t pos0, int T, void* stream, const int64_t* pos_dev) {
+                      int64_t pos0, int T, void* stream, const int64_t* pos_dev, uint32_t* keys) {
     if (ratio <= 0 || keep <= 0 || bsize <= 0) throw std::runtime_error("dsv41_candidates: positive ratio, keep, bsize");
     if (cand_bytes < dsv41_cand_bytes(max_rows, bsize)) throw std::runtime_error("dsv41_candidates: rows of candidate bits too short");
     if (T <= 0) return;
+    if (keys) {   // the blocks' keys once, then the selection over them: the same bits
+        const int stride = dsv41_cand_key_stride(max_rows, bsize);
+        const int gx = std::min(blocks_of(stride, kCandKeyThreads), 64);
+        cand_keys_kernel<<<dim3(gx, T), kCandKeyThreads, 0, st(stream)>>>(score, max_rows, ratio, keep, bsize, keys, stride, pos0, pos_dev);
+        check_launch("dsv41_candidates (keys)");
+        cand_pick_kernel<<<T, kCandPickThreads, 0, st(stream)>>>(keys, stride, max_rows, ratio, keep, bsize, cand, cand_bytes, pos0,
+                                                                pos_dev);
+        check_launch("dsv41_candidates (pick)");
+        return;
+    }
     candidates_kernel<<<T, kCandThreads, 0, st(stream)>>>(score, max_rows, ratio, keep, bsize, cand, cand_bytes, pos0, pos_dev);
     check_launch("dsv41_candidates");
 }

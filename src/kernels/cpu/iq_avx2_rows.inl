@@ -259,13 +259,105 @@ STRATA_ALWAYS_INLINE void row_dot64_zmm_pair(const uint8_t* rowA, const uint8_t*
         resB[t] = hsum8(accfB[t]);
     }
 }
+
+// Fmt64One's block decode in row_dot64_zmm's and row_dot64_zmm_pair's loops (IQ2_XXS and IQ3_XXS; called for one token):
+// the same integer sums and the same float tail, so the same bits.
+template <int TY, int NT, int J, typename PrepT> STRATA_ROWS_FN
+STRATA_ALWAYS_INLINE void zmm_prep_step(const uint8_t* blk, const PrepT& prep, const block_q8_K* const* y, int i,
+                                        __m512i zero, __m512i (&acci)[NT]) {
+    __m512i g, sc;
+    __mmask64 km;
+    Fmt64One<TY>::template decode<J>(blk, prep, g, km, sc);
+    for (int t = 0; t < NT; ++t) {
+        const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * J));
+        const __m512i p16 = _mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(yv, km, zero, yv));
+        acci[t] = _mm512_add_epi32(acci[t], _mm512_madd_epi16(p16, sc));
+    }
+}
+
+template <int TY, int NT, int J, typename PrepT> STRATA_ROWS_FN
+STRATA_ALWAYS_INLINE void zmm_prep_step_pair(const uint8_t* blkA, const PrepT& prepA, const uint8_t* blkB, const PrepT& prepB,
+                                             const block_q8_K* const* y, int i, __m512i zero, __m512i (&accA)[NT],
+                                             __m512i (&accB)[NT]) {
+    __m512i gA, scA, gB, scB;
+    __mmask64 kmA, kmB;
+    Fmt64One<TY>::template decode<J>(blkA, prepA, gA, kmA, scA);
+    Fmt64One<TY>::template decode<J>(blkB, prepB, gB, kmB, scB);
+    for (int t = 0; t < NT; ++t) {
+        const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * J));
+        const __m512i pA = _mm512_maddubs_epi16(gA, _mm512_mask_sub_epi8(yv, kmA, zero, yv));
+        const __m512i pB = _mm512_maddubs_epi16(gB, _mm512_mask_sub_epi8(yv, kmB, zero, yv));
+        accA[t] = _mm512_add_epi32(accA[t], _mm512_madd_epi16(pA, scA));
+        accB[t] = _mm512_add_epi32(accB[t], _mm512_madd_epi16(pB, scB));
+    }
+}
+
+template <int TY, int NT> STRATA_ROWS_FN
+STRATA_ALWAYS_INLINE void row_dot64_zmm_prep(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res, int pf) {
+    const __m512i zero = _mm512_setzero_si512();
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * Fmt64<TY>::bytes;
+        if (pf > 0) rows_ahead(blk, pf);
+        const auto prep = Fmt64One<TY>::prep(blk);
+        __m512i acci[NT];
+        for (int t = 0; t < NT; ++t) acci[t] = _mm512_setzero_si512();
+        zmm_prep_step<TY, NT, 0>(blk, prep, y, i, zero, acci);
+        zmm_prep_step<TY, NT, 1>(blk, prep, y, i, zero, acci);
+        zmm_prep_step<TY, NT, 2>(blk, prep, y, i, zero, acci);
+        zmm_prep_step<TY, NT, 3>(blk, prep, y, i, zero, acci);
+        const float dx = h2f(u16(blk)) * Fmt64<TY>::K;
+        for (int t = 0; t < NT; ++t) {
+            const __m256i sum8 = _mm256_add_epi32(_mm512_castsi512_si256(acci[t]), _mm512_extracti64x4_epi64(acci[t], 1));
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sum8), accf[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+}
+
+template <int TY, int NT> STRATA_ROWS_FN
+STRATA_ALWAYS_INLINE void row_dot64_zmm_pair_prep(const uint8_t* rowA, const uint8_t* rowB, int nblocks,
+                                                  const block_q8_K* const* y, float* resA, float* resB, int pf) {
+    const __m512i zero = _mm512_setzero_si512();
+    __m256 accfA[NT], accfB[NT];
+    for (int t = 0; t < NT; ++t) accfA[t] = accfB[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blkA = rowA + (size_t) i * Fmt64<TY>::bytes;
+        const uint8_t* blkB = rowB + (size_t) i * Fmt64<TY>::bytes;
+        if (pf > 0) { rows_ahead(blkA, pf); rows_ahead(blkB, pf); }
+        const auto prepA = Fmt64One<TY>::prep(blkA);
+        const auto prepB = Fmt64One<TY>::prep(blkB);
+        __m512i accA[NT], accB[NT];
+        for (int t = 0; t < NT; ++t) accA[t] = accB[t] = _mm512_setzero_si512();
+        zmm_prep_step_pair<TY, NT, 0>(blkA, prepA, blkB, prepB, y, i, zero, accA, accB);
+        zmm_prep_step_pair<TY, NT, 1>(blkA, prepA, blkB, prepB, y, i, zero, accA, accB);
+        zmm_prep_step_pair<TY, NT, 2>(blkA, prepA, blkB, prepB, y, i, zero, accA, accB);
+        zmm_prep_step_pair<TY, NT, 3>(blkA, prepA, blkB, prepB, y, i, zero, accA, accB);
+        const float dxA = h2f(u16(blkA)) * Fmt64<TY>::K;
+        const float dxB = h2f(u16(blkB)) * Fmt64<TY>::K;
+        for (int t = 0; t < NT; ++t) {
+            const __m256i sA = _mm256_add_epi32(_mm512_castsi512_si256(accA[t]), _mm512_extracti64x4_epi64(accA[t], 1));
+            const __m256i sB = _mm256_add_epi32(_mm512_castsi512_si256(accB[t]), _mm512_extracti64x4_epi64(accB[t], 1));
+            accfA[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxA * y[t][i].d), _mm256_cvtepi32_ps(sA), accfA[t]);
+            accfB[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxB * y[t][i].d), _mm256_cvtepi32_ps(sB), accfB[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        resA[t] = hsum8(accfA[t]);
+        resB[t] = hsum8(accfB[t]);
+    }
+}
 #endif
 
 template <int TY, int NT> STRATA_ROWS_FN
 inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
 #if STRATA_ROWS_ZMM
     if constexpr (Fmt64<TY % 100>::ok512) {
-        row_dot64_zmm<TY % 100, NT>(row, nblocks, y, res, prefetch_distance());
+        if constexpr (NT == 1 && Fmt64One<TY % 100>::ok)
+            row_dot64_zmm_prep<TY % 100, 1>(row, nblocks, y, res, prefetch_distance());
+        else
+            row_dot64_zmm<TY % 100, NT>(row, nblocks, y, res, prefetch_distance());
         return;
     }
 #endif
@@ -298,7 +390,9 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
             for (int k = 0; k < nr; ++k) {
                 const uint8_t* rg = blob + (size_t) (r0c + k) * gu_row;
                 const uint8_t* ru = blob + up_off + (size_t) (r0c + k) * gu_row;
-                if constexpr (NT <= Fmt64<TY % 100>::pair_max_nt)
+                if constexpr (NT == 1 && Fmt64One<TY % 100>::ok)
+                    row_dot64_zmm_pair_prep<TY % 100, 1>(rg, ru, nb, y, gbuf[k], ubuf[k], pf);
+                else if constexpr (NT <= Fmt64<TY % 100>::pair_max_nt)
                     row_dot64_zmm_pair<TY % 100, NT>(rg, ru, nb, y, gbuf[k], ubuf[k], pf);
                 else {
                     row_dot64_zmm<TY % 100, NT>(rg, nb, y, gbuf[k], pf);
@@ -353,6 +447,19 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
 #if STRATA_ROWS_ZMM
     if constexpr (Fmt64<TY % 100>::ok512) {
         const int pf = prefetch_distance();
+        if constexpr (NT == 1 && Fmt64One<TY % 100>::ok) {
+            float res1[1];
+            for (; r + 1 < r1; r += 2) {
+                row_dot64_zmm_pair_prep<TY % 100, 1>(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes, nb, y, res, res1, pf);
+                out[0][r] = res[0];
+                out[0][r + 1] = res1[0];
+            }
+            for (; r < r1; ++r) {
+                row_dot64_zmm_prep<TY % 100, 1>(w + (size_t) r * row_bytes, nb, y, res, pf);
+                out[0][r] = res[0];
+            }
+            return;
+        }
         if constexpr (NT <= Fmt64<TY % 100>::pair_max_nt) {
             float res1[NT];
             for (; r + 1 < r1; r += 2) {

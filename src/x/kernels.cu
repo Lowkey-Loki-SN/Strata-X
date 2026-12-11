@@ -1987,8 +1987,64 @@ __global__ void __launch_bounds__(256) gemv_bf16_wn_c10_kernel(const uint16_t* _
     }
 }
 
+#if !defined(__HIPCC__)
+/// Pure IEEE-754 FP32 multi-row BF16 warp GEMV (1 accumulator per (row, col), uint4 8xBF16 loads, R rows per warp,
+/// opt-in under STRATA_DSV41_SPEC_OPT=1 + STRATA_X_FP8_MMA=3 for tall matrices such as the split LM head).
+template <int R, int TT>
+__global__ void __launch_bounds__(256) gemv_bf16_fast_f32_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x,
+                                                                 float* __restrict__ y, int n_in, int n_out) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r0 = (int) blockIdx.x * (8 * R) + warp * R;
+    if (r0 >= n_out) return;
+    const uint16_t* wr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = (r0 + r < n_out) ? (r0 + r) : (n_out - 1);
+        wr[r] = W + (size_t) row * n_in;
+    }
+    float acc[R][TT];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) acc[r][t] = 0.0f;
+    for (int i0 = 8 * lane; i0 < n_in; i0 += 256) {
+        uint4 p[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) p[r] = __ldg(reinterpret_cast<const uint4*>(wr[r] + i0));
+        float wv[R][8];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            wv[r][0] = __uint_as_float((p[r].x & 0xffffu) << 16); wv[r][1] = __uint_as_float(p[r].x & 0xffff0000u);
+            wv[r][2] = __uint_as_float((p[r].y & 0xffffu) << 16); wv[r][3] = __uint_as_float(p[r].y & 0xffff0000u);
+            wv[r][4] = __uint_as_float((p[r].z & 0xffffu) << 16); wv[r][5] = __uint_as_float(p[r].z & 0xffff0000u);
+            wv[r][6] = __uint_as_float((p[r].w & 0xffffu) << 16); wv[r][7] = __uint_as_float(p[r].w & 0xffff0000u);
+        }
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            const float4 xa = __ldg(reinterpret_cast<const float4*>(x + (size_t) t * n_in + i0));
+            const float4 xb = __ldg(reinterpret_cast<const float4*>(x + (size_t) t * n_in + i0 + 4));
+            const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[r][t] += wv[r][j] * xv[j];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r0 + r >= n_out) break;
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            const float sum = warp_sum(acc[r][t]);
+            if (lane == 0) y[(size_t) t * n_out + r0 + r] = sum;
+        }
+    }
+}
+#endif  // !__HIPCC__
+
 /// Opt-in (STRATA_DSV41_SPEC_OPT=1): warp-per-row 128-bit uint4 BF16 multi-column GEMV (same butterfly reduction order
-/// as gemv_fp8_warp_t_kernel, bit-exact with gemv_bf16_w_kernel) for tall matrices (split LM head) at T=4..5.
+/// as gemv_fp8_warp_t_kernel, bit-exact with gemv_bf16_w_kernel) for tall matrices (split LM head) at T=1..8.
 template <int TT>
 __global__ void __launch_bounds__(256) gemv_bf16_warp_t_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x,
                                                                float* __restrict__ y, int n_in, int n_out) {
@@ -2462,6 +2518,7 @@ static bool fp8_warp_on() {   // STRATA_X_FP8_WARP=0: the row kernels for every 
 /// Opt-in SM 8.0+ Tensor-Core MMA FP8 GEMV for multi-token verify windows (T = 2..8):
 ///   STRATA_X_FP8_MMA=1 -> TF32 m16n8k8 (exact E4M3 weights, 10-bit mantissa activations, full FP32 exponent, FP32 acc)
 ///   STRATA_X_FP8_MMA=2 -> BF16 m16n8k16 (exact E4M3 weights, 7-bit mantissa activations, full FP32 exponent, FP32 acc)
+///   (STRATA_X_FP8_MMA=3 -> no tensor cores: gemv_fp8_fast_f32_kernel below, FP32 activations, products and sums)
 #if !defined(__HIPCC__)
 __device__ __forceinline__ uint32_t fp8_cvt_tf32(float v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -2743,6 +2800,82 @@ gemv_fp8_mma_bf16_kernel(const uint8_t* __restrict__ W, const uint8_t* __restric
 #else
     __trap();
 #endif
+}
+/// Pure IEEE-754 FP32 multi-row FP8 warp GEMV for multi-token verify windows (T = 2..8):
+/// exact E4M3 weights, exact FP32 activations (zero TF32/BF16 truncation), 1 accumulator per (row, col), R rows per warp.
+template <int R, int TT>
+__global__ void __launch_bounds__(256)
+gemv_fp8_fast_f32_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+                         const float* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
+    if (gridDim.y > 1) {
+        const size_t h = blockIdx.y;
+        W += h * (size_t) n_out * n_in;
+        S += h * ((size_t) n_out * n_in >> 5);
+        x += h * (size_t) TT * n_in;
+        y += h * (size_t) TT * n_out;
+    }
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r0 = (int) blockIdx.x * (8 * R) + warp * R;
+    if (r0 >= n_out) return;
+    const uint8_t* wr[R];
+    const uint8_t* sr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = (r0 + r < n_out) ? (r0 + r) : (n_out - 1);
+        wr[r] = W + (size_t) row * n_in;
+        sr[r] = S + (size_t) row * (n_in >> 5);
+    }
+    float acc[R][TT];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) acc[r][t] = 0.0f;
+    for (int i0 = 8 * lane; i0 < n_in; i0 += 256) {
+        uint2 qq[R];
+        uint32_t sb[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            qq[r] = __ldg(reinterpret_cast<const uint2*>(wr[r] + i0));
+            sb[r] = __ldg(sr[r] + (i0 >> 5));
+        }
+        float wv[R][8];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint32_t sa = ((sb[r] & kFp8ScaleMask) - 7u) << 23;
+            if (__builtin_expect((sb[r] & 0x80u) != 0u, 0)) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    wv[r][j] = e4m3_sa_inline(((j < 4 ? qq[r].x : qq[r].y) >> (8 * (j & 3))) & 0xFFu, sa);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t q = ((j < 4 ? qq[r].x : qq[r].y) >> (8 * (j & 3))) & 0xFFu;
+                    wv[r][j] = __uint_as_float(q * 0x100000u + sa + (q & 0x80u) * 0xF00000u);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            const float* xt = x + (size_t) t * n_in + i0;
+            const float4 xa = __ldg(reinterpret_cast<const float4*>(xt));
+            const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + 4));
+            const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[r][t] += wv[r][j] * xv[j];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r0 + r >= n_out) break;
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            const float sum = warp_sum(acc[r][t]);
+            if (lane == 0) y[(size_t) t * n_out + r0 + r] = sum;
+        }
+    }
 }
 #endif  // !__HIPCC__
 
@@ -3822,13 +3955,52 @@ bool gemv_pair_w(const void* Wa, const uint8_t* Sa, bool a_fp8, float* ya, int n
     return true;
 }
 
+static int fp8_mma_mode();
+
 void gemv_bf16_w(const uint16_t* W, const float* x, float* y, int n_in, int n_out, int T, void* stream) {
     if (T < 1) throw std::runtime_error("gemv_bf16_w: T >= 1");
     static const int pre_env = [] {   // gemv_f32_w's choice, made the same way (set, it wins over an engine's default)
         const char* e = std::getenv("STRATA_DSV41_PRELOAD");
         return e && *e ? (e[0] == '1' ? 1 : 0) : -1;
     }();
+    static const bool spec_opt = [] {
+        const char* e = std::getenv("STRATA_SSD_SPEC_OPT");
+        if (!e || !e[0]) e = std::getenv("STRATA_DSV41_SPEC_OPT");
+        return e && e[0] == '1';
+    }();
     const bool pre = pre_env >= 0 ? pre_env == 1 : g_bf16_pre == 1;
+    if (pre && spec_opt && T >= 1 && T <= 8 && n_in <= 256 * 20 && n_out >= 4096) {
+        const bool aligned = (n_in & 255) == 0 && ((reinterpret_cast<uintptr_t>(W) & 15u) == 0) &&
+                             ((reinterpret_cast<uintptr_t>(x) & 15u) == 0);
+        if (aligned) {
+#if !defined(__HIPCC__)
+            if (fp8_mma_mode() == 3) {   // (the FP32 multi-row kernels, as fp8_mma_launch's mode 3)
+                if (T == 1) {
+                    gemv_bf16_fast_f32_kernel<2, 1><<<(n_out + 15) / 16, 256, 0, st(stream)>>>(W, x, y, n_in, n_out);
+                } else {
+                    const unsigned nb = (unsigned) ((n_out + 31) / 32);
+                    switch (T) {
+#define STRATA_BF16_FASTR4(NC) case NC: gemv_bf16_fast_f32_kernel<4, NC><<<nb, 256, 0, st(stream)>>>(W, x, y, n_in, n_out); break;
+                        STRATA_BF16_FASTR4(2) STRATA_BF16_FASTR4(3) STRATA_BF16_FASTR4(4) STRATA_BF16_FASTR4(5)
+                        STRATA_BF16_FASTR4(6) STRATA_BF16_FASTR4(7) STRATA_BF16_FASTR4(8)
+#undef STRATA_BF16_FASTR4
+                    }
+                }
+                check_launch("gemv_bf16_w (fast_f32)");
+                return;
+            }
+#endif
+            const unsigned nb = (unsigned) ((n_out + 7) / 8);
+            switch (T) {
+#define STRATA_BF16_EXACT_T(NC) case NC: gemv_bf16_warp_t_kernel<NC><<<nb, 256, 0, st(stream)>>>(W, x, y, n_in, n_out); break;
+                STRATA_BF16_EXACT_T(1) STRATA_BF16_EXACT_T(2) STRATA_BF16_EXACT_T(3) STRATA_BF16_EXACT_T(4)
+                STRATA_BF16_EXACT_T(5) STRATA_BF16_EXACT_T(6) STRATA_BF16_EXACT_T(7) STRATA_BF16_EXACT_T(8)
+#undef STRATA_BF16_EXACT_T
+            }
+            check_launch("gemv_bf16_w (warp_t)");
+            return;
+        }
+    }
     if (pre && T == 1 && n_in <= 256 * 20) {
         if (n_in <= 256 * 4) gemv_bf16_w1_pre_kernel<4><<<n_out, 256, 0, st(stream)>>>(W, x, y, n_in);
         else gemv_bf16_w1_pre_kernel<20><<<n_out, 256, 0, st(stream)>>>(W, x, y, n_in);
@@ -3849,19 +4021,18 @@ void gemv_bf16_w(const uint16_t* W, const float* x, float* y, int n_in, int n_ou
         check_launch("gemv_bf16_w (preload, columns)");
         return;
     }
-    static const bool spec_opt = [] {
-        const char* e = std::getenv("STRATA_SSD_SPEC_OPT");
-        if (!e || !e[0]) e = std::getenv("STRATA_DSV41_SPEC_OPT");
-        return e && e[0] == '1';
-    }();
     if (pre && spec_opt && T >= 2 && T <= 8 && n_in <= 256 * 20) {
         const bool aligned = (n_in & 255) == 0 && ((reinterpret_cast<uintptr_t>(W) & 15u) == 0) &&
                              ((reinterpret_cast<uintptr_t>(x) & 15u) == 0);
         if (n_out >= 1024) {
-            if (aligned && T == 4) {
-                gemv_bf16_warp_t_kernel<4><<<(n_out + 7) / 8, 256, 0, st(stream)>>>(W, x, y, n_in, n_out);
-            } else if (aligned && T == 5) {
-                gemv_bf16_warp_t_kernel<5><<<(n_out + 7) / 8, 256, 0, st(stream)>>>(W, x, y, n_in, n_out);
+            if (aligned) {
+                const unsigned nb = (unsigned) ((n_out + 7) / 8);
+                switch (T) {
+#define STRATA_BF16_EXACT_T2(NC) case NC: gemv_bf16_warp_t_kernel<NC><<<nb, 256, 0, st(stream)>>>(W, x, y, n_in, n_out); break;
+                    STRATA_BF16_EXACT_T2(2) STRATA_BF16_EXACT_T2(3) STRATA_BF16_EXACT_T2(4) STRATA_BF16_EXACT_T2(5)
+                    STRATA_BF16_EXACT_T2(6) STRATA_BF16_EXACT_T2(7) STRATA_BF16_EXACT_T2(8)
+#undef STRATA_BF16_EXACT_T2
+                }
             } else {
                 switch (T) {
 #define STRATA_BF16_WN20(NC) case NC: gemv_bf16_wn_pre_kernel<20, NC><<<n_out, 256, 0, st(stream)>>>(W, x, y, n_in, n_out); break;
@@ -3911,7 +4082,7 @@ static int fp8_mma_mode() {
         if (!e || !*e) e = std::getenv("STRATA_DSV41_FP8_MMA");
         if (!e || !*e) return 0;
         const int v = std::atoi(e);
-        return (v == 1 || v == 2) ? v : 0;
+        return (v >= 1 && v <= 3) ? v : 0;
     }();
     return mode;
 }
@@ -3924,6 +4095,37 @@ static bool fp8_mma_launch(const uint8_t* W, const uint8_t* S, const float* x, f
 #else
     const int mode = fp8_mma_mode();
     if (mode == 0 || T < 2 || T > 8 || H < 1 || n_in <= 0 || (n_in & 31) != 0 || n_out <= 0) return false;
+    const int eff_out = n_out * H;
+    // mode 3: pure IEEE-754 FP32 multi-row warp GEMV across all T=2..8 (exact E4M3 weights, exact FP32 activations: no TF32
+    // or BF16 rounding of either).  mode 1 = TF32 MMA, mode 2 = BF16 MMA (their meanings before mode 3 was added).
+    if (mode == 3 && (reinterpret_cast<uintptr_t>(x) & 15) == 0 && eff_out >= 1024) {
+        int R = 2;
+        if (eff_out <= 1536) {
+            R = (T >= 5 && n_out >= 1024) ? 2 : 1;
+        } else if (H > 1) {
+            R = (T == 2) ? 1 : (T <= 4 ? 2 : 4);
+        } else if (n_out >= 16384) {
+            R = (T <= 3) ? 2 : 4;
+        } else if (n_in >= 8192) {
+            R = (T == 3 || T == 4) ? 4 : 2;
+        }
+        const dim3 g((unsigned) ((n_out + 8 * R - 1) / (8 * R)), (unsigned) H);
+        auto launch_r = [&](auto rc) {
+            constexpr int RV = decltype(rc)::value;
+            switch (T) {
+#define STRATA_FP8_FAST_CASE(NC) case NC: gemv_fp8_fast_f32_kernel<RV, NC><<<g, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out); break;
+                STRATA_FP8_FAST_CASE(2) STRATA_FP8_FAST_CASE(3) STRATA_FP8_FAST_CASE(4) STRATA_FP8_FAST_CASE(5)
+                STRATA_FP8_FAST_CASE(6) STRATA_FP8_FAST_CASE(7) STRATA_FP8_FAST_CASE(8)
+#undef STRATA_FP8_FAST_CASE
+            }
+        };
+        if (R == 1) launch_r(std::integral_constant<int, 1>{});
+        else if (R == 2) launch_r(std::integral_constant<int, 2>{});
+        else launch_r(std::integral_constant<int, 4>{});
+        check_launch("gemv_fp8_fast_f32");
+        return true;
+    }
+    if (mode == 3) return false;   // (its shapes not taken above: the default kernels)
     if (H == 1) {
         if (T <= 3) return false;
         if (T == 4 && !(n_in >= 4096 && n_out >= 2048) && !(mode == 2 && n_out >= 8192)) return false;
@@ -3934,7 +4136,6 @@ static bool fp8_mma_launch(const uint8_t* W, const uint8_t* S, const float* x, f
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     if (cc[dev] == 0) cudaDeviceGetAttribute(&cc[dev], cudaDevAttrComputeCapabilityMajor, dev);
     if (cc[dev] < 8) return false;
-    const int eff_out = n_out * H;
     if (mode == 2) {
         if (eff_out >= 4096 && n_out >= 32) {
             const dim3 g((unsigned) ((n_out + 31) / 32), (unsigned) H);

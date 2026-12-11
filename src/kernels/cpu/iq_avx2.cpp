@@ -422,6 +422,101 @@ struct BlockScalePerms {
 };
 static constexpr BlockScalePerms blk_scale_perms{};
 
+// One-token rows of IQ2_XXS and IQ3_XXS under STRATA_IQ512_ZMM=1 (Fmt64One): a block's eight sub-block scales and all of its
+// sign bits are unpacked once, in vector registers, where Fmt64's decode512 unpacks them per 64 values in general-purpose
+// registers. The grid values, signs and scales are the same, so the sums are. Rows of two or more tokens keep decode512.
+
+// The 32 sign bytes of eight packed dwords (4 x 7 sign bits, then a 4-bit scale): each 7-bit index with its even-parity bit.
+STRATA_AVX512BW_FN STRATA_ALWAYS_INLINE __m256i even_signs256(__m256i w) {
+    const __m256i b0 = _mm256_and_si256(w, _mm256_set1_epi32(0x0000007f));
+    const __m256i b1 = _mm256_and_si256(_mm256_add_epi32(w, w), _mm256_set1_epi32(0x00007f00));
+    const __m256i b2 = _mm256_and_si256(_mm256_slli_epi32(w, 2), _mm256_set1_epi32(0x007f0000));
+    const __m256i b3 = _mm256_and_si256(_mm256_slli_epi32(w, 3), _mm256_set1_epi32(0x7f000000));
+    const __m256i x = _mm256_or_si256(_mm256_or_si256(b0, b1), _mm256_or_si256(b2, b3));
+    const __m256i lut = _mm256_setr_epi8(
+        0, (char) 0x80, (char) 0x80, 0, (char) 0x80, 0, 0, (char) 0x80,
+        (char) 0x80, 0, 0, (char) 0x80, 0, (char) 0x80, (char) 0x80, 0,
+        0, (char) 0x80, (char) 0x80, 0, (char) 0x80, 0, 0, (char) 0x80,
+        (char) 0x80, 0, 0, (char) 0x80, 0, (char) 0x80, (char) 0x80, 0);
+    const __m256i m4 = _mm256_set1_epi8(0x0f);
+    const __m256i plo = _mm256_shuffle_epi8(lut, _mm256_and_si256(x, m4));
+    const __m256i phi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(x, 4), m4));
+    return _mm256_xor_si256(x, _mm256_xor_si256(plo, phi));
+}
+
+
+// Group J's 64 sign bits as a mask.
+template <int J>
+STRATA_AVX512BW_FN STRATA_ALWAYS_INLINE __mmask64 sign_mask64(__m256i sgn) {
+    if constexpr (J == 0) return _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(_mm256_castsi256_si128(sgn)));
+    else if constexpr (J == 1) return _cvtu64_mask64((uint64_t) _mm_extract_epi64(_mm256_castsi256_si128(sgn), 1));
+    else if constexpr (J == 2) return _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(_mm256_extracti128_si256(sgn, 1)));
+    else return _cvtu64_mask64((uint64_t) _mm_extract_epi64(_mm256_extracti128_si256(sgn, 1), 1));
+}
+
+
+// The packed scale dwords [2 J] in the low eight lanes and [2 J + 1] in the high eight.
+template <int J>
+STRATA_AVX512BW_FN STRATA_ALWAYS_INLINE __m512i scale_8to16(__m512i sc_blk) {
+    const __m512i t = _mm512_shuffle_i32x4(sc_blk, sc_blk, (J >= 2) ? 0x55 : 0x00);
+    if constexpr ((J & 1) == 0)
+        return _mm512_mask_shuffle_epi32(_mm512_shuffle_epi32(t, (_MM_PERM_ENUM) 0x00), 0xFF00u, t, (_MM_PERM_ENUM) 0x55);
+    else
+        return _mm512_mask_shuffle_epi32(_mm512_shuffle_epi32(t, (_MM_PERM_ENUM) 0xAA), 0xFF00u, t, (_MM_PERM_ENUM) 0xFF);
+}
+
+
+template <int TY> struct Fmt64One { static constexpr bool ok = false; };
+
+template <> struct Fmt64One<16> {   // IQ2_XXS
+    static constexpr bool ok = true;
+    struct Prep { __m512i sc; __m256i sgn; __m256i grid; };
+    // one 64-byte load holds the block's 32 grid bytes and its eight sign-and-scale dwords
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE Prep prep(const uint8_t* b) {
+        const __m512i raw = _mm512_loadu_si512((const void*) (b + 2));
+        const __m512i deint = _mm512_permutexvar_epi32(
+            _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15), raw);
+        const __m256i w = _mm512_extracti64x4_epi64(deint, 1);
+        const __m256i odd = _mm256_or_si256(_mm256_slli_epi32(_mm256_srli_epi32(w, 28), 1), _mm256_set1_epi32(1));
+        return {
+            _mm512_castsi256_si512(_mm256_or_si256(odd, _mm256_slli_epi32(odd, 16))),
+            even_signs256(w),
+            _mm512_castsi512_si256(deint),
+        };
+    }
+    template <int J>
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode(const uint8_t*, const Prep& p, __m512i& g, __mmask64& km, __m512i& sc) {
+        __m128i gb;
+        if constexpr (J == 0) gb = _mm256_castsi256_si128(p.grid);
+        else if constexpr (J == 1) gb = _mm_bsrli_si128(_mm256_castsi256_si128(p.grid), 8);
+        else if constexpr (J == 2) gb = _mm256_extracti128_si256(p.grid, 1);
+        else gb = _mm_bsrli_si128(_mm256_extracti128_si256(p.grid, 1), 8);
+        g = _mm512_i32gather_epi64(_mm256_cvtepu8_epi32(gb), (const long long*) iq2xxs_grid, 8);
+        km = sign_mask64<J>(p.sgn);
+        sc = scale_8to16<J>(p.sc);
+    }
+};
+
+template <> struct Fmt64One<18> {   // IQ3_XXS
+    static constexpr bool ok = true;
+    struct Prep { __m512i sc; __m256i sgn; };
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE Prep prep(const uint8_t* b) {
+        const __m256i w = _mm256_loadu_si256((const __m256i*) (b + 66));
+        const __m256i odd = _mm256_or_si256(_mm256_slli_epi32(_mm256_srli_epi32(w, 28), 1), _mm256_set1_epi32(1));
+        return {
+            _mm512_castsi256_si512(_mm256_or_si256(odd, _mm256_slli_epi32(odd, 16))),
+            even_signs256(w),
+        };
+    }
+    template <int J>
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode(const uint8_t* b, const Prep& p, __m512i& g, __mmask64& km, __m512i& sc) {
+        g = _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) (b + 2 + 16 * J))),
+                                   (const int*) iq3xxs_grid, 4);
+        km = sign_mask64<J>(p.sgn);
+        sc = scale_8to16<J>(p.sc);
+    }
+};
+
 template <int TY> struct Fmt64 { static constexpr bool ok = false; static constexpr bool ok512 = false; static constexpr int pair_max_nt = 0; };
 
 template <> struct Fmt64<16> {   // IQ2_XXS (Fmt32<16>)

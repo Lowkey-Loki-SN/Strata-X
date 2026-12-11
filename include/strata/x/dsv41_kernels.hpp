@@ -64,8 +64,12 @@ inline int dsv41_cand_bytes(int max_rows, int bsize) { return ((max_rows + bsize
 /// blocks of `bsize`; the block holding row n_vis - 1 always kept; when the blocks number at most `keep` all are kept, else
 /// the `keep` blocks with the highest max score (ties to the lower block).  cand: (T, cand_bytes) bits, 1 = kept, bit b of
 /// byte b / 8; every byte of the row is written (0 past the visible blocks).  score: (T, max_rows), rows j >= n_vis ignored.
+/// keys (optional): scratch of (T, dsv41_cand_key_stride(max_rows, bsize)) words.  With it the blocks' maxima are computed
+/// once, over the whole grid, and the selection reads those; without it every step of the selection reads the scores again
+/// (its time grows with the visible rows).  The same bits either way.
+inline int dsv41_cand_key_stride(int max_rows, int bsize) { return (max_rows + bsize - 1) / bsize; }
 void dsv41_candidates(const float* score, int max_rows, int ratio, int keep, int bsize, uint8_t* cand, int cand_bytes,
-                      int64_t pos0, int T, void* stream, const int64_t* pos_dev = nullptr);
+                      int64_t pos0, int T, void* stream, const int64_t* pos_dev = nullptr, uint32_t* keys = nullptr);
 
 /// The later index sources score only inside the candidates: score[t][j] = -inf where block j / bsize's bit is 0, j < n_vis.
 void dsv41_cand_mask(float* score, int max_rows, int ratio, const uint8_t* cand, int cand_bytes, int bsize, int64_t pos0,

@@ -655,7 +655,7 @@ __global__ void __launch_bounds__(128) lid_scores_mma_kernel(const float* __rest
                                                              const int64_t* __restrict__ pos_ptr, int ratio,
                                                              const int32_t* __restrict__ clist = nullptr,
                                                              const int32_t* __restrict__ ccount = nullptr, int ccap = 0,
-                                                             int cbsize = 1) {
+                                                             int cbsize = 1, int q_stride_heads = kLidHeads) {
 #if STRATA_DSV4_MMA
     union Buf {
         __half k[kLmRows][kLmStride];
@@ -704,11 +704,11 @@ __global__ void __launch_bounds__(128) lid_scores_mma_kernel(const float* __rest
     };
     stage(blockIdx.y, 0);
     constexpr int NH = H32 ? 32 : kLidHeads, NT = H32 ? 2 : 4;   // the heads summed; a warp's n-tiles of 8 rows
-    if (tid < NH) wsh[tid] = w[(size_t) t * kLidHeads + tid];
+    if (tid < NH) wsh[tid] = w[(size_t) t * q_stride_heads + tid];
     // A: this warp's 32 heads x 128 dims of q, rounded to F16 (the m16n8k16 row-major A layout, as kernels.cu's
     // attend_mma_kernel loads q)
     const int hb = H32 ? 0 : 32 * (warp & 1);
-    const float* qt = iq + (size_t) t * kLidHeads * kLidDim;
+    const float* qt = iq + (size_t) t * q_stride_heads * kLidDim;
     uint32_t af[2][8][4];
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt)
@@ -964,6 +964,60 @@ __device__ uint32_t compact_ge(const float* __restrict__ sc, int n, uint32_t tau
     return total;
 }
 
+/// compact_ge over an index space i < n whose keys and rows come from accessors (the listed blocks' rows of
+/// lid_select_list_kernel): the entries whose key is >= tau into (ckey, crow) in index order, at most kSelCap of them;
+/// returns how many there are.  Every thread must call it.
+template <typename Key, typename Row>
+__device__ uint32_t compact_ge_idx(Key key_of, Row row_of, int n, uint32_t tau, uint32_t* ckey, int32_t* crow, uint32_t* tmp) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = (int) (blockDim.x >> 5);
+    const unsigned lt = (1u << lane) - 1u;
+    const int gpw = ((n + 127) / 128 + nw - 1) / nw;   // groups per warp
+    const int r0 = min(n, warp * gpw * 128), r1 = min(n, r0 + gpw * 128);
+    uint32_t cnt = 0;
+    for (int g = r0; g < r1; g += 128) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = g + 32 * j + lane;
+            cnt += (i < r1 && key_of(i) >= tau) ? 1u : 0u;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) cnt += __shfl_xor_sync(0xffffffffu, cnt, o);
+    __syncthreads();   // tmp may still be read by a previous call
+    if (lane == 0) tmp[warp] = cnt;
+    __syncthreads();
+    uint32_t off = 0, total = 0;
+    for (int w2 = 0; w2 < nw; ++w2) {
+        const uint32_t c = tmp[w2];
+        off += w2 < warp ? c : 0u;
+        total += c;
+    }
+    if (total <= (uint32_t) kSelCap) {
+        for (int g = r0; g < r1; g += 128) {
+            uint32_t key[4];
+            bool f[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int i = g + 32 * j + lane;
+                key[j] = i < r1 ? key_of(i) : 0u;
+                f[j] = i < r1 && key[j] >= tau;
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned b = __ballot_sync(0xffffffffu, f[j]);
+                if (f[j]) {
+                    const uint32_t o = off + (uint32_t) __popc(b & lt);
+                    ckey[o] = key[j];
+                    crow[o] = row_of(g + 32 * j + lane);
+                }
+                off += (uint32_t) __popc(b);
+            }
+        }
+    }
+    __syncthreads();
+    return total;
+}
+
 /// One block (1024 threads) per token: every visible row when n_vis <= top_k; else the exact top_k by score with ties
 /// to the lower row, written in ASCENDING row order.  Fast path: a radix select over 1024 sampled scores gives a
 /// threshold with ~1.25 top_k rows above it, one pass compacts those candidates into shared memory, and the radix
@@ -1022,6 +1076,123 @@ __global__ void __launch_bounds__(kSelThreads) lid_select_kernel(const float* __
         radix_select([&](int i) { return okey(sc[i]); }, n, (uint32_t) top_k, hist, &s_digit, &s_rem, &thr, &rem);
         ordered_select([&](int i) { return okey(sc[i]); }, [&](int i) { return (int32_t) i; }, n, thr, rem, out, tot_a, tot_b);
     }
+}
+
+/// lid_select_kernel for scores that count only inside listed blocks: the exact top_k of the listed blocks' visible rows
+/// (ties to the lower row, ascending rows) - the rows lid_select_kernel picks when every other row is -inf.  Its steps over
+/// the listed rows (a few thousand whatever the context holds): a threshold from 1024 sampled keys, the rows at or above it
+/// into shared memory, the radix select there; over all the listed rows when the sample misses.  Where the listed rows cannot
+/// fill the top_k with scores above -inf (the lowest rows of the rest count then) the select runs over every row, the rows
+/// outside the candidates' bits as -inf.
+__global__ void __launch_bounds__(kSelThreads) lid_select_list_kernel(const float* __restrict__ score, int max_rows, int top_k,
+                                                                      int32_t* __restrict__ sel, const int32_t* __restrict__ list,
+                                                                      const int32_t* __restrict__ count, int cap, int bsize,
+                                                                      const uint8_t* __restrict__ cand, int cand_bytes,
+                                                                      int64_t pos0_arg, const int64_t* __restrict__ pos_ptr,
+                                                                      int ratio) {
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_digit, s_rem;
+    __shared__ uint32_t tot_a[33], tot_b[33];
+    __shared__ uint32_t samp[kSelThreads];
+    __shared__ uint32_t ckey[kSelCap];
+    __shared__ int32_t crow[kSelCap];
+    const int t = blockIdx.x;
+    const int64_t pos = pos_of(pos_ptr, pos0_arg) + t;
+    const int n = (int) min64((pos + 1) / ratio, (int64_t) max_rows);
+    int32_t* out = sel + (size_t) t * top_k;
+    const float* sc = score + (size_t) t * max_rows;
+    if (n <= top_k) {   // (lid_select_kernel's: every visible row)
+        for (int i = threadIdx.x; i < top_k; i += blockDim.x) out[i] = i < n ? i : -1;
+        return;
+    }
+    const int32_t* bl = list + (size_t) t * cap;
+    const int nb = min(count[t], cap);
+    uint32_t thr = 0, rem = 0;
+    if (nb == (n + bsize - 1) / bsize) {
+        // every visible block listed (a context of no more blocks than are kept): lid_select_kernel's own steps over the rows,
+        // which need no mask
+        uint32_t tau = 0;
+        int s_idx = 0;
+        if (n > kSelThreads) {
+            samp[threadIdx.x] = okey(sc[(int64_t) threadIdx.x * n / kSelThreads]);
+            s_idx = min(kSelThreads - 1, (int) ((int64_t) 5 * top_k * kSelThreads / (4 * (int64_t) n)) + 8);
+            radix_select([&](int i) { return samp[i]; }, kSelThreads, (uint32_t) s_idx + 1, hist, &s_digit, &s_rem, &tau, &rem);
+        }
+        bool fast = false;
+        uint32_t m = 0;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            m = compact_ge(sc, n, tau, ckey, crow, tot_a);
+            if (m >= (uint32_t) top_k && m <= (uint32_t) kSelCap) {
+                fast = true;
+                break;
+            }
+            if (n <= kSelThreads) break;
+            const int next = m < (uint32_t) top_k ? min(kSelThreads - 1, 2 * s_idx + 16) : s_idx / 2;
+            if (next == s_idx) break;
+            s_idx = next;
+            radix_select([&](int i) { return samp[i]; }, kSelThreads, (uint32_t) s_idx + 1, hist, &s_digit, &s_rem, &tau, &rem);
+        }
+        if (fast) {
+            radix_select([&](int i) { return ckey[i]; }, (int) m, (uint32_t) top_k, hist, &s_digit, &s_rem, &thr, &rem);
+            ordered_select([&](int i) { return ckey[i]; }, [&](int i) { return crow[i]; }, (int) m, thr, rem, out, tot_a, tot_b);
+        } else {
+            radix_select([&](int i) { return okey(sc[i]); }, n, (uint32_t) top_k, hist, &s_digit, &s_rem, &thr, &rem);
+            ordered_select([&](int i) { return okey(sc[i]); }, [&](int i) { return (int32_t) i; }, n, thr, rem, out, tot_a, tot_b);
+        }
+        return;
+    }
+    const int nc = nb * bsize;   // the listed blocks' rows; the newest block's rows past the visible ones key 0, below -inf's
+    const uint32_t ninf = okey(-INFINITY);
+    auto row_at = [&](int i) -> int32_t { return bl[i / bsize] * bsize + i % bsize; };
+    auto key_at = [&](int i) -> uint32_t {
+        const int r = row_at(i);
+        return r < n ? okey(sc[r]) : 0u;
+    };
+    bool done = false;   // the listed rows' top_k found, its threshold above -inf
+    if (nc >= top_k) {
+        uint32_t tau = 0;   // nc <= 1024: every listed row is a candidate
+        int s_idx = 0;
+        if (nc > kSelThreads) {
+            samp[threadIdx.x] = key_at((int) ((int64_t) threadIdx.x * nc / kSelThreads));
+            s_idx = min(kSelThreads - 1, (int) ((int64_t) 5 * top_k * kSelThreads / (4 * (int64_t) nc)) + 8);
+            radix_select([&](int i) { return samp[i]; }, kSelThreads, (uint32_t) s_idx + 1, hist, &s_digit, &s_rem, &tau, &rem);
+        }
+        bool fast = false;
+        uint32_t m = 0;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            m = compact_ge_idx(key_at, row_at, nc, tau, ckey, crow, tot_a);
+            if (m >= (uint32_t) top_k && m <= (uint32_t) kSelCap) {
+                fast = true;
+                break;
+            }
+            if (nc <= kSelThreads) break;
+            const int next = m < (uint32_t) top_k ? min(kSelThreads - 1, 2 * s_idx + 16) : s_idx / 2;
+            if (next == s_idx) break;
+            s_idx = next;
+            radix_select([&](int i) { return samp[i]; }, kSelThreads, (uint32_t) s_idx + 1, hist, &s_digit, &s_rem, &tau, &rem);
+        }
+        if (fast) {
+            radix_select([&](int i) { return ckey[i]; }, (int) m, (uint32_t) top_k, hist, &s_digit, &s_rem, &thr, &rem);
+            if (thr > ninf) {
+                ordered_select([&](int i) { return ckey[i]; }, [&](int i) { return crow[i]; }, (int) m, thr, rem, out, tot_a, tot_b);
+                done = true;
+            }
+        } else {
+            radix_select(key_at, nc, (uint32_t) top_k, hist, &s_digit, &s_rem, &thr, &rem);
+            if (thr > ninf) {
+                ordered_select(key_at, row_at, nc, thr, rem, out, tot_a, tot_b);
+                done = true;
+            }
+        }
+    }
+    if (done) return;
+    const uint8_t* cd = cand + (size_t) t * cand_bytes;
+    auto mkey = [&](int i) -> uint32_t {
+        const int b = i / bsize;
+        return ((cd[b >> 3] >> (b & 7)) & 1) ? okey(sc[i]) : ninf;
+    };
+    radix_select(mkey, n, (uint32_t) top_k, hist, &s_digit, &s_rem, &thr, &rem);
+    ordered_select(mkey, [&](int i) { return (int32_t) i; }, n, thr, rem, out, tot_a, tot_b);
 }
 
 // ------------------------------------------------------------------ sparse attention with sinks
@@ -1944,11 +2115,15 @@ bool dsv4_mma_supported() {
     return known[dev] == 1;
 }
 
+bool dsv4_lid_mma_on() {
+    static const bool lid_off = [] { const char* e = std::getenv("STRATA_DSV4_MMA_LID"); return e && e[0] == '0'; }();
+    return dsv4_mma_supported() && !lid_off;
+}
+
 bool dsv4_lid_scores_mma(const float* iq, const uint16_t* lid_k, const float* w, float* score, int max_rows, int64_t pos0,
                          int T, void* stream, const int64_t* pos_dev, int ratio, bool packed, const int32_t* clist,
-                         const int32_t* ccount, int ccap, int cbsize, int heads) {
-    static const bool lid_off = [] { const char* e = std::getenv("STRATA_DSV4_MMA_LID"); return e && e[0] == '0'; }();   // A/B
-    if (!dsv4_mma_supported() || lid_off) return false;
+                         const int32_t* ccount, int ccap, int cbsize, int heads, int q_stride_heads) {
+    if (!dsv4_lid_mma_on()) return false;
     if (T <= 0 || max_rows <= 0) return true;
     if (ratio <= 0) throw std::runtime_error("dsv4_lid_scores_mma: ratio must be positive");
     if (clist && (!ccount || ccap <= 0 || cbsize <= 0 || kLmRows % cbsize != 0))
@@ -1966,23 +2141,37 @@ bool dsv4_lid_scores_mma(const float* iq, const uint16_t* lid_k, const float* w,
     const __half* K = reinterpret_cast<const __half*>(lid_k);
     const dim3 grid(T, per_token);
     if (heads != kLidHeads && heads != 32) throw std::runtime_error("dsv4_lid_scores_mma: 64 heads, or V4.1's 32");
+    if (q_stride_heads < heads) throw std::runtime_error("dsv4_lid_scores_mma: q_stride_heads < heads");
     if (heads == 32) {   // moex (§59 P2): the tile without the zero heads' half
         if (clist)
             (packed ? lid_scores_mma_kernel<true, true, true> : lid_scores_mma_kernel<false, true, true>)<<<grid, 128, 0,
                                                                                                            st(stream)>>>(
-                iq, K, w, score, max_rows, pos0, pos_dev, ratio, clist, ccount, ccap, cbsize);
+                iq, K, w, score, max_rows, pos0, pos_dev, ratio, clist, ccount, ccap, cbsize, q_stride_heads);
         else
             (packed ? lid_scores_mma_kernel<true, false, true> : lid_scores_mma_kernel<false, false, true>)<<<grid, 128, 0,
                                                                                                              st(stream)>>>(
-                iq, K, w, score, max_rows, pos0, pos_dev, ratio, nullptr, nullptr, 0, 1);
+                iq, K, w, score, max_rows, pos0, pos_dev, ratio, nullptr, nullptr, 0, 1, q_stride_heads);
     } else if (clist)
         (packed ? lid_scores_mma_kernel<true, true> : lid_scores_mma_kernel<false, true>)<<<grid, 128, 0, st(stream)>>>(
-            iq, K, w, score, max_rows, pos0, pos_dev, ratio, clist, ccount, ccap, cbsize);
+            iq, K, w, score, max_rows, pos0, pos_dev, ratio, clist, ccount, ccap, cbsize, q_stride_heads);
     else
         (packed ? lid_scores_mma_kernel<true> : lid_scores_mma_kernel<false>)<<<grid, 128, 0, st(stream)>>>(
-            iq, K, w, score, max_rows, pos0, pos_dev, ratio, nullptr, nullptr, 0, 1);
+            iq, K, w, score, max_rows, pos0, pos_dev, ratio, nullptr, nullptr, 0, 1, q_stride_heads);
     check_launch("dsv4_lid_scores_mma");
     return true;
+}
+
+void dsv4_lid_select_list(const float* score, int max_rows, int top_k, int32_t* sel, const int32_t* list, const int32_t* count,
+                          int cap, int bsize, const uint8_t* cand, int cand_bytes, int64_t pos0, int T, void* stream,
+                          const int64_t* pos_dev, int ratio) {
+    if (top_k <= 0 || max_rows <= 0) throw std::runtime_error("dsv4_lid_select_list: top_k and max_rows must be positive");
+    if (ratio <= 0 || cap <= 0 || bsize <= 0) throw std::runtime_error("dsv4_lid_select_list: ratio, cap and bsize must be positive");
+    if (!list || !count || !cand) throw std::runtime_error("dsv4_lid_select_list: the blocks' list, counts and bits");
+    if (cand_bytes < ((max_rows + bsize - 1) / bsize + 7) / 8) throw std::runtime_error("dsv4_lid_select_list: rows of candidate bits too short");
+    if (T <= 0) return;
+    lid_select_list_kernel<<<T, kSelThreads, 0, st(stream)>>>(score, max_rows, top_k, sel, list, count, cap, bsize, cand, cand_bytes,
+                                                             pos0, pos_dev, ratio);
+    check_launch("dsv4_lid_select_list");
 }
 
 void dsv4_lid_select(const float* score, int max_rows, int top_k, int32_t* sel, int32_t* count, int64_t pos0, int T,
