@@ -31,7 +31,7 @@ namespace strata::x {
 namespace {
 constexpr int64_t kRow = 576;   ///< a DSA layer's MLA cache row: the 512 latent values, the 64 rotated ones
 /// pj's quantized-activation input is read only for a quantized matrix: BF16 / FP8 projections take the F32 rows
-inline bool needs_q(const DT& w) { return w.d && !(w.type == GGML_TYPE_BF16 || w.type == kDtFP8 || w.type == 0); }
+inline bool needs_q(const DT& w) { return dt_needs_q(w); }   // (engine_impl.hpp's rule: one copy)
 /// the indexer's E4M3 rounding of its q and keys (the references'); STRATA_ERNIE_IDX_FP8=0: exact scores (a check's switch)
 bool idx_fp8() {
     static const bool on = [] {
@@ -407,9 +407,10 @@ void Stage::ernie_hca(int il, int64_t pos0, int T, const float* in, float* out_r
     const int n = (int) hp.n_embd, H = (int) hp.n_head, D = (int) hp.hd_k, Lq = (int) hp.q_lora, nr = (int) hp.n_rot;
     const int G = (int) hp.o_groups, OL = (int) hp.o_lora;
     const float eps = rms_eps();
-    const Dsv4Rope& rp = m.rope_pc;
+    const bool swa_only = hp.cratio[(size_t) il] == 0;   // ERNIE-5.5 DSpark stages: SWA-only (no compressor, plain RoPE at rope_base)
+    const Dsv4Rope rp = swa_only ? dsv4_rope_p0(hp.rope_base) : m.rope_pc;
     const int roff = D - nr;
-    if (needs_q(l.q_a) || needs_q(l.wkv) || needs_q(l.c_kv) || needs_q(l.c_gate)) quant(in, xq, n, T);
+    if (needs_q(l.q_a) || needs_q(l.wkv) || (!swa_only && (needs_q(l.c_kv) || needs_q(l.c_gate)))) quant(in, xq, n, T);
     // the query and the gate's logits, both from the normed q LoRA output; moex (the hill-climb): a decode token's q_a and
     // KV row in one launch, the compressor's two rows in another (gemv_pair_w: each row by its own kernel's code)
     const bool q_kv_pair = l.q_a.type == kDtFP8 && l.wkv.type == kDtFP8 &&
@@ -418,9 +419,16 @@ void Stage::ernie_hca(int il, int64_t pos0, int T, const float* in, float* out_r
     if (!q_kv_pair) pj(l.q_a, in, xq, qr, T);
     rms_norm(qr, l.q_a_norm.f(), qr, T, Lq, eps, s);
     probe("q_resid", il, qr, Lq);
+    const bool fuse = ernie_fuse_on();
     if (needs_q(l.q_b) || needs_q(l.attn_gate)) quant(qr, xq2, Lq, T);
-    pj(l.q_b, qr, xq2, dq, T);
-    pj(l.attn_gate, qr, xq2, hgate, T);
+    const bool qbg_pair = fuse && l.q_b.type == kDtFP8 && l.attn_gate.type == kDtFP8 &&
+                          gemv_pair_w(l.q_b.d, static_cast<const uint8_t*>(l.q_b.s), true, dq, (int) l.q_b.n_out(),
+                                      l.attn_gate.d, static_cast<const uint8_t*>(l.attn_gate.s), true, hgate,
+                                      (int) l.attn_gate.n_out(), qr, Lq, T, s);
+    if (!qbg_pair) {
+        pj(l.q_b, qr, xq2, dq, T);
+        pj(l.attn_gate, qr, xq2, hgate, T);
+    }
     // moex (the hill-climb): the heads' norm and their RoPE in one launch (dsv4_norm_rope: the same bits)
     if (!dsv4_norm_rope(dq, nullptr, T, H, D, eps, roff, rp, pos0, s, gpos)) {
         rms_norm(dq, nullptr, dq, T * H, D, eps, s);   // per head, no weight
@@ -437,27 +445,37 @@ void Stage::ernie_hca(int il, int64_t pos0, int T, const float* in, float* out_r
     }
     probe("hca_kv", il, dkv, D);
     if (!kv_fused) dsv4_raw_store(dkv, l.raw, (int) l.raw_rows, pos0, T, s, gpos);
-    // the compressor: the rows of the blocks this batch completes, then its state ring
-    const Dsv4Compressor c = m.dsv4_comp(128, false);
-    const bool c_pair = l.c_kv.type == GGML_TYPE_BF16 && l.c_gate.type == GGML_TYPE_BF16 &&
-                        gemv_pair_w(l.c_kv.d, nullptr, false, dakv, (int) l.c_kv.n_out(), l.c_gate.d, nullptr, false, dgs,
-                                    (int) l.c_gate.n_out(), in, n, T, s);
-    if (!c_pair) {
-        pj(l.c_kv, in, xq, dakv, T);
-        pj(l.c_gate, in, xq, dgs, T);
+    // the compressor: the rows of the blocks this batch completes, then its state ring (omitted on SWA-only DSpark blocks)
+    if (!swa_only) {
+        const Dsv4Compressor c = m.dsv4_comp(128, false);
+        const bool c_pair = l.c_kv.type == GGML_TYPE_BF16 && l.c_gate.type == GGML_TYPE_BF16 &&
+                            gemv_pair_w(l.c_kv.d, nullptr, false, dakv, (int) l.c_kv.n_out(), l.c_gate.d, nullptr, false, dgs,
+                                        (int) l.c_gate.n_out(), in, n, T, s);
+        if (!c_pair) {
+            pj(l.c_kv, in, xq, dakv, T);
+            pj(l.c_gate, in, xq, dgs, T);
+        }
+        if (!(fuse && T == 1 && dsv4_compress_step1(c, dakv, dgs, l.c_ape.f(), l.c_ring_kv, l.c_ring_sc, l.c_norm.f(), eps,
+                                                    m.rope_pc, l.ccache, pos0, s, gpos))) {
+            dsv4_compress_pool(c, dakv, dgs, l.c_ape.f(), l.c_ring_kv, l.c_ring_sc, l.c_norm.f(), eps, m.rope_pc, l.ccache, pos0, T, s, gpos);
+            dsv4_compress_persist(c, dakv, dgs, l.c_ape.f(), l.c_ring_kv, l.c_ring_sc, pos0, T, s, gpos);
+        }
     }
-    dsv4_compress_pool(c, dakv, dgs, l.c_ape.f(), l.c_ring_kv, l.c_ring_sc, l.c_norm.f(), eps, m.rope_pc, l.ccache, pos0, T, s, gpos);
-    dsv4_compress_persist(c, dakv, dgs, l.c_ape.f(), l.c_ring_kv, l.c_ring_sc, pos0, T, s, gpos);
-    // the attention with sinks over the raw window and every completed row
+    // the attention with sinks over the raw window (and every completed compressed row when !swa_only)
     const float scale = 1.0f / std::sqrt((float) D);
-    if (!dsv4_attn_mma(dq, l.raw, (int) l.raw_rows, l.ccache, 128, dsel, (int) hp.idx_topk, l.sinks.f(), scale, datt, dapart, pos0, T,
-                       s, gpos, attn_noncausal))
-        dsv4_attn(dq, l.raw, (int) l.raw_rows, l.ccache, 128, dsel, (int) hp.idx_topk, l.sinks.f(), scale, datt, dapart, pos0, T, s,
-                  gpos, attn_noncausal);
+    const int nc_mode = attn_block ? 2 : (attn_noncausal ? 1 : 0);
+    if (!dsv4_attn_mma(dq, l.raw, (int) l.raw_rows, swa_only ? nullptr : l.ccache, swa_only ? 0 : 128, swa_only ? nullptr : dsel,
+                       swa_only ? 0 : (int) hp.idx_topk, l.sinks.f(), scale, datt, dapart, pos0, T, s, gpos, nc_mode))
+        dsv4_attn(dq, l.raw, (int) l.raw_rows, swa_only ? nullptr : l.ccache, swa_only ? 0 : 128, swa_only ? nullptr : dsel,
+                  swa_only ? 0 : (int) hp.idx_topk, l.sinks.f(), scale, datt, dapart, pos0, T, s, gpos, nc_mode);
     probe("hca_o", il, datt, D, H);
     // VHA, then the de-RoPE (they commute: every head of a token rotates by the same angles); q is spent
-    ernie_vha_w(datt, dq, l.vha.f(), T, H, D, s);
-    dsv4_rope(dq, dq, T, H, D, roff, rp, true, pos0, s, gpos);
+    if (fuse) {
+        ernie_vha_rope_w(datt, dq, l.vha.f(), T, H, D, roff, rp, pos0, s, gpos);
+    } else {
+        ernie_vha_w(datt, dq, l.vha.f(), T, H, D, s);
+        dsv4_rope(dq, dq, T, H, D, roff, rp, true, pos0, s, gpos);
+    }
     // the grouped low-rank output: group g = heads [8g, 8g + 8) through wo_a's rows [g OL, (g + 1) OL)
     const int gw = H * D / G;
     // moex (the ERNIE-5.5 hill-climb): one token's (1, G, gw) and (G, 1, OL) are their permutes' own layouts, byte for byte -
@@ -468,11 +486,16 @@ void Stage::ernie_hca(int il, int64_t pos0, int T, const float* in, float* out_r
     }();
     const bool in_place = T == 1 && !copy1;
     if (!in_place) permute_abc(dq, datt, T, G, gw, s);   // (T, G, gw) -> (G, T, gw)
-    heads_mm(l.wo_a, in_place ? dq : datt, doa_hm, G, gw, OL, T);   // (G, T, OL)
+    const bool gate_in_woa = fuse && in_place && !m.rec && l.wo_a.type == kDtFP8 && gw % 32 == 0;   // (heads_mm's FP8 kernel)
+    const bool gate_in_perm = fuse && !in_place && !m.rec;
+    heads_mm(l.wo_a, in_place ? dq : datt, doa_hm, G, gw, OL, T, gate_in_woa ? hgate : nullptr);   // (G, T, OL)
     float* z = in_place ? doa_hm : doa;
-    if (!in_place) permute_abc(doa_hm, doa, G, T, OL, s);   // (T, G * OL)
+    if (!in_place) {
+        if (gate_in_perm) permute_abc_gate(doa_hm, hgate, doa, G, T, OL, s);   // (T, G * OL) * sigmoid(hgate)
+        else permute_abc(doa_hm, doa, G, T, OL, s);   // (T, G * OL)
+    }
     probe("hca_z", il, z, (int64_t) G * OL);
-    hy4_gate_mul(z, hgate, (int64_t) T * G * OL, s);
+    if (!gate_in_woa && !gate_in_perm) hy4_gate_mul(z, hgate, (int64_t) T * G * OL, s);
     if (needs_q(l.wo_b)) quant(z, xq, G * OL, T);
     pj(l.wo_b, z, xq, out_r, T);
     probe("attn_out", il, out_r, n);
@@ -492,16 +515,28 @@ void Stage::ernie_dsa(int il, int64_t pos0, int T, const float* in, float* out_r
     const int Dr = (int) hp.n_rot, Dn = Dk - Dr, Lkv = (int) hp.kv_lora, IH = (int) hp.idx_heads, ID = (int) hp.idx_dim;
     const int K = (int) hp.idx_topk, W = (int) hp.n_swa;
     const float eps = rms_eps(), base = hp.rope_base;
+    const bool fuse = ernie_fuse_on();
     if (needs_q(l.q_a) || needs_q(l.kv_a) || needs_q(l.idx_k) || needs_q(l.idx_proj)) quant(in, xq, n, T);
-    pj(l.q_a, in, xq, qr, T);
-    pj(l.kv_a, in, xq, hkv, T);
+    const bool dsa_qkv_pair = fuse && l.q_a.type == kDtFP8 && l.kv_a.type == kDtFP8 &&
+                              gemv_pair_w(l.q_a.d, static_cast<const uint8_t*>(l.q_a.s), true, qr, (int) l.q_a.n_out(),
+                                          l.kv_a.d, static_cast<const uint8_t*>(l.kv_a.s), true, hkv, (int) l.kv_a.n_out(), in, n, T, s);
+    if (!dsa_qkv_pair) {
+        pj(l.q_a, in, xq, qr, T);
+        pj(l.kv_a, in, xq, hkv, T);
+    }
     pj(l.idx_k, in, xq, ikw, T);
     pj(l.idx_proj, in, xq, w32, T);
     rms_norm(qr, l.q_a_norm.f(), qr, T, Lq, eps, s);
     probe("q_resid", il, qr, Lq);
     if (needs_q(l.q_b) || needs_q(l.attn_gate) || needs_q(l.idx_q_b)) quant(qr, xq2, Lq, T);
-    pj(l.q_b, qr, xq2, q, T);
-    pj(l.attn_gate, qr, xq2, hgate, T);
+    const bool dsa_qbg_pair = fuse && l.q_b.type == kDtFP8 && l.attn_gate.type == kDtFP8 &&
+                              gemv_pair_w(l.q_b.d, static_cast<const uint8_t*>(l.q_b.s), true, q, (int) l.q_b.n_out(),
+                                          l.attn_gate.d, static_cast<const uint8_t*>(l.attn_gate.s), true, hgate,
+                                          (int) l.attn_gate.n_out(), qr, Lq, T, s);
+    if (!dsa_qbg_pair) {
+        pj(l.q_b, qr, xq2, q, T);
+        pj(l.attn_gate, qr, xq2, hgate, T);
+    }
     pj(l.idx_q_b, qr, xq2, iq, T);
     // the cache row: the normed latent and the rotated k_pe
     hy4_kv_row_w(hkv, l.kv_a_norm.f(), eps, base, nullptr, l.kv_rows, pos0, T, s, gpos, nullptr);
@@ -558,8 +593,12 @@ void Stage::ernie_dsa(int il, int64_t pos0, int T, const float* in, float* out_r
     probe("dsa_o", il, in_place ? o2_hm : o2, Dv, H);
     // VHA (into o2_hm, free again; one token: into o2), the gate, the output projection
     float* va = in_place ? o2 : o2_hm;
-    ernie_vha_w(in_place ? o2_hm : o2, va, l.vha.f(), T, H, Dv, s);
-    hy4_gate_mul(va, hgate, (int64_t) T * H * Dv, s);
+    if (fuse) {
+        ernie_vha_gate_w(in_place ? o2_hm : o2, va, l.vha.f(), hgate, T, H, Dv, s);
+    } else {
+        ernie_vha_w(in_place ? o2_hm : o2, va, l.vha.f(), T, H, Dv, s);
+        hy4_gate_mul(va, hgate, (int64_t) T * H * Dv, s);
+    }
     if (needs_q(l.wo)) quant(va, xq, H * Dv, T);
     pj(l.wo, va, xq, out_r, T);
     probe("attn_out", il, out_r, n);

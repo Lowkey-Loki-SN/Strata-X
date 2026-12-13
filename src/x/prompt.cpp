@@ -3223,8 +3223,25 @@ bool Stage::nan_check(const char* what, int il, const float* d, size_t n, std::s
     return true;
 }
 
+struct PrefillPhaseTiming {
+    double attn_hca_ms = 0, attn_dsa_ms = 0, ffn_front_ms = 0, moe_ms = 0, dense_ms = 0, mix_out_ms = 0;
+    double stage_wall_ms = 0;
+    int attn_hca_n = 0, attn_dsa_n = 0;
+};
+static PrefillPhaseTiming g_pf_time[8];
+
+static int prefill_timing_level() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_X_PREFILL_TIMING");
+        return e ? std::atoi(e) : 0;
+    }();
+    return v;
+}
+
 bool Stage::prompt_layer(int il, int T, int64_t pos0, Stream& str, std::string& err, int half) {
     const int n = (int) hp.n_embd;
+    const int pt_lvl = prefill_timing_level();
+    PrefillPhaseTiming* pt = (pt_lvl >= 2 && di >= 0 && di < 8) ? &g_pf_time[di] : nullptr;
     img_pos0 = pos0;   // (moex, #113: route()'s and the engram's rows by position)
     // moex (DSV41_PLAN §59 P7): half 1 runs the attention half alone, half 2 the FFN half alone (a layer-major window's two
     // passes: what crosses them is the chunk's own R and carried pre-mix, LmRows), 0 both
@@ -3239,6 +3256,11 @@ bool Stage::prompt_layer(int il, int T, int64_t pos0, Stream& str, std::string& 
             dflash_capture(il, T - tail, tail, true);
         }
         if (m.ik_dsp) ik_dspark_capture(il, 0, T, true);   // Inkling 2 DSpark: all chunk rows into pinned tap_h[tap_slot]
+        clk::time_point t_attn{};
+        if (pt) {
+            cudaStreamSynchronize(s);
+            t_attn = clk::now();
+        }
         // the attention half, sub-batch by sub-batch (the KDA state, the conv state and the DSA caches carry over)
         for (int b0 = 0; b0 < T; b0 += SB) {
             const int tn = std::min(SB, T - b0);
@@ -3300,14 +3322,35 @@ bool Stage::prompt_layer(int il, int T, int64_t pos0, Stream& str, std::string& 
             if (!nan_check("attention out", il, orr, (size_t) tn * n, err)) return false;
             mix_out(il, tn, orr, Rr, co, true);
         }
+        if (pt) {
+            cudaStreamSynchronize(s);
+            const double dt = ms_since(t_attn);
+            if (hp.is_dsa(il) || hp.ernie_dsa(il)) {
+                pt->attn_dsa_ms += dt;
+                pt->attn_dsa_n++;
+            } else {
+                pt->attn_hca_ms += dt;
+                pt->attn_hca_n++;
+            }
+        }
     }
     if (half == 1) return true;
     if (m.last_ring_only(il)) return true;   // moex (§59 P1): the last layer's ring rows are in; its output is never read
     // the FFN half: the reads in sub-batches, the routed experts over the whole chunk (moex: a gated window's routing pass,
     // prompt_window's route_window, runs this front and moe_prompt's routing for every chunk first - keep them alike)
+    clk::time_point t_ffn{};
+    if (pt) {
+        cudaStreamSynchronize(s);
+        t_ffn = clk::now();
+    }
     for (int b0 = 0; b0 < T; b0 += SB) {
         const int tn = std::min(SB, T - b0);
         mix_in(il, tn, R + (size_t) b0 * hcn, cur + (size_t) b0 * n, coef + (size_t) b0 * 24, false);
+    }
+    if (pt) {
+        cudaStreamSynchronize(s);
+        pt->ffn_front_ms += ms_since(t_ffn);
+        t_ffn = clk::now();
     }
     if (!sync_check("FFN norm", il, err) || !nan_check("FFN norm", il, cur, (size_t) T * n, err)) return false;
     if (hp.is_moe(il)) {
@@ -3317,6 +3360,11 @@ bool Stage::prompt_layer(int il, int T, int64_t pos0, Stream& str, std::string& 
                                    std::to_string((k - 1) % hp.n_expert) +
                                    " failed twice: the prompt is not read with that expert missing");
         if (!sync_check("MoE", il, err) || !nan_check("MoE out", il, out, (size_t) T * n, err)) return false;
+        if (pt) {
+            cudaStreamSynchronize(s);
+            pt->moe_ms += ms_since(t_ffn);
+            t_ffn = clk::now();
+        }
     } else {
         const Layer& l = L[(size_t) il];
         for (int b0 = 0; b0 < T; b0 += SB) {
@@ -3325,9 +3373,18 @@ bool Stage::prompt_layer(int il, int T, int64_t pos0, Stream& str, std::string& 
                        out + (size_t) b0 * n);
         }
         if (l.ffn_post_norm) rms_norm(out, l.ffn_post_norm.f(), out, T, n, hp.rms_eps, s);   // Hy4-flash's sandwich norm
+        if (pt) {
+            cudaStreamSynchronize(s);
+            pt->dense_ms += ms_since(t_ffn);
+            t_ffn = clk::now();
+        }
     }
     if (hp.arch == Arch::inkling2) inkling2_post_ffn_mix_out(il, T, out, R, false);
     else mix_out(il, T, out, R, coef, false);
+    if (pt) {
+        cudaStreamSynchronize(s);
+        pt->mix_out_ms += ms_since(t_ffn);
+    }
     return true;
 }
 
@@ -3864,10 +3921,10 @@ bool Stage::prompt_tails(std::string& err, bool past_stop) {
 void Stage::lm_rows(int c) {
     const LmRows& w = lmw[(size_t) c];
     R = w.R;
-    cpre = w.cpre;
-    dsel = w.dsel;
-    dcand = w.dcand;
-    ik_blk = w.ik_blk;
+    if (w.cpre) cpre = w.cpre;
+    if (w.dsel) dsel = w.dsel;
+    if (w.dcand) dcand = w.dcand;
+    if (w.ik_blk) ik_blk = w.ik_blk;
 }
 
 bool Stage::eg_lm_grow(int k, int rows, std::string& err) {
@@ -4232,7 +4289,9 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
         // moex (DSV41_PLAN §59 P7), STRATA_DSV41_LM_SPLIT=1: each layer's attention halves of the window's chunks, then their
         // FFN halves - the next layer's records copy into the ring behind the K attention halves, not behind one; a stop only
         // at a layer's start (every chunk through the layer before).  The same kernels on the same rows: exact
-        static const bool lm_split_env = ssd_policy::ssd_env("LM_SPLIT") && ssd_policy::ssd_env("LM_SPLIT")[0] == '1';
+        static const bool lm_split_env =
+            (ssd_policy::ssd_env("LM_SPLIT") && ssd_policy::ssd_env("LM_SPLIT")[0] == '1') ||
+            (std::getenv("STRATA_X_LM_SPLIT") && std::getenv("STRATA_X_LM_SPLIT")[0] == '1');
         const bool lm_split = lm_split_env && !host;   // (§63: a host window runs each layer whole - its rows go up once a layer)
         // 3. the stream: every non-resident expert of the stage's MoE layers, layer by layer in id order, ungated (the window
         //    routes nearly every expert, and the issuer reads the next layer while this one's chunks run) - or gated (below)
@@ -4510,6 +4569,27 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
                     }
                 }
             }
+        }
+        // ERNIE-5.5's DSpark drafter: the window's last rows into its ring (the captures hold the last chunk's rows only:
+        // with a last chunk shorter than dsp_rows the ring's rows before it stay as they were - its drafts, not the outputs),
+        // then the ring into EVERY chunk end's checkpoint: an earlier cut's drafter state is the window end's (real rows -
+        // a read from that cut drafts worse at first, never from the snapshot's uninitialised memory).  The other drafters'
+        // prompt rows go in as before
+        if (m.dsp && hp.arch == Arch::ernie && last && stopped_il < 0) {
+            const int c = K - 1;
+            if (host) {
+                lm_rows(0);
+                rows_copy(c, 0, true, s);
+            } else {
+                lm_rows(c);
+            }
+            const int Tl = w[(size_t) c].T;
+            const int tail = std::min(Tl, dsp_rows);
+            dspark_capture((int) hp.n_layer, Tl - tail, tail);
+            if (!dspark_inject(tail, w[(size_t) c].pos0 + Tl - tail, err)) return false;
+            for (int cc = 0; cc < K; ++cc)
+                if (ends[(size_t) cc])
+                    for (int64_t j = 0; j < m.dsp->n; ++j) run_snap_layer(m.dsp->base + j, *ends[(size_t) cc]);
         }
     } catch (const std::exception& e) {
         return m.fail(err, e.what());
@@ -4935,8 +5015,14 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     // chunks (default 4) layer by layer - as many as its loan holds: a ring of a whole layer's experts, the window's other
     // chunks' rows, the copies of the running state - for a call of two or more streamed chunks (DeepSeek-V4.1 on two or more
     // stages, its SSD tier, a call the serving layer controls)
-    static const bool lm_env = ssd_policy::ssd_env("LAYER_MAJOR") && ssd_policy::ssd_env("LAYER_MAJOR")[0] == '1';
-    static const int lm_max = ssd_policy::ssd_env("LM_CHUNKS") ? std::max(2, std::atoi(ssd_policy::ssd_env("LM_CHUNKS"))) : 4;
+    static const bool lm_env =
+        (ssd_policy::ssd_env("LAYER_MAJOR") && ssd_policy::ssd_env("LAYER_MAJOR")[0] == '1') ||
+        (std::getenv("STRATA_X_LAYER_MAJOR") && std::getenv("STRATA_X_LAYER_MAJOR")[0] == '1');
+    static const int lm_max = [] {
+        if (const char* e = std::getenv("STRATA_X_LM_CHUNKS"); e && e[0]) return std::max(2, std::atoi(e));
+        if (const char* e = ssd_policy::ssd_env("LM_CHUNKS"); e && e[0]) return std::max(2, std::atoi(e));
+        return 4;
+    }();
     int lm_k = 0, lm_k1 = 0, lm_w = 0;
     bool lm_lend = false;           // (moex, §63 step 2: the host window's rows in the SSD cache's lent blocks)
     bool lm_dbl = false;            // ... two sets of them, one a window (STRATA_DSV41_LM_HOST=2)
@@ -4973,16 +5059,16 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     } lend_end{*this};
    // (moex, §63: lm_w - a window's chunks when its rows are in host memory)
     const int lm_ring = (int) hp.n_expert;   // a layer's experts, every one of them lent at worst
-    if (lm_env && (hp.v41 || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3) &&
-        (stages.size() >= 2 || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3) &&
-        pctl && rio && plan.size() >= 2 && lm_ring <= kRingCap &&
+    if (lm_env && (hp.v41 || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::ernie) &&
+        (stages.size() >= 2 || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3) &&   // (ERNIE-5.5: 2 GPUs - stop_layers' rollback)
+        ((pctl && rio) || hp.arch == Arch::ernie) && plan.size() >= 2 && lm_ring <= kRingCap &&
         std::all_of(plan.begin(), plan.end(), [&](int T) { return mode_of(T) == 0; })) {
         const Stage& g0 = *stages[0];
         const size_t cap = g0.lend_bytes(g0.lendable_lm()),
                      base = Stage::prompt_bytes(*this, TM, sub, lm_ring, g0.last, g0.di, 0, g0.cand_rows());
         auto fits_g0 = [&](int k) { return base + g0.lm_extra_bytes(TM, k) <= cap; };
         auto fits_g1 = [&](int k) {
-            if (!(hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3) || stages.size() < 2) return false;
+            if (!(hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::ernie) || stages.size() < 2) return false;
             const Stage& g1 = *stages[1];
             const size_t cap1 = g1.lend_bytes(g1.lendable_lm()),
                          base1 = Stage::prompt_bytes(*this, TM, sub, lm_ring, g1.last, g1.di, 0, g1.cand_rows());
@@ -4990,9 +5076,13 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         };
         for (int k = std::min<int>(lm_max, (int) plan.size()); k >= 2 && lm_k == 0; --k) {
             if (!fits_g0(k)) continue;
-            if (hp.arch == Arch::inkling2 && stages.size() >= 2 && !fits_g1(k)) continue;
+            if ((hp.arch == Arch::inkling2 || hp.arch == Arch::ernie) && stages.size() >= 2 && !fits_g1(k)) continue;
             lm_k = k;
             if (fits_g1(k)) lm_k1 = k;
+        }
+        if (lm_k == 0 && hp.arch == Arch::ernie) {
+            for (int k = std::min<int>(lm_max, (int) plan.size()); k >= 2 && lm_k == 0; --k)
+                if (fits_g0(k)) lm_k = k;
         }
         fprintf(stderr, "strata-x: layer-major: %zu chunks of up to %d tokens in windows of %d (GPU %d's loan: %.2f of %.2f GiB%s)\n",
                 plan.size(), TM, lm_k, g0.dev, lm_k > 0 ? (double) (base + g0.lm_extra_bytes(TM, lm_k)) / 1073741824.0 : 0.0,
@@ -5003,7 +5093,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         // Not kept; the hot ones still are (STRATA_DSV41_PROMPT_HOT).  Where a record is read from changes no result.
         // STRATA_DSV41_KEEP_LONG_ONE=1: kept as before
         static const bool keep_long_one = ssd_policy::ssd_env("KEEP_LONG_ONE") && ssd_policy::ssd_env("KEEP_LONG_ONE")[0] == '1';
-        if (lm_k >= (int) plan.size() && !keep_long_one) {
+        if (rio && lm_k >= (int) plan.size() && !keep_long_one) {
             std::lock_guard<std::mutex> lk(rio->mu);
             if (rio->long_now) {
                 rio->long_now = false;
@@ -5092,7 +5182,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     // chunk's layers (DeepSeek-V4.1 on two or more stages, a call the serving layer controls: never an image span, which is
     // read whole)
     static const bool stop_env = ssd_policy::ssd_env("STOP_LAYERS") && ssd_policy::ssd_env("STOP_LAYERS")[0] == '1';
-    stop_layers = (stop_env || lm_k > 0) && (hp.v41 || hp.arch == Arch::inkling2) && stages.size() >= 2 && pctl != nullptr;
+    stop_layers = (stop_env || lm_k > 0) && (hp.v41 || hp.arch == Arch::inkling2 || hp.arch == Arch::ernie) && stages.size() >= 2 && pctl != nullptr;
     // moex (#76): opt-in STRATA_DSV41_EG_FIRST=1, a layer-major call's engram reads first (Impl::eg_first).  Off: with the
     // record reads held while each fetch ran, the cold 44K read took 650.4 s against 204.5 s without (the drive in its slow
     // mode, 2026-10-21) - every read waited behind the slowest
@@ -5369,6 +5459,19 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
             if (!gp->ik_dspark_ensure_tap_host(need_slots, TM, err)) return false;
         }
     }
+    const int pt_lvl = prefill_timing_level();
+    double pt_lend_ms = 0;
+    double pt_moe0[8] = {}, pt_wait0[8] = {};
+    int64_t pt_str0[8] = {};
+    if (pt_lvl > 0) {
+        for (size_t i = 0; i < 8; ++i) g_pf_time[i] = {};
+        for (size_t i = 0; i < std::min<size_t>(stages.size(), 8); ++i) {
+            pt_moe0[i] = stages[i]->st.ms_prefill_moe;
+            pt_wait0[i] = stages[i]->st.ms_prefill_wait;
+            pt_str0[i] = stages[i]->st.streamed;
+        }
+        pt_lend_ms = ms_since(t_lend);
+    }
     const auto t0 = clk::now();
     // stage si runs chunk c; hands its rows on and starts stage si + 1's run of the chunk on its own thread
     std::vector<std::future<bool>> next(stages.size());
@@ -5386,7 +5489,9 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         if (ik_dsp) g.ikd.tap_slot = g.last ? 0 : hb[si];
         // Hy4-flash's Engram: the chunk's rows for this stage's layers, queued before its layers (toks: the whole prompt's)
         if (heg && !hy4_eg_chunk(g, toks + c0, p0, T, errs[si])) return false;
+        const auto t_chunk_s = clk::now();
         if (!g.prompt_chunk(tk, hin, T, p0, g.last ? toks + c0 + 1 : nullptr, n_next, errs[si])) return false;
+        if (pt_lvl > 0 && si < 8) g_pf_time[si].stage_wall_ms += ms_since(t_chunk_s);
         if (g.chunk_stopped) {   // moex (#78): a stop inside the chunk - no cut, no progress, nothing handed on
             pctl->stopped = true;
             return true;
@@ -5434,10 +5539,11 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         std::vector<Ck> cks;   // the chunks as the chunk loop below cuts them
         for (int c0 = 0; c0 < n; ++pi) {
             int T = pi < plan.size() ? plan[pi] : std::min(TM, n - c0);
-            for (int64_t cut : pctl->cuts) {
-                const int64_t rel = cut - pos0 - c0;
-                if (rel > 0 && rel < T) T = (int) rel;
-            }
+            if (pctl)
+                for (int64_t cut : pctl->cuts) {
+                    const int64_t rel = cut - pos0 - c0;
+                    if (rel > 0 && rel < T) T = (int) rel;
+                }
             cks.push_back({c0, T});
             c0 += T;
         }
@@ -5482,7 +5588,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         } deep_ring_end{*this, deep_ring_active, prev_deep_cap, prev_deep_le};
         const size_t wk = (size_t) (lm_w > 0 ? lm_w : lm_k);   // (moex, §63: a host window's chunks)
         for (size_t a = 0; a < cks.size() && ok; a += wk) {
-            if (pctl->stopped.load() || (pctl->stop && pctl->stop())) {
+            if (pctl && (pctl->stopped.load() || (pctl->stop && pctl->stop()))) {
                 pctl->stopped = true;
                 break;
             }
@@ -5534,7 +5640,9 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                 ok = false;
                 break;
             }
+            const auto t_win0 = clk::now();
             const bool w_ok = g0.prompt_window(w, errs[0]);
+            if (pt_lvl > 0) g_pf_time[0].stage_wall_ms += ms_since(t_win0);
             g0.lm_release = false;
             g0.lm_release_dpin_only = false;
             if (!w_ok) {
@@ -5542,28 +5650,30 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                 break;
             }
             if (g0.chunk_stopped) {
-                pctl->stopped = true;
+                if (pctl) pctl->stopped = true;
                 break;
             }
             // the window's checkpoints: this stage's part from its copy of the state at each cut in it
-            for (size_t i = a; i < b; ++i) {
-                const int64_t pe = pos0 + cks[i].c0 + cks[i].T;
-                if (!pctl->on_cut || !std::binary_search(pctl->cuts.begin(), pctl->cuts.end(), pe)) continue;
-                if (const Stage::RunSnap* r = g0.run_snap_at(pe)) {
-                    g0.lm_snap_src = r->d;
-                    pctl->on_cut(0, pe);
-                    g0.lm_snap_src = nullptr;
-                }
-            }
-            if (stages.size() == 1) {
+            if (pctl)
                 for (size_t i = a; i < b; ++i) {
                     const int64_t pe = pos0 + cks[i].c0 + cks[i].T;
-                    pctl->done = pe;
-                    if (pctl->progress && !pctl->progress(pe)) {
-                        pctl->stopped = true;
-                        break;
+                    if (!pctl->on_cut || !std::binary_search(pctl->cuts.begin(), pctl->cuts.end(), pe)) continue;
+                    if (const Stage::RunSnap* r = g0.run_snap_at(pe)) {
+                        g0.lm_snap_src = r->d;
+                        pctl->on_cut(0, pe);
+                        g0.lm_snap_src = nullptr;
                     }
                 }
+            if (stages.size() == 1) {
+                if (pctl)
+                    for (size_t i = a; i < b; ++i) {
+                        const int64_t pe = pos0 + cks[i].c0 + cks[i].T;
+                        pctl->done = pe;
+                        if (pctl->progress && !pctl->progress(pe)) {
+                            pctl->stopped = true;
+                            break;
+                        }
+                    }
                 continue;
             }
             // the hand-off: the next stage must be done with the window before (it reads the same buffers)
@@ -5571,7 +5681,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                 ok = false;
                 break;
             }
-            if (pctl->stopped.load()) break;
+            if (pctl && pctl->stopped.load()) break;
             const bool hostw = b - a > g0.lmw.size();   // (moex, §63: its rows came back to host memory in the hand-off's layout)
             auto hand = [&, hoff](size_t k) {   // chunk k of the window's buffer (a host call's: its host rows, whatever its size)
                 return lm_w > 0 ? reinterpret_cast<float*>(g0.lmh[hoff + k]) : k < 2 ? g0.h_hand[k] : g0.h_lm[k - 2];
@@ -5603,26 +5713,29 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                 s1 = std::async(std::launch::async, [&, a, b, tap_off, w1 = std::move(w1)] {
                     Stage& g1 = *stages[1];
                     if (ik_dsp) g1.ikd.tap_in_base = tap_off;
+                    const auto t_win1 = clk::now();
                     if (!g1.prompt_window(w1, errs[1])) return false;
+                    if (pt_lvl > 0) g_pf_time[1].stage_wall_ms += ms_since(t_win1);
                     if (g1.chunk_stopped) {
-                        pctl->stopped = true;
+                        if (pctl) pctl->stopped = true;
                         return true;
                     }
-                    for (size_t i = a; i < b; ++i) {
-                        const int64_t pe = pos0 + cks[i].c0 + cks[i].T;
-                        if (pctl->on_cut && std::binary_search(pctl->cuts.begin(), pctl->cuts.end(), pe)) {
-                            if (const Stage::RunSnap* r = g1.run_snap_at(pe)) {
-                                g1.lm_snap_src = r->d;
-                                pctl->on_cut(1, pe);
-                                g1.lm_snap_src = nullptr;
+                    if (pctl)
+                        for (size_t i = a; i < b; ++i) {
+                            const int64_t pe = pos0 + cks[i].c0 + cks[i].T;
+                            if (pctl->on_cut && std::binary_search(pctl->cuts.begin(), pctl->cuts.end(), pe)) {
+                                if (const Stage::RunSnap* r = g1.run_snap_at(pe)) {
+                                    g1.lm_snap_src = r->d;
+                                    pctl->on_cut(1, pe);
+                                    g1.lm_snap_src = nullptr;
+                                }
+                            }
+                            pctl->done = pe;
+                            if (pctl->progress && !pctl->progress(pe)) {
+                                pctl->stopped = true;
+                                break;
                             }
                         }
-                        pctl->done = pe;
-                        if (pctl->progress && !pctl->progress(pe)) {
-                            pctl->stopped = true;
-                            break;
-                        }
-                    }
                     return true;
                 });
             } else {
@@ -5630,7 +5743,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                     for (size_t i = a; i < b; ++i) {
                         if (ik_dsp) stages[1]->ikd.tap_in_base = tap_off + (int) (i - a);
                         if (!run(1, nullptr, hand(i - a), cks[i].T, pos0 + cks[i].c0, cks[i].c0)) return false;
-                        if (pctl->stopped.load()) return true;
+                        if (pctl && pctl->stopped.load()) return true;
                     }
                     return true;
                 });
@@ -5793,6 +5906,30 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         gp->lm_win = 0;
     }
     if (rio) rio->us_refill.fetch_add((int64_t) (ms_since(t_refill) * 1000.0), std::memory_order_relaxed);
+    if (pt_lvl > 0) {
+        const double pt_refill_ms = ms_since(t_refill);
+        const double pt_total_ms = ms_since(t_all);
+        fprintf(stderr, "strata-x: prefill timing (%d tok, %zu chunks, lm=%d/%d): total=%.1f ms lend=%.1f ms refill=%.1f ms\n",
+                n, plan.size(), lm_k, lm_k1, pt_total_ms, pt_lend_ms, pt_refill_ms);
+        for (size_t i = 0; i < std::min<size_t>(stages.size(), 8); ++i) {
+            const Stage& g = *stages[i];
+            const PrefillPhaseTiming& pt = g_pf_time[i];
+            const double dmoe = g.st.ms_prefill_moe - pt_moe0[i];
+            const double dwait = g.st.ms_prefill_wait - pt_wait0[i];
+            const int64_t dstr = g.st.streamed - pt_str0[i];
+            if (pt_lvl >= 2)
+                fprintf(stderr,
+                        "  GPU %d (L%lld..%lld): wall=%.1f ms | hca=%.1f ms (%d) dsa=%.1f ms (%d) ffn_in=%.1f ms moe=%.1f ms (wait=%.1f ms) dense=%.1f ms mix_out=%.1f ms | streamed=%lld lent=%lld\n",
+                        g.dev, (long long) g.lb, (long long) g.le - 1, pt.stage_wall_ms, pt.attn_hca_ms, pt.attn_hca_n,
+                        pt.attn_dsa_ms, pt.attn_dsa_n, pt.ffn_front_ms, pt.moe_ms, dwait, pt.dense_ms, pt.mix_out_ms,
+                        (long long) dstr, (long long) g.st.lent_slots);
+            else
+                fprintf(stderr,
+                        "  GPU %d (L%lld..%lld): wall=%.1f ms | moe_phase=%.1f ms (wait=%.1f ms) | streamed=%lld lent=%lld\n",
+                        g.dev, (long long) g.lb, (long long) g.le - 1, pt.stage_wall_ms, dmoe, dwait,
+                        (long long) dstr, (long long) g.st.lent_slots);
+        }
+    }
     reset_dev_cache();
     if (!ok) {
         for (const auto& e : errs)

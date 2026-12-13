@@ -123,6 +123,11 @@ void mhc_pre_w(const float* R, const float* coef, float* out, int n, int T, void
 void mhc_mix_in_w1(const float* part, int S, const float* scale3, const float* base24, float* mixes, float* coef, float* cpre,
                    const float* R, float* cur, const float* norm_w, int n, float eps, int iters, float rms_eps, void* stream);
 void mhc_post_w(const float* x, float* R, const float* coef, int n, int T, void* stream);
+/// Opt-in (STRATA_ERNIE_FUSE=1): optional add `shared` into `x`, mHC post-mix into `R`, and (when `flat` is non-null)
+/// next half's ERNIE flat-stream RMS (`1 / (sqrt(mean(R^2)) + eps)`) in one launch (n <= 4096, T <= 8) - the RMS's sum in
+/// another order than rms_eo_kernel's: not its last bits.
+void mhc_post_rms_eo_w(const float* x, const float* shared, float* R, const float* coef, float* flat, int n, float eps, int T,
+                       void* stream);
 void mhc_mean_w(const float* R, float* out, int n, int T, void* stream);
 
 /// The conv over T tokens in order: x/out (T, channels); the state slides T times.
@@ -214,13 +219,16 @@ void bf16_widen(const uint16_t* src, float* dst, size_t n, void* stream);
 void gemv_fp8_w(const uint8_t* W, const uint8_t* S, const float* x, float* y, int n_in, int n_out, int T, void* stream);
 /// moex (the hill-climb): y_a = A x and y_b = B x (T 1) in ONE launch, each row by the kernel a one-column call would run
 /// (FP8: kDtFP8 codes + scales; BF16: the preload kernel) - the same bits; false (nothing launched) where a row's kernel would
-/// differ (T > 1, no BF16 preload, STRATA_X_PAIR=0): the caller runs the two calls
+/// differ (T > 1, no BF16 preload, STRATA_X_PAIR=0): the caller runs the two calls.  STRATA_X_FP8_MMA=4: a 16-byte pair kernel
+/// of its own (another order of the sums - not the two calls' bits)
 bool gemv_pair_w(const void* Wa, const uint8_t* Sa, bool a_fp8, float* ya, int na, const void* Wb, const uint8_t* Sb, bool b_fp8,
                  float* yb, int nb, const float* x, int n_in, int T, void* stream);
 /// moex (DSV41_BACKLOG #138): H groups of the above in one launch - group h takes W / S / x / y at its own offset
-/// (n_out x n_in weights, T x n_in input, T x n_out output), each group's rows bitwise its own call's.  T 1..8.
+/// (n_out x n_in weights, T x n_in input, T x n_out output), each group's rows bitwise its own call's (not under
+/// STRATA_X_FP8_MMA=4's one-row kernels).  T 1..8.  Optional `gate` (T == 1 only, length H * n_out): multiplies each output
+/// by sigmoid(gate) in place (opt-in STRATA_ERNIE_FUSE=1).
 void gemv_fp8_heads(const uint8_t* W, const uint8_t* S, const float* x, float* y, int n_in, int n_out, int T, int H,
-                    void* stream);
+                    void* stream, const float* gate = nullptr);
 /// n FP8 values (row-major, a scale for every 32) widened to F32, exactly as bf16_widen widens their BF16 copies
 void fp8_widen(const uint8_t* src, const uint8_t* S, float* dst, size_t n, void* stream);
 /// moex (ERNIE55_PLAN, opt-in STRATA_X_TC3=1): the same values as BF16 (exact: fp8_widen's floats have zero low halves)
@@ -228,6 +236,9 @@ void fp8_bf16(const uint8_t* src, const uint8_t* S, uint16_t* dst, size_t n, voi
 /// x (n floats) as three BF16 planes hi, mid, lo with x = hi + mid + lo exactly (2^-110 <= |x| < about 3.40e38, BF16's
 /// overflow: the bits 0x7F7F8000); a NaN x gets a NaN hi part (mid and lo -0), so its products stay NaN
 void split3_bf16(const float* x, uint16_t* parts, size_t n, void* stream);
+/// Opt-in STRATA_X_TC3=2 / =3: 2-plane (hi+mid, 16-bit mantissa) and 1-plane (hi, BF16) activation splits
+void split2_bf16(const float* x, uint16_t* parts, size_t n, void* stream);
+void split1_bf16(const float* x, uint16_t* parts, size_t n, void* stream);
 /// gemv_f32_w for a few long rows, T <= 8: each row split gemv_f32_split_parts(n_in) ways across blocks, the partial sums
 /// (part: T * n_out * parts floats) reduced in a fixed order - the same products, summed in another order
 int gemv_f32_split_parts(int n_in);
@@ -296,6 +307,8 @@ void moe_combine_rows(const float* Dm, const int32_t* inv, const float* weights,
                       int k, int T, void* stream);
 /// (A, B, C) -> (B, A, C): token-major <-> head-major for the per-head absorptions.
 void permute_abc(const float* src, float* dst, int A, int B, int C, void* stream);
+/// permute_abc with sigmoid gate multiply on the output (dst[o] = src[i] * sigmoid(gate[o])): fuses permute + hy4_gate_mul.
+void permute_abc_gate(const float* src, const float* gate, float* dst, int A, int B, int C, void* stream);
 /// LayerNorm per row (rows, cols).
 void layer_norm_w(const float* x, const float* w, const float* b, float* y, int rows, int cols, float eps, void* stream);
 

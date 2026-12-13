@@ -80,8 +80,8 @@ static bool recycling(const Engine::Impl& m) {
 /// VRAM slots are built by init_cache, once the slots are sized.
 bool Engine::Impl::load_experts(std::string& err) {
     // SSD-streamed or packed MoE models: pack record files (DSV4.1) or GGUF virtual records (ssd_tier.cpp)
-    if (!opt.experts_gguf.empty() && !hp.v41 && hp.arch != Arch::inkling2 && hp.arch != Arch::bailingmoe3)
-        return fail(err, "--experts-gguf is supported for DeepSeek-V4.1, Inkling 2, and Ling-3 only");
+    if (!opt.experts_gguf.empty() && !hp.v41 && hp.arch != Arch::inkling2 && hp.arch != Arch::bailingmoe3 && hp.arch != Arch::ernie)
+        return fail(err, "--experts-gguf is supported for DeepSeek-V4.1, Inkling 2, Ling-3, and ERNIE-5.5 only");
     if (hp.v41 || !opt.experts_gguf.empty())
         return opt.experts_gguf.empty() ? load_experts_records(err) : load_experts_gguf(err);
     for (int64_t il = hp.n_dense; il < n_xl; ++il) {

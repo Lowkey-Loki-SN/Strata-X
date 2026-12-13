@@ -273,7 +273,10 @@ private:
     // (kIdle, kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
+    struct alignas(64) WorkerState {
+        std::atomic<int32_t> s{kParked};
+    };
+    std::unique_ptr<WorkerState[]> wstate_;
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
@@ -321,12 +324,18 @@ private:
     /// moex (DSV41_BACKLOG #94), opt-in STRATA_POOL_PIPELINE=1: run_split_multi_native's two phases as one batch (mode 8) -
     /// its gate/up tasks, then its down tasks, claimed in that order; an expert's down rows start once its own gate/up rows are
     /// in and quantized (the task that finishes them quantizes it, where the host did every expert's between the phases), not
-    /// after every expert's.  Every row is the same dot product: the same bits
-    bool pipeline_ = false;
+    /// after every expert's.  Every row is the same dot product: the same bits.
+    /// Opt-in STRATA_POOL_PIPELINE=2 (mode 9): cache-line-aligned per-expert task slices (no cross-expert tasks, no 64B false
+    /// sharing on ff/out) with expert-major pipeline order and optional intra-expert stride spreading.
+    int pipeline_ = 0;
     int64_t mrows_gu_ = 0, mrows_dn_ = 0;
     int mtasks_gu_ = 1, mtasks_dn_ = 1, mspread_gu_ = 1, mspread_dn_ = 1;
-    std::unique_ptr<std::atomic<int64_t>[]> gu_left_;    // per expert of the batch: its gate/up rows not yet done
-    std::unique_ptr<std::atomic<uint32_t>[]> dn_ready_;  // per expert: 1 once its down rows' activations are quantized
+    int p_gu_ = 1, p_dn_ = 1, rpt_gu_ = 16, rpt_dn_ = 16;
+    struct alignas(64) PipeSlot {
+        std::atomic<int64_t> gu_left{0};
+        std::atomic<uint32_t> dn_ready{0};
+    };
+    std::unique_ptr<PipeSlot[]> pipe_;   // per expert of the batch, padded to its own cache line
     void native_rows(int mode, int e, int r0, int r1);   // mode 5: expert e's gate/up rows [r0, r1), 6: its down rows
     void native_quant_expert(int e);                     // expert e's SwiGLU rows quantized for its down rows
     PoolAffinity affinity_ = PoolAffinity::All;

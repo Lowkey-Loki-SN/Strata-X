@@ -124,7 +124,11 @@ inline bool dsv41_cand_keys() {
     return on;
 }
 
-/// DSpark's (V4.1) captured draft graphs: STRATA_DSV41_DSPARK_GRAPH=1 (read once; dspark.cpp and the drafter's load ask it)
+/// 32 BF16 values as kDtFP8's E4M3 codes and scale byte (engine.cpp's FP8-dense packing): true when those give the values
+/// exactly (dspark.cpp: the ERNIE-5.5 drafter's FP8-origin BF16 matrices back to FP8)
+bool bf16_pack_fp8_block(const uint16_t* x, uint8_t* q, uint8_t& sc);
+
+/// DSpark's (V4.1 / ERNIE-5.5) captured draft graphs: STRATA_DSV41_DSPARK_GRAPH=1 (read once; dspark.cpp and the drafter's load ask it)
 inline bool dsv41_dspark_graph_env() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DSV41_DSPARK_GRAPH");
@@ -485,7 +489,7 @@ public:
     bool alloc_decode(std::string& err);
     bool graph_ready(int T, bool keep, std::string& err);   // captured on the second use of a variant
     bool capture_window(int T, bool keep, std::string& err);
-    void layer_graph_body(int il, int T, bool keep);
+    void layer_graph_body(int il, int T, bool keep, bool& flat_ok);
     bool service_moe(int il, int T, std::string& err, std::atomic<bool>* notify_after_doorbell = nullptr,
                      const std::atomic<bool>* wait_before_release = nullptr,
                      const std::atomic<bool>* abort_wait = nullptr);   // the host's half of a MoE layer: doorbell, misses, release
@@ -635,7 +639,7 @@ public:
     void hy4_attn(int il, int64_t pos0, int T, const float* in, float* out_r);
     void hy4_engram(int il, int j, int r0, int T, const uint8_t* rows_base, const float* valid_base, int cap);
     void hy4_moe_in(int il, int T);                   ///< the experts' latent input xl = routed_down(cur), its Q8_1 columns
-    void hy4_moe_out(int il, int T, float* out_r);     ///< out = routed_up(hml) + shared, then the MLP's post-norm
+    void hy4_moe_out(int il, int T, float* out_r, bool skip_shared_add = false);   ///< out = routed_up(hml) + shared, then the MLP's post-norm
     // ERNIE-5.5-Flash (ernie.cpp): the attention of an HCA layer (DeepSeek-V4's ratio 128) or a DSA layer (Hy4's MLA over
     // the lightning indexer's positions and the window), each with the output gate and VHA
     void ernie_attn(int il, int64_t pos0, int T, const float* in, float* out_r);
@@ -866,10 +870,10 @@ public:
     void gemv_dt(const DT& w, const float* x, float* y, int n_in, int n_out, int T);
     /// per-head products (H heads of [n_out x n_in], head-major rows x_hm (H, T, n_in) -> y_hm (H, T, n_out)): one MMQ
     /// launch with the heads as experts on a prompt sub-batch; heads_q8_0 / per-head MMVQ on a window
-    void heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_in, int n_out, int T);
+    void heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_in, int n_out, int T, const float* gate = nullptr);
 
     // a layer's parts, T tokens (T <= SB for the mixers): rows passed explicitly
-    void mhc_half(int il, int T, const float* Rr, float* cur_r, float* coef_r, bool attn);
+    void mhc_half(int il, int T, const float* Rr, float* cur_r, float* coef_r, bool attn, bool flat_valid = false);
     void kda(int il, int T, const float* in, float* out_r, bool keep);
     void dsa(int il, int64_t pos0, int T, const float* in, float* out_r);
     void gqa(int il, int64_t pos0, int T, const float* in, float* out_r);   ///< MiMo
@@ -949,11 +953,12 @@ public:
     bool route_publish(int il, int T, const int32_t* tok_d, const float* pen);   ///< moex (#112): route() + the doorbell's publish
     /// the family's layer-half front (mHC's read + norm, or the pre-norm) and back (mHC's write, or the residual add), and
     /// the attention half's mixer
-    void mix_in(int il, int T, const float* Rr, float* cur_r, float* coef_r, bool attn);
-    void mix_out(int il, int T, const float* x, float* Rr, const float* coef_r, bool attn);
+    void mix_in(int il, int T, const float* Rr, float* cur_r, float* coef_r, bool attn, bool flat_valid = false);
+    void mix_out(int il, int T, const float* x, float* Rr, const float* coef_r, bool attn,
+                 const float* add_in = nullptr, bool make_flat = false);
     void attention(int il, int64_t pos0, int T, const float* in, float* out_r, bool keep);
     void swiglu_ffn(int il, int T, const DT& gate, const DT& up, const DT& down, float limit, const float* in,
-                    float* out_r);
+                    float* out_r, bool keep_xq = true);
     bool moe_window(int il, int T, std::string& err);   ///< a decode window's MoE (T <= kTmax): VRAM hits + CPU pool
     void gpu_expert(int il, int t, const uint8_t* slot, float* row_out);
     /// one trunk layer over a window (T <= kTmax: the decode path; the probes)
@@ -2104,7 +2109,9 @@ struct Engine::Impl {
         void* dense = nullptr;                      ///< its dense weights on the last GPU
         std::map<std::string, DT> t;
         bool v41 = false;                           ///< DeepSeek-V4.1's drafter (dsv41.cpp): from the trunk's GGUF and pack
-        DT conf;                                    ///< V4.1: the confidence head, F32 [n_embd + rank] on the last GPU
+        bool ernie = false;                         ///< ERNIE-5.5's drafter (dspark.cpp): standalone ernie55_dspark GGUF
+        bool has_conf = false;                      ///< confidence head present (v41 or ernie)
+        DT conf;                                    ///< V4.1 / ERNIE: the confidence head, F32 [n_embd + rank] on the last GPU
         uint16_t *w1_bf16 = nullptr, *w2_bf16 = nullptr;   ///< opt-in BF16 copies of Markov embed/head (STRATA_DSV41_DSPARK_BF16_MARKOV=1)
         /// opt-in STRATA_DSV41_DSPARK_VRAM_MIB=N (V4.1, the captured blocks graph): the most routed experts' blobs on the last
         /// GPU.  A block's routed pairs whose expert is resident run in the grouped GPU kernels, as the trunk's VRAM tier's
@@ -2123,6 +2130,7 @@ struct Engine::Impl {
     };
     std::unique_ptr<Dspark> dsp;
     bool load_dspark_v41(std::string& err);   ///< dsv41.cpp: the deepseek41 GGUF's dspark.* tensors, the pack's M<j>.bin
+    bool load_dspark_ernie(std::string& err); ///< dspark.cpp: standalone ernie55_dspark GGUF (3 SWA-only HCA + latent MoE blocks)
     bool load_dspark(std::string& err);   ///< after bind_layers, before load_experts (its RAM comes first)
     /// DeepSeek-V4's NextN head from its own GGUF (dsv4_mtp.cpp; EngineOptions::draft_mtp): L[n_layer], a ratio-0 block on
     /// the last GPU; its routed experts in their own pinned RAM arena (the CPU pool); its embedding (the file mapping, host),
@@ -2567,5 +2575,19 @@ struct Engine::Impl {
     bool prompt(const int32_t* toks, int n, int64_t pos0, int n_avail, std::string& err);   ///< prompt.cpp
     int choose_chunk(int n, int cap = 0) const;   ///< prompt.cpp; cap: the largest chunk to consider (0: the auto / opt cap)
 };
+
+/// Opt-in (STRATA_ERNIE_FUSE=1): ERNIE-5.5 kernel fusions (VHA + RoPE / gate, the HCA compressor's one-token step, the
+/// attention gate in wo_a's FP8 kernel or its permute, mhc_post + the next half's RMS, gemv_pair_w pairs).  Not FUSE=0's bits:
+/// the RMS's sum runs in another order (and, under STRATA_X_FP8_MMA=4, the pairs' kernel too).
+inline bool ernie_fuse_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_ERNIE_FUSE");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
+/// True when a dense tensor's projection reads Q8_1 activations (quantized) rather than F32 rows (F32 / BF16=30 / FP8).
+inline bool dt_needs_q(const DT& w) { return w.d && !(w.type == 30 || w.type == kDtFP8 || w.type == 0); }
 
 }  // namespace strata::x

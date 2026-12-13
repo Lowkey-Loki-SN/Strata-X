@@ -759,6 +759,8 @@ __global__ void __launch_bounds__(256) attend_kernel(const float* __restrict__ q
 }
 
 /// grid (H, T): a token's chunks joined, its head's sink in the denominator.
+/// `use_log2`: the partials' maxima are in the log2 domain (attend_mma_kernel): exp2f, and the sink times log2 e.
+template <bool use_log2>   // (a template parameter: <false> is the kernel as it was, its code unchanged)
 __global__ void __launch_bounds__(256) attend_merge_kernel(const float* __restrict__ partial, const float* __restrict__ sinks,
                                                            float* __restrict__ ctx, int n_chunks, int H, int n_top, int kp,
                                                            int window, int sparse, int64_t pos0_arg,
@@ -767,17 +769,384 @@ __global__ void __launch_bounds__(256) attend_merge_kernel(const float* __restri
     const int64_t p = pos_of(pos_dev, pos0_arg) + t;
     const int nc = ((counts ? counts[t] : n_cells_of(p, n_top, kp, window, sparse != 0)) + kAc - 1) / kAc;
     const float* base = partial + ((size_t) t * H + h) * n_chunks * kPart;
-    float M = sinks ? sinks[h] : -INFINITY;
-    for (int c = 0; c < nc; ++c) M = fmaxf(M, base[(size_t) c * kPart + kLat]);
-    float L = sinks ? expf(sinks[h] - M) : 0.0f;
-    for (int c = 0; c < nc; ++c) L += expf(base[(size_t) c * kPart + kLat] - M) * base[(size_t) c * kPart + kLat + 1];
-    const float inv = 1.0f / L;
-    float* out = ctx + ((size_t) t * H + h) * kLat;
-    for (int d = threadIdx.x; d < kLat; d += 256) {
-        float a = 0.0f;
-        for (int c = 0; c < nc; ++c) a += expf(base[(size_t) c * kPart + kLat] - M) * base[(size_t) c * kPart + d];
-        out[d] = a * inv;
+    if constexpr (!use_log2) {   // (the kernel as before, line for line)
+        float M = sinks ? sinks[h] : -INFINITY;
+        for (int c = 0; c < nc; ++c) M = fmaxf(M, base[(size_t) c * kPart + kLat]);
+        float L = sinks ? expf(sinks[h] - M) : 0.0f;
+        for (int c = 0; c < nc; ++c) L += expf(base[(size_t) c * kPart + kLat] - M) * base[(size_t) c * kPart + kLat + 1];
+        const float inv = 1.0f / L;
+        float* out = ctx + ((size_t) t * H + h) * kLat;
+        for (int d = threadIdx.x; d < kLat; d += 256) {
+            float a = 0.0f;
+            for (int c = 0; c < nc; ++c) a += expf(base[(size_t) c * kPart + kLat] - M) * base[(size_t) c * kPart + d];
+            out[d] = a * inv;
+        }
+    } else {   // (attend_mma_kernel's partials: their maxima in the log2 domain - exp2f, and the sink times log2 e)
+        constexpr float kLog2e = 1.4426950408889634f;
+        const float sk = sinks ? sinks[h] * kLog2e : -INFINITY;
+        float M = sk;
+        for (int c = 0; c < nc; ++c) M = fmaxf(M, base[(size_t) c * kPart + kLat]);
+        float L = sinks ? exp2f(sk - M) : 0.0f;
+        for (int c = 0; c < nc; ++c) L += exp2f(base[(size_t) c * kPart + kLat] - M) * base[(size_t) c * kPart + kLat + 1];
+        const float inv = 1.0f / L;
+        float* out = ctx + ((size_t) t * H + h) * kLat;
+        for (int d = threadIdx.x; d < kLat; d += 256) {
+            float a = 0.0f;
+            for (int c = 0; c < nc; ++c) a += exp2f(base[(size_t) c * kPart + kLat] - M) * base[(size_t) c * kPart + d];
+            out[d] = a * inv;
+        }
     }
+}
+
+// Opt-in STRATA_HY4_MMA_ATTN=1: Tensor-Core hi+lo FP16 attention for 576-dim MLA (512 latent + 64 RoPE).
+// Mirrors dsv4_kernels.cu's attn_mma_kernel: 4 warps x 128 latent dims + 16 RoPE dims each = 576 K dims, 512 V dims.
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define STRATA_HY4_MMA 1
+#else
+#define STRATA_HY4_MMA 0
+#endif
+
+constexpr int kHyAmCh = 32;
+constexpr int kHyAmDims = 128;      ///< latent dims per warp (4 x 128 = 512 = kLat)
+constexpr int kHyAmRope = 16;       ///< RoPE dims per warp (4 x 16 = 64 = kRow - kLat)
+constexpr int kHyAmStride = 152;    ///< 144 + 8 pad halves per staged row (304 B, bank-conflict-free for ldmatrix)
+constexpr int kHyAmThreads = 128;
+
+struct Hy4AmSmem {
+    __half kv[4][kHyAmCh][kHyAmStride];   // 38,912 B
+    float part[4][16][kHyAmCh + 1];       // 8,448 B (part[0] reused as softmax weights p)
+    float alpha[16], lsum[16], mrow[16], qmax[4];   // 208 B -> total 47,568 B (< 48 KB, 2 blocks/SM)
+};
+
+__device__ __forceinline__ void hy_mma16816(float* c, const uint32_t* a, const uint32_t* b) {
+#if STRATA_HY4_MMA
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+__device__ __forceinline__ void hy_ldsm_x4(uint32_t* r, const void* p) {
+#if STRATA_HY4_MMA
+    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+#endif
+}
+__device__ __forceinline__ void hy_ldsm_x2(uint32_t* r, const void* p) {
+#if STRATA_HY4_MMA
+    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r[0]), "=r"(r[1])
+                 : "r"(a));
+#endif
+}
+__device__ __forceinline__ void hy_ldsm_x4_t(uint32_t* r, const void* p) {
+#if STRATA_HY4_MMA
+    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+#endif
+}
+__device__ __forceinline__ void hy_cp16(void* smem, const void* gmem, bool valid) {
+#if STRATA_HY4_MMA
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+#endif
+}
+__device__ __forceinline__ void hy_cp_commit() {
+#if STRATA_HY4_MMA
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template <int N>
+__device__ __forceinline__ void hy_cp_wait() {
+#if STRATA_HY4_MMA
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
+__device__ __forceinline__ uint32_t hy_pack_h2(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__global__ void __launch_bounds__(kHyAmThreads, 2) attend_mma_kernel(const float* __restrict__ q, const __half* __restrict__ cache,
+                                                                     int64_t rows, const int32_t* __restrict__ cells, int max_cells,
+                                                                     int n_top, int kp, int window, const float* __restrict__ sinks,
+                                                                     float scale, float* __restrict__ ctx,
+                                                                     float* __restrict__ partial, int n_chunks, int H,
+                                                                     int64_t pos0_arg, const int64_t* __restrict__ pos_dev,
+                                                                     const int32_t* __restrict__ counts) {
+#if STRATA_HY4_MMA
+    constexpr float kLog2e = 1.4426950408889634f;
+    __shared__ __align__(16) Hy4AmSmem S;
+    const int chunk = blockIdx.x, hg = blockIdx.y, t = blockIdx.z;
+    const int64_t p = pos_of(pos_dev, pos0_arg) + t;
+    const bool sparse = cells != nullptr;
+    const int nc_all = counts ? counts[t] : n_cells_of(p, n_top, kp, window, sparse);
+    int c_begin = 0, c_end = nc_all;
+    if (n_chunks > 1) {
+        c_begin = chunk * kHyAmCh;
+        c_end = min(nc_all, c_begin + kHyAmCh);
+        if (c_begin >= c_end) return;
+    }
+    const int64_t first = sparse ? 0 : p - nc_all + 1;
+    const int32_t* cl = sparse ? cells + (size_t) t * max_cells : nullptr;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gid = lane >> 2, tig = lane & 3;
+    const int dim0 = warp * kHyAmDims;
+    const int rope0 = kLat + warp * kHyAmRope;
+    const float* qb = q + ((size_t) t * H + (size_t) hg * 16) * kRow;
+
+    float2 qf[9][4];
+    float qm = 0.0f;
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk)
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int row = gid + (r & 1) * 8, col = dim0 + kk * 16 + 2 * tig + (r >> 1) * 8;
+            qf[kk][r] = *reinterpret_cast<const float2*>(qb + (size_t) row * kRow + col);
+            qm = fmaxf(qm, fmaxf(fabsf(qf[kk][r].x), fabsf(qf[kk][r].y)));
+        }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int row = gid + (r & 1) * 8, col = rope0 + 2 * tig + (r >> 1) * 8;
+        qf[8][r] = *reinterpret_cast<const float2*>(qb + (size_t) row * kRow + col);
+        qm = fmaxf(qm, fmaxf(fabsf(qf[8][r].x), fabsf(qf[8][r].y)));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+    if (lane == 0) S.qmax[warp] = qm;
+    if (tid < 16) {
+        S.mrow[tid] = -INFINITY;
+        S.lsum[tid] = 0.0f;
+    }
+    __syncthreads();
+    qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
+    int qe = 0;
+    if (qm > 0.0f) frexpf(qm, &qe);
+    const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale * kLog2e, qe - 14);
+    uint32_t qh[9][4], ql[9][4];
+#pragma unroll
+    for (int kk = 0; kk < 9; ++kk)
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float2 x = qf[kk][r];
+            x.x *= qup;
+            x.y *= qup;
+            const __half2 hi = __floats2half2_rn(x.x, x.y);
+            const float2 hf = __half22float2(hi);
+            const __half2 lo = __floats2half2_rn(x.x - hf.x, x.y - hf.y);
+            qh[kk][r] = *reinterpret_cast<const uint32_t*>(&hi);
+            ql[kk][r] = *reinterpret_cast<const uint32_t*>(&lo);
+        }
+
+    auto row_of = [&](int k) -> const __half* {
+        if (k >= c_end) return nullptr;
+        const int64_t pos = sparse ? (int64_t) cl[k] : first + k;
+        return cache + (size_t) (pos % rows) * kRow;
+    };
+    auto issue = [&](const __half* row_lane) {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int idx = lane + 32 * j, c = idx >> 4, pc = idx & 15;
+            const __half* row = reinterpret_cast<const __half*>(__shfl_sync(0xffffffffu, (unsigned long long) row_lane, c));
+            const bool ok = row != nullptr;
+            hy_cp16(&S.kv[warp][c][pc * 8], (ok ? row : cache) + dim0 + pc * 8, ok);
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int idx = lane + 32 * j, c = idx >> 1, pc = idx & 1;
+            const __half* row = reinterpret_cast<const __half*>(__shfl_sync(0xffffffffu, (unsigned long long) row_lane, c));
+            const bool ok = row != nullptr;
+            hy_cp16(&S.kv[warp][c][kHyAmDims + pc * 8], (ok ? row : cache) + rope0 + pc * 8, ok);
+        }
+        hy_cp_commit();
+    };
+
+    float acc[16][4];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+    const int n_tiles = (c_end - c_begin + kHyAmCh - 1) / kHyAmCh;
+    issue(row_of(c_begin + lane));
+
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        const int k0 = c_begin + ti * kHyAmCh;
+        hy_cp_wait<0>();
+        __syncwarp();
+        // Q.K^T over 128 latent + 16 RoPE dims per warp
+        {
+            const __half* Kt = &S.kv[warp][0][0];
+#pragma unroll
+            for (int nt = 0; nt < kHyAmCh / 8; ++nt) {
+                float tg[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (int kk2 = 0; kk2 < 4; ++kk2) {
+                    uint32_t b[4];
+                    hy_ldsm_x4(b, Kt + (nt * 8 + (lane & 7)) * kHyAmStride + kk2 * 32 + (lane >> 3) * 8);
+                    hy_mma16816(tg, qh[2 * kk2], b);
+                    hy_mma16816(tg, ql[2 * kk2], b);
+                    hy_mma16816(tg, qh[2 * kk2 + 1], b + 2);
+                    hy_mma16816(tg, ql[2 * kk2 + 1], b + 2);
+                }
+                {
+                    uint32_t b2[2];
+                    hy_ldsm_x2(b2, Kt + (nt * 8 + (lane & 7)) * kHyAmStride + kHyAmDims + ((lane >> 3) & 1) * 8);
+                    hy_mma16816(tg, qh[8], b2);
+                    hy_mma16816(tg, ql[8], b2);
+                }
+                const int c = nt * 8 + 2 * tig;
+                S.part[warp][gid][c] = tg[0];
+                S.part[warp][gid][c + 1] = tg[1];
+                S.part[warp][gid + 8][c] = tg[2];
+                S.part[warp][gid + 8][c + 1] = tg[3];
+            }
+        }
+        __syncthreads();
+        // online softmax across the 4 warps' partials; write weights in place into S.part[0]
+        {
+            const int r = tid >> 3, sub = tid & 7;
+            float x[4], mx = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int c = sub * 4 + j;
+                x[j] = k0 + c < c_end ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c]) * qdown
+                                      : -INFINITY;
+                mx = fmaxf(mx, x[j]);
+            }
+#pragma unroll
+            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            const float m_old = S.mrow[r];
+            const float m_new = fmaxf(m_old, mx);
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
+                S.part[0][r][sub * 4 + j] = e;
+                sum += e;
+            }
+#pragma unroll
+            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            __syncwarp();
+            if (sub == 0) {
+                const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
+                S.alpha[r] = a;
+                S.lsum[r] = fmaf(S.lsum[r], a, sum);
+                S.mrow[r] = m_new;
+            }
+        }
+        __syncthreads();
+        // P.V over this warp's 128 latent dims
+        {
+            const __half* Vt = &S.kv[warp][0][0];
+            const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                acc[j][0] *= a0;
+                acc[j][1] *= a0;
+                acc[j][2] *= a1;
+                acc[j][3] *= a1;
+            }
+#pragma unroll
+            for (int ks = 0; ks < kHyAmCh / 16; ++ks) {
+                const int cA = ks * 16 + 2 * tig, cB = cA + 8;
+                const float p00 = S.part[0][gid][cA] * 16384.0f, p01 = S.part[0][gid][cA + 1] * 16384.0f;
+                const float p10 = S.part[0][gid + 8][cA] * 16384.0f, p11 = S.part[0][gid + 8][cA + 1] * 16384.0f;
+                const float p02 = S.part[0][gid][cB] * 16384.0f, p03 = S.part[0][gid][cB + 1] * 16384.0f;
+                const float p12 = S.part[0][gid + 8][cB] * 16384.0f, p13 = S.part[0][gid + 8][cB + 1] * 16384.0f;
+                uint32_t ah[4], al[4];
+                ah[0] = hy_pack_h2(p00, p01);
+                ah[1] = hy_pack_h2(p10, p11);
+                ah[2] = hy_pack_h2(p02, p03);
+                ah[3] = hy_pack_h2(p12, p13);
+                {
+                    const __half2* hh = reinterpret_cast<const __half2*>(ah);
+                    float2 f;
+                    f = __half22float2(hh[0]);
+                    al[0] = hy_pack_h2(p00 - f.x, p01 - f.y);
+                    f = __half22float2(hh[1]);
+                    al[1] = hy_pack_h2(p10 - f.x, p11 - f.y);
+                    f = __half22float2(hh[2]);
+                    al[2] = hy_pack_h2(p02 - f.x, p03 - f.y);
+                    f = __half22float2(hh[3]);
+                    al[3] = hy_pack_h2(p12 - f.x, p13 - f.y);
+                }
+#pragma unroll
+                for (int j2 = 0; j2 < 8; ++j2) {
+                    uint32_t b[4];
+                    const int m = lane >> 3;
+                    hy_ldsm_x4_t(b, Vt + (ks * 16 + (lane & 7) + (m & 1) * 8) * kHyAmStride + (j2 * 2 + (m >> 1)) * 8);
+                    hy_mma16816(acc[2 * j2], ah, b);
+                    hy_mma16816(acc[2 * j2], al, b);
+                    hy_mma16816(acc[2 * j2 + 1], ah, b + 2);
+                    hy_mma16816(acc[2 * j2 + 1], al, b + 2);
+                }
+            }
+        }
+        __syncwarp();
+        if (ti + 1 < n_tiles) issue(row_of(c_begin + (ti + 1) * kHyAmCh + lane));
+        // every warp's P.V above reads the weights in S.part[0]: all done before warp 0's next Q.K^T writes its partials
+        // there (the tile count is the block's, so every thread reaches the barrier)
+        __syncthreads();
+    }
+    __syncthreads();
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = gid + 8 * half, h = hg * 16 + r;
+        const float mr = S.mrow[r], lr = S.lsum[r];
+        if (n_chunks == 1) {
+            float inv;
+            if (sinks) {
+                const float sk = sinks[h] * kLog2e;
+                const float M = fmaxf(mr, sk);
+                const float a = exp2f(mr - M);
+                inv = (a / 16384.0f) / (lr * a + exp2f(sk - M));
+            } else {
+                inv = (1.0f / 16384.0f) / lr;
+            }
+            float* o = ctx + ((size_t) t * H + h) * kLat;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int d = dim0 + j * 8 + 2 * tig;
+                *reinterpret_cast<float2*>(o + d) = make_float2(acc[j][2 * half] * inv, acc[j][2 * half + 1] * inv);
+            }
+        } else {
+            float* pp = partial + (((size_t) t * H + h) * n_chunks + chunk) * kPart;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int d = dim0 + j * 8 + 2 * tig;
+                *reinterpret_cast<float2*>(pp + d) =
+                    make_float2(acc[j][2 * half] * (1.0f / 16384.0f), acc[j][2 * half + 1] * (1.0f / 16384.0f));
+            }
+            if (warp == 0 && tig == 0) {
+                pp[kLat] = mr;
+                pp[kLat + 1] = lr;
+            }
+        }
+    }
+    hy_cp_wait<0>();
+#else
+    __trap();
+#endif
+}
+
+bool hy4_mma_supported() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static int known[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (known[dev] == 0) {
+        int major = 0;
+        cudaFuncAttributes fa{};
+        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8 &&
+                        cudaFuncGetAttributes(&fa, attend_mma_kernel) == cudaSuccess && fa.binaryVersion >= 80;
+        if (!ok) cudaGetLastError();
+        known[dev] = ok ? 1 : 2;
+    }
+    return known[dev] == 1;
+#endif
 }
 
 __global__ void q_split_kernel(const float* __restrict__ q, float* __restrict__ qn, float* __restrict__ qf, int H, int T) {
@@ -1004,13 +1373,30 @@ void hy4_attend_w(const float* q, const uint16_t* cache, int64_t rows, const int
     if (T > 65535) throw std::runtime_error("hy4_attend_w: at most 65535 tokens a launch");
     if (n_chunks > 1 && !partial) throw std::runtime_error("hy4_attend_w: split-K without its scratch");
     const __half* c = reinterpret_cast<const __half*>(cache);
-    attend_kernel<<<dim3(std::max(1, n_chunks), H / kAh, T), 256, 0, st(stream)>>>(q, c, rows, cells, max_cells, n_top, kp, window,
-                                                                                  sinks, scale, ctx, partial, std::max(1, n_chunks),
-                                                                                  H, pos0, pos_dev, counts);
-    check_launch("hy4_attend_w");
+    static const bool mma_on = [] {
+        const char* e = std::getenv("STRATA_HY4_MMA_ATTN");
+        return e && e[0] == '1';
+    }();
+    const bool use_mma = mma_on && hy4_mma_supported();
+    if (use_mma) {
+        attend_mma_kernel<<<dim3(std::max(1, n_chunks), H / kAh, T), kHyAmThreads, 0, st(stream)>>>(
+            q, c, rows, cells, max_cells, n_top, kp, window, sinks, scale, ctx, partial, std::max(1, n_chunks), H, pos0, pos_dev,
+            counts);
+        check_launch("hy4_attend_w (mma)");
+    } else {
+        attend_kernel<<<dim3(std::max(1, n_chunks), H / kAh, T), 256, 0, st(stream)>>>(q, c, rows, cells, max_cells, n_top, kp,
+                                                                                       window, sinks, scale, ctx, partial,
+                                                                                       std::max(1, n_chunks), H, pos0, pos_dev,
+                                                                                       counts);
+        check_launch("hy4_attend_w");
+    }
     if (n_chunks > 1) {
-        attend_merge_kernel<<<dim3(H, T), 256, 0, st(stream)>>>(partial, sinks, ctx, n_chunks, H, n_top, kp, window,
-                                                                cells != nullptr ? 1 : 0, pos0, pos_dev, counts);
+        if (use_mma)
+            attend_merge_kernel<true><<<dim3(H, T), 256, 0, st(stream)>>>(partial, sinks, ctx, n_chunks, H, n_top, kp, window,
+                                                                          cells != nullptr ? 1 : 0, pos0, pos_dev, counts);
+        else
+            attend_merge_kernel<false><<<dim3(H, T), 256, 0, st(stream)>>>(partial, sinks, ctx, n_chunks, H, n_top, kp, window,
+                                                                           cells != nullptr ? 1 : 0, pos0, pos_dev, counts);
         check_launch("hy4_attend_w merge");
     }
 }

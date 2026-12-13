@@ -155,6 +155,9 @@ https://github.com/sgl-project/sglang - Apache License 2.0 (`LICENSES/Apache-2.0
   `serve/vision_inkling2_plan.py` (`normalizer` and `to_rgb_array`, copied from `serve/vision_hy4_plan.py`) follow
   vLLM's image processor helpers.
 - `src/x/hy4_dfly.cpp`: Hy4-flash's DFly2 drafter as vLLM runs it.
+- ERNIE-5.5's DSpark drafter in `src/x/dspark.cpp` (`load_dspark_ernie` and its `ernie` branches) and
+  `moex/tools/ernie55/ref/dspark_accept.py`: the draft step as vLLM-ERNIE's DSpark (`nvidia/dspark.py`) and vLLM's DSpark
+  speculator run it.
 - `src/x/inkling2_dspark.cpp`, `src/x/inkling2_kernels.cu`, `moex/tools/inkling2/dspark_to_gguf.py`: the Markov RNN
   head gate update in Inkling 2's DSpark/DFlare drafter follows SGLang's Apache-2.0 `RNNHead` (`_rnn_step` in
   `python/sglang/srt/models/dspark.py`, commit `f4284f2`).

@@ -422,9 +422,10 @@ struct BlockScalePerms {
 };
 static constexpr BlockScalePerms blk_scale_perms{};
 
-// One-token rows of IQ2_XXS and IQ3_XXS under STRATA_IQ512_ZMM=1 (Fmt64One): a block's eight sub-block scales and all of its
-// sign bits are unpacked once, in vector registers, where Fmt64's decode512 unpacks them per 64 values in general-purpose
-// registers. The grid values, signs and scales are the same, so the sums are. Rows of two or more tokens keep decode512.
+// One-token rows of IQ2_XXS, IQ3_XXS, IQ3_S and IQ4_XS under STRATA_IQ512_ZMM=1 (Fmt64One): a block's sub-block scales (and
+// its sign or high bits, where the format has them) are unpacked once, in vector registers, where Fmt64's decode512 unpacks
+// them per 64 values in general-purpose registers. The grid values, signs and scales are the same, so the sums are
+// (iq_avx2_parity). Rows of two or more tokens keep decode512 (IQ4_XS's gate/up pairing up to 4 tokens).
 
 // The 32 sign bytes of eight packed dwords (4 x 7 sign bits, then a 4-bit scale): each 7-bit index with its even-parity bit.
 STRATA_AVX512BW_FN STRATA_ALWAYS_INLINE __m256i even_signs256(__m256i w) {
@@ -514,6 +515,50 @@ template <> struct Fmt64One<18> {   // IQ3_XXS
                                    (const int*) iq3xxs_grid, 4);
         km = sign_mask64<J>(p.sgn);
         sc = scale_8to16<J>(p.sc);
+    }
+};
+
+template <> struct Fmt64One<21> {   // IQ3_S
+    static constexpr bool ok = true;
+    struct Prep { uint64_t hb; uint32_t sc; };
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE Prep prep(const uint8_t* b) {
+        return { u64(b + 66), u32(b + 106) };
+    }
+    template <int J>
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode(const uint8_t* b, const Prep& p, __m512i& g, __mmask64& km, __m512i& sc) {
+        const __m512i lo = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) (b + 2 + 16 * J)));
+        const __mmask16 hb = (__mmask16) ((p.hb >> (16 * J)) & 0xFFFFu);
+        g = _mm512_i32gather_epi32(_mm512_mask_or_epi32(lo, hb, lo, _mm512_set1_epi32(0x100)), (const int*) iq3s_grid, 4);
+        km = _cvtu64_mask64(u64(b + 74 + 8 * J));
+        const uint32_t s = (p.sc >> (8 * J)) & 0xFFu;
+        sc = _mm512_mask_set1_epi32(_mm512_set1_epi32((int) odd_scale32.v[s & 15u]), 0xFF00u,
+                                    (int) odd_scale32.v[s >> 4]);
+    }
+};
+
+// |kvalues_iq4nl[i]|; indices 0..7 are negative (bit 3 == 0), indices 8..15 are positive (bit 3 == 1).
+alignas(16) static constexpr uint8_t kvalues_iq4nl_abs[16] = {
+    127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+template <> struct Fmt64One<23> {   // IQ4_XS
+    static constexpr bool ok = true;
+    struct Prep { uint16_t sh; uint32_t sl; };
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE Prep prep(const uint8_t* b) {
+        return { u16(b + 2), u32(b + 4) };
+    }
+    template <int J>
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode(const uint8_t* b, const Prep& p, __m512i& g, __mmask64& km, __m512i& sc) {
+        const __m512i vals = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_iq4nl_abs));
+        const __m256i raw = _mm256_loadu_si256((const __m256i*) (b + 8 + 32 * J));
+        const __m512i z = _mm512_inserti64x4(_mm512_castsi256_si512(raw), _mm256_srli_epi16(raw, 4), 1);
+        const __m512i nib = _mm512_and_si512(_mm512_shuffle_i64x2(z, z, 0xD8), _mm512_set1_epi8(0x0f));
+        g = _mm512_shuffle_epi8(vals, nib);
+        km = _mm512_testn_epi8_mask(nib, _mm512_set1_epi8(8));
+        const uint32_t sl = (p.sl >> (8 * J)) & 0xFFu;
+        const int ls0 = (int) (sl & 0x0fu) | (((p.sh >> (4 * J)) & 3) << 4);
+        const int ls1 = (int) (sl >> 4) | (((p.sh >> (4 * J + 2)) & 3) << 4);
+        sc = _mm512_mask_set1_epi16(_mm512_set1_epi16((short) (ls0 - 32)), 0xFFFF0000u, (short) (ls1 - 32));
     }
 };
 
@@ -676,22 +721,17 @@ template <> struct Fmt64<22> {   // IQ2_S (Fmt32<22> / <122>)
 template <> struct Fmt64<23> {   // IQ4_XS (Fmt32<23>): 512-bit nibble shuffle, zero gathers
     static constexpr bool ok = false;   // kept off in kIq256Wide (default path byte-identical)
     static constexpr bool ok512 = true;
-    static constexpr int pair_max_nt = 0;
+    static constexpr int pair_max_nt = 4;
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
     STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE __m512i prep_scales(const uint8_t*) { return _mm512_setzero_si512(); }
     STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode512(const uint8_t* b, int j, __m512i, __m512i& g, uint64_t& neg, __m512i& sc) {
-        const __m512i vals = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
-        const __m256i m4 = _mm256_set1_epi8(0x0f);
+        const __m512i vals = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_iq4nl_abs));
         const __m256i raw = _mm256_loadu_si256((const __m256i*) (b + 8 + 32 * j));
-        const __m256i lo_n = _mm256_and_si256(raw, m4);
-        const __m256i hi_n = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m4);
-        const __m256i s0 = _mm256_permute2x128_si256(lo_n, hi_n, 0x20);
-        const __m256i s1 = _mm256_permute2x128_si256(lo_n, hi_n, 0x31);
-        const __m512i nib = _mm512_inserti64x4(_mm512_castsi256_si512(s0), s1, 1);
-        const __m512i q4 = _mm512_shuffle_epi8(vals, nib);
-        g = _mm512_abs_epi8(q4);
-        neg = (uint64_t) _mm512_movepi8_mask(q4);
+        const __m512i z = _mm512_inserti64x4(_mm512_castsi256_si512(raw), _mm256_srli_epi16(raw, 4), 1);
+        const __m512i nib = _mm512_and_si512(_mm512_shuffle_i64x2(z, z, 0xD8), _mm512_set1_epi8(0x0f));
+        g = _mm512_shuffle_epi8(vals, nib);
+        neg = (uint64_t) _mm512_testn_epi8_mask(nib, _mm512_set1_epi8(8));
         const uint16_t sh = u16(b + 2);
         const uint8_t sl = b[4 + j];
         const int ls0 = (sl & 0x0f) | (((sh >> (4 * j)) & 3) << 4);

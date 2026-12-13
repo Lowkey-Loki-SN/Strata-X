@@ -299,12 +299,48 @@ void fault_in_paced(void* p, uint64_t bytes, int threads, bool* huge, std::strin
         }
         return v;
     };
+    auto mem_avail_bytes = []() -> uint64_t {
+        if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
+            char line[128] = {0};
+            uint64_t kb = 0;
+            while (std::fgets(line, sizeof line, f) != nullptr) {
+                if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+                    kb = std::strtoull(line + 13, nullptr, 10);
+                    break;
+                }
+            }
+            std::fclose(f);
+            return kb * 1024ull;
+        }
+        return 0;
+    };
+    // Opt-in STRATA_ARENA_THP_FLOOR_GIB=N: stop requesting MADV_HUGEPAGE before MemAvailable falls below N GiB,
+    // preventing synchronous defrag=madvise compaction from swapping out desktop pages on the arena's tail.
+    const double floor_gib = [] {
+        const char* e = std::getenv("STRATA_ARENA_THP_FLOOR_GIB");
+        return e && *e ? std::max(0.0, std::atof(e)) : 0.0;
+    }();
+    const uint64_t floor_bytes = (uint64_t) (floor_gib * 1073741824.0);
     constexpr uint64_t kChunk = 1ull << 30, kPage = 4096;
     const int nt = threads > 0 ? threads : 8;
     uint8_t* const b0 = static_cast<uint8_t*>(p);
     double waited = 0.0;
     for (uint64_t off = 0; off < bytes; off += kChunk) {
         const uint64_t n = std::min(kChunk, bytes - off);
+        if (huge && *huge && floor_bytes > 0) {
+            const uint64_t avail = mem_avail_bytes();
+            if (avail > 0 && avail < floor_bytes + n) {
+                madvise(b0 + off, bytes - off, MADV_NOHUGEPAGE);
+                *huge = false;
+                if (note) {
+                    char b[192];
+                    std::snprintf(b, sizeof b,
+                                  "huge pages stopped after %.1f of %.1f GiB (MemAvailable %.1f GiB < floor %.0f GiB)",
+                                  off / 1073741824.0, bytes / 1073741824.0, avail / 1073741824.0, floor_gib);
+                    *note = b;
+                }
+            }
+        }
         if (huge && *huge) madvise(b0 + off, n, MADV_HUGEPAGE);
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<std::thread> ts;

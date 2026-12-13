@@ -260,7 +260,8 @@ STRATA_ALWAYS_INLINE void row_dot64_zmm_pair(const uint8_t* rowA, const uint8_t*
     }
 }
 
-// Fmt64One's block decode in row_dot64_zmm's and row_dot64_zmm_pair's loops (IQ2_XXS and IQ3_XXS; called for one token):
+// Fmt64One's block decode in row_dot64_zmm's and row_dot64_zmm_pair's loops (IQ2_XXS, IQ3_XXS, IQ3_S and IQ4_XS; called
+// for one token):
 // the same integer sums and the same float tail, so the same bits.
 template <int TY, int NT, int J, typename PrepT> STRATA_ROWS_FN
 STRATA_ALWAYS_INLINE void zmm_prep_step(const uint8_t* blk, const PrepT& prep, const block_q8_K* const* y, int i,

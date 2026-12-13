@@ -18,11 +18,20 @@
 // Here: its dense weights on the last GPU (the trunk's output head is there too), its blocks appended to the engine's layer
 // table at L[n_load ..] (so the DeepSeek-V4 attention and mHC code runs them unchanged), its experts in a pinned RAM arena
 // of their own, computed by the CPU pool.  Eager (no graphs) for now.
+//
+// ERNIE-5.5-Flash's drafter (load_dspark_ernie and the `ernie` branches): the release's model.mtp.* blocks as
+// moex/tools/ernie55/convert_gguf.cpp --dspark-only writes them (an ernie55_dspark GGUF), drafting through the same inject /
+// draft / verify steps as V4.1's: blocks of the trunk's own geometry (checked at load), their latent routed experts in the
+// arena (dsv4_mtp.cpp), the features the trunk's rows at ernie55_dspark.target_layers (the release's dspark_target_layer_ids
+// + 1; n_layer the trunk's output).  The draft step follows vLLM-ERNIE's DSpark (nvidia/dspark.py) and vLLM's DSpark
+// speculator, as moex/tools/ernie55/ref/dspark_accept.py runs them (Apache-2.0: THIRD_PARTY_NOTICES.md).
 #include "engine_impl.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/glu_act.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/x/dsv41_kernels.hpp"
+#include "strata/x/ernie_kernels.hpp"
 
 #include "ggml.h"
 
@@ -62,7 +71,8 @@ int Engine::Impl::dsp_k(int64_t il) const {
 bool Engine::Impl::load_dspark(std::string& err) {
     if (opt.dspark.empty() || hp.arch == Arch::inkling2) return true;
     if (hp.v41) return load_dspark_v41(err);   // DeepSeek-V4.1's drafter rides in its own GGUF and pack (dsv41.cpp)
-    if (hp.arch != Arch::dsv4) return fail(err, "--draft-dspark drafts for DeepSeek-V4 (a deepseek4 GGUF)");
+    if (hp.arch == Arch::ernie) return load_dspark_ernie(err);
+    if (hp.arch != Arch::dsv4) return fail(err, "--draft-dspark drafts for DeepSeek-V4 or ERNIE-5.5");
     auto d = std::make_unique<Dspark>();
     try {
         d->gm = std::make_unique<strata::GgufModel>(strata::GgufModel::open(opt.dspark));
@@ -325,6 +335,446 @@ bool Engine::Impl::load_dspark(std::string& err) {
     return true;
 }
 
+bool Engine::Impl::load_dspark_ernie(std::string& err) {
+    auto d = std::make_unique<Dspark>();
+    d->ernie = true;
+    d->has_conf = true;
+    try {
+        d->gm = std::make_unique<strata::GgufModel>(strata::GgufModel::open(opt.dspark));
+    } catch (const std::exception& e) {
+        return fail(err, std::string("the ERNIE DSpark drafter: ") + e.what());
+    }
+    const strata::GgufFile& mt = d->gm->meta();
+    const strata::MetaValue* arch = mt.get("general.architecture");
+    if (!arch || arch->s != "ernie55_dspark")
+        return fail(err, "the ERNIE DSpark drafter: " + opt.dspark + " is not an ernie55_dspark GGUF");
+    const std::string q = "ernie55_dspark.";
+    auto num = [&](const char* k, int64_t& v) -> bool {
+        const strata::MetaValue* x = mt.get(q + k);
+        if (!x) return fail(err, "the ERNIE DSpark drafter: missing " + q + k);
+        v = (int64_t) x->num();
+        return true;
+    };
+    int64_t nb = 0, bs = 0, rank = 0, emb = 0, heads = 0, kl = 0, rot = 0, ql = 0, swa = 0, og = 0, ol = 0;
+    int64_t E = 0, k = 0, nf = 0, lat = 0;
+    if (!num("block_count", nb) || !num("block_size", bs) || !num("markov_rank", rank) || !num("embedding_length", emb) ||
+        !num("attention.head_count", heads) || !num("attention.key_length", kl) || !num("rope.dimension_count", rot) ||
+        !num("attention.q_lora_rank", ql) || !num("attention.sliding_window", swa) || !num("attention.output_group_count", og) ||
+        !num("attention.output_lora_rank", ol) || !num("expert_count", E) || !num("expert_used_count", k) ||
+        !num("expert_feed_forward_length", nf) || !num("expert_latent_length", lat))
+        return false;
+    if (nb < 1 || bs < 2 || bs > kTmax || emb != hp.n_embd || heads != hp.n_head || kl != hp.hd_k || rot != hp.n_rot ||
+        ql != hp.q_lora || swa != hp.n_swa || og != hp.o_groups || ol != hp.o_lora || E != hp.n_expert || k != hp.n_used ||
+        nf != hp.n_ff_exp || lat != hp.ex())
+        return fail(err, "the ERNIE DSpark drafter's geometry differs from the trunk's");
+    const strata::MetaValue* tl = mt.get(q + "target_layers");
+    if (!tl || tl->type != strata::MetaType::ARRAY || tl->items.empty())
+        return fail(err, "the ERNIE DSpark drafter: missing ernie55_dspark.target_layers");
+    Stage& lg = last_stage();
+    const int di_last = (int) stages.size() - 1;
+    for (const auto& it : tl->items) {
+        const int64_t il = (int64_t) it.num();
+        if (il < 0 || il > hp.n_layer)
+            return fail(err, "the ERNIE DSpark drafter: target layer " + std::to_string(il) + " out of range");
+        if (il < hp.n_layer && ldev[(size_t) il] != di_last)
+            return fail(err, "the ERNIE DSpark drafter's target layer " + std::to_string(il) + " is not on the last GPU (--split)");
+        d->tl.push_back(il);
+    }
+    if (opt.dspark_mask >= 0) d->mask = opt.dspark_mask;
+    else if (const strata::MetaValue* x = mt.get("tokenizer.ggml.mask_token_id")) d->mask = (int32_t) x->num();
+    else d->mask = 1024;
+    if (d->mask < 0 || d->mask >= hp.n_vocab) return fail(err, "the ERNIE DSpark drafter: mask token out of vocabulary");
+    d->n = nb;
+    d->block = (int) bs;
+    d->base = n_load;
+    d->rank = rank;
+
+    // Upload dense tensors to GPU 1; pack BF16 FP8-origin linear matrices back into exact kDtFP8 (except dual routers).
+    const bool dense_fp8 = !(std::getenv("STRATA_DSV41_DENSE_FP8") && std::getenv("STRATA_DSV41_DENSE_FP8")[0] == '0');
+    struct Item {
+        const strata::TensorInfo* ti;
+        size_t shard;
+        uint64_t file_bytes, bytes, off;
+        bool f8 = false;
+    };
+    std::vector<Item> items;
+    uint64_t total = 0;
+    for (size_t sh = 0; sh < d->gm->size(); ++sh)
+        for (const auto& ti : d->gm->shard(sh).tensors()) {
+            const std::string& nm = ti.name;
+            if (nm.size() > 12 && nm.compare(nm.size() - 12, 12, "_exps.weight") == 0) continue;
+            if (nm == "markov_w1.weight" || nm == "markov_w2.weight") continue;
+            if (nm.size() > 18 && (nm.compare(nm.size() - 18, 18, ".attn_vha_u.weight") == 0 ||
+                                   nm.compare(nm.size() - 18, 18, ".attn_vha_v.weight") == 0))
+                continue;
+            const uint64_t fb = strata::tensor_payload_bytes(ti);
+            if (!fb || !d->gm->in_bounds(ti, sh)) return fail(err, "the ERNIE DSpark drafter: tensor " + nm + " of unknown size");
+            const bool is_router = nm.size() > 19 && nm.compare(nm.size() - 19, 19, "ffn_gate_inp.weight") == 0;
+            const bool try_f8 = dense_fp8 && !is_router && (int) ti.type == GGML_TYPE_BF16 && ti.shape.size() >= 2 &&
+                                (ti.shape[0] % 32) == 0;
+            const uint64_t b = try_f8 ? (fb / 2 + fb / 64) : fb;
+            items.push_back({&ti, sh, fb, b, total, try_f8});
+            total += (b + 255) & ~uint64_t(255);
+        }
+    set_dev(lg.dev);
+    if (!(d->dense = lg.dalloc<uint8_t>((size_t) total, err)))
+        return fail(err, "the ERNIE DSpark drafter: " + std::to_string(total >> 20) + " MiB of dense weights on GPU " +
+                             std::to_string(lg.dev));
+    int n_f8 = 0, n_f8_kept = 0;
+    uint64_t f8_saved = 0;
+    for (const auto& it : items) {
+        uint8_t* dst = static_cast<uint8_t*>(d->dense) + it.off;
+        const uint8_t* raw = d->gm->shard(it.shard).tensor_data(*it.ti);
+        if (it.f8) {
+            const int64_t nv = (int64_t) (it.file_bytes / 2);
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(raw);
+            std::vector<uint8_t> q((size_t) it.bytes);
+            uint8_t* qs = q.data() + nv;
+            bool ok_f8 = true;
+            for (int64_t b = 0; b < nv / 32; ++b)
+                if (!bf16_pack_fp8_block(src + b * 32, q.data() + b * 32, qs[b])) {
+                    ok_f8 = false;
+                    break;
+                }
+            if (ok_f8) {
+                if (cudaMemcpy(dst, q.data(), (size_t) it.bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fail(err, "the ERNIE DSpark drafter: upload of " + it.ti->name);
+                DT x;
+                x.d = dst;
+                x.s = dst + nv;
+                x.type = kDtFP8;
+                for (size_t di = 0; di < it.ti->shape.size() && di < 4; ++di) x.ne[di] = (int64_t) it.ti->shape[di];
+                x.bytes = it.bytes;
+                d->t[it.ti->name] = x;
+                ++n_f8;
+                f8_saved += it.file_bytes - it.bytes;
+                continue;
+            }
+            void* b16 = lg.dalloc<uint8_t>((size_t) it.file_bytes, err);
+            if (!b16 || cudaMemcpy(b16, raw, (size_t) it.file_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail(err, "the ERNIE DSpark drafter: fallback BF16 upload of " + it.ti->name);
+            DT x;
+            x.d = b16;
+            x.type = (int) GGML_TYPE_BF16;
+            for (size_t di = 0; di < it.ti->shape.size() && di < 4; ++di) x.ne[di] = (int64_t) it.ti->shape[di];
+            x.bytes = it.file_bytes;
+            d->t[it.ti->name] = x;
+            ++n_f8_kept;
+            continue;
+        }
+        if (cudaMemcpy(dst, raw, (size_t) it.bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+            return fail(err, "the ERNIE DSpark drafter: upload of " + it.ti->name);
+        DT x;
+        x.d = dst;
+        x.type = (int) it.ti->type;
+        for (size_t di = 0; di < it.ti->shape.size() && di < 4; ++di) x.ne[di] = (int64_t) it.ti->shape[di];
+        x.bytes = it.bytes;
+        d->t[it.ti->name] = x;
+    }
+
+    auto get = [&](const std::string& nm, DT& x) -> bool {
+        auto f = d->t.find(nm);
+        if (f == d->t.end()) return fail(err, "the ERNIE DSpark drafter: missing tensor " + nm);
+        x = f->second;
+        return true;
+    };
+    auto host_f32 = [&](const std::string& nm, std::vector<float>& out_v, size_t count) -> bool {
+        size_t shd = 0;
+        const strata::TensorInfo* ti = d->gm->find(nm, &shd);
+        if (!ti || (int) ti->type != GGML_TYPE_F32) return fail(err, "the ERNIE DSpark drafter: missing F32 " + nm);
+        uint64_t nv = 1;
+        for (auto s_ : ti->shape) nv *= s_;
+        if (nv != count) return fail(err, "the ERNIE DSpark drafter: " + nm + " count mismatch");
+        out_v.resize(count);
+        std::memcpy(out_v.data(), d->gm->shard(shd).tensor_data(*ti), count * sizeof(float));
+        return true;
+    };
+    const int64_t n = hp.n_embd, V = hp.n_vocab;
+    if (!get("fc.weight", d->fc) || !get("enc.output_norm.weight", d->enc_norm) || !get("output_norm.weight", d->out_norm) ||
+        !get("output_hc_fn.weight", d->hc_fn) || !get("output_hc_base.weight", d->hc_base) ||
+        !get("output_hc_scale.weight", d->hc_scale) || !get("confidence.weight", d->conf))
+        return false;
+    if (d->fc.n_in() != (int64_t) d->tl.size() * n || d->fc.n_out() != n)
+        return fail(err, "the ERNIE DSpark drafter: fc.weight shape mismatch");
+    if (d->conf.type != 0 || d->conf.n_in() != n + rank)
+        return fail(err, "the ERNIE DSpark drafter: confidence.weight is not F32 [n_embd + rank]");
+
+    // Markov head [rank, V] BF16: kept BF16 by default on ERNIE (half the F32 copies' VRAM and bytes read); =0: F32 copies.
+    const bool bf16_markov = !(std::getenv("STRATA_DSV41_DSPARK_BF16_MARKOV") && std::getenv("STRATA_DSV41_DSPARK_BF16_MARKOV")[0] == '0');
+    for (int which = 0; which < 2; ++which) {
+        const char* nm = which == 0 ? "markov_w1.weight" : "markov_w2.weight";
+        size_t shd = 0;
+        const strata::TensorInfo* ti = d->gm->find(nm, &shd);
+        if (!ti || ti->type != GGML_TYPE_BF16 || ti->shape.size() < 2 || (int64_t) ti->shape[0] != rank || (int64_t) ti->shape[1] != V)
+            return fail(err, std::string("the ERNIE DSpark drafter: ") + nm + " is not BF16 [rank, n_vocab]");
+        set_dev(lg.dev);
+        const size_t cnt = (size_t) (rank * V);
+        if (bf16_markov) {
+            uint16_t* dv = lg.dalloc<uint16_t>(cnt, err);
+            if (!dv || cudaMemcpy(dv, d->gm->shard(shd).tensor_data(*ti), cnt * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail(err, "the ERNIE DSpark drafter: BF16 Markov upload failed");
+            (which == 0 ? d->w1_bf16 : d->w2_bf16) = dv;
+        } else {
+            std::vector<float> h(cnt);
+            bf16_rows_to_f32(reinterpret_cast<const uint16_t*>(d->gm->shard(shd).tensor_data(*ti)), h.data(), cnt);
+            float* dv = lg.dalloc<float>(cnt, err);
+            if (!dv || cudaMemcpy(dv, h.data(), cnt * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail(err, "the ERNIE DSpark drafter: F32 Markov upload failed");
+            (which == 0 ? d->w1 : d->w2) = dv;
+        }
+    }
+
+    // Append nb SWA-only ERNIE HCA + latent MoE blocks at L[n_load .. n_load + nb - 1].
+    const int64_t base = d->base;
+    L.resize((size_t) (base + nb));
+    ldev.resize((size_t) (base + nb), di_last);
+    hp.cratio.resize((size_t) (base + nb), 0);
+    hp.head_kv.resize((size_t) (base + nb), 1);
+    if (!hp.head_l.empty()) hp.head_l.resize((size_t) (base + nb), hp.n_head);
+    if (!hp.moe_l.empty()) hp.moe_l.resize((size_t) (base + nb), 1);
+    hp.clamp_exp.resize((size_t) (base + nb), strata::kernels::kSituGlu);
+    hp.clamp_sh.resize((size_t) (base + nb), strata::kernels::kSituGlu);
+    hp.l_expert.resize((size_t) (base + nb), 0);
+    hp.l_used.resize((size_t) (base + nb), 0);
+    uint64_t blob = 0;
+    for (int64_t j = 0; j < nb; ++j) {
+        const int64_t il = base + j;
+        hp.l_expert[(size_t) il] = (int) E;
+        hp.l_used[(size_t) il] = (int) k;
+        Layer& l = L[(size_t) il];
+        auto nm = [&](const char* sfx) { return "blk." + std::to_string(j) + "." + sfx; };
+        bool ok = get(nm("attn_norm.weight"), l.attn_norm) && get(nm("ffn_norm.weight"), l.ffn_norm) &&
+                  get(nm("hc_attn_fn.weight"), l.hc_attn_fn) && get(nm("hc_attn_base.weight"), l.hc_attn_base) &&
+                  get(nm("hc_attn_scale.weight"), l.hc_attn_scale) && get(nm("hc_ffn_fn.weight"), l.hc_ffn_fn) &&
+                  get(nm("hc_ffn_base.weight"), l.hc_ffn_base) && get(nm("hc_ffn_scale.weight"), l.hc_ffn_scale) &&
+                  get(nm("attn_q_a.weight"), l.q_a) && get(nm("attn_q_a_norm.weight"), l.q_a_norm) &&
+                  get(nm("attn_q_b.weight"), l.q_b) && get(nm("attn_kv.weight"), l.wkv) &&
+                  get(nm("attn_kv_a_norm.weight"), l.kv_a_norm) && get(nm("attn_sinks.weight"), l.sinks) &&
+                  get(nm("attn_gate.weight"), l.attn_gate) && get(nm("attn_output_a.weight"), l.wo_a) &&
+                  get(nm("attn_output_b.weight"), l.wo_b) && get(nm("ffn_gate_inp.weight"), l.gate_inp) &&
+                  get(nm("exp_probs_b.bias"), l.probs_b) && get(nm("ffn_exp_scale.weight"), l.exp_scale) &&
+                  get(nm("ffn_routed_down.weight"), l.r_down) && get(nm("ffn_routed_up.weight"), l.r_up) &&
+                  get(nm("ffn_latent_norm.weight"), l.latent_norm) && get(nm("ffn_gate_shexp.weight"), l.sh_gate) &&
+                  get(nm("ffn_up_shexp.weight"), l.sh_up) && get(nm("ffn_down_shexp.weight"), l.sh_down);
+        if (!ok) return false;
+        // Fold VHA M = I + V U^T (64 x 64 F32) onto GPU 1 (identical to ernie.cpp)
+        std::vector<float> U, Vm;
+        if (!host_f32(nm("attn_vha_u.weight"), U, (size_t) hp.n_head * 16) ||
+            !host_f32(nm("attn_vha_v.weight"), Vm, (size_t) hp.n_head * 16))
+            return false;
+        std::vector<float> M((size_t) (hp.n_head * hp.n_head));
+        for (int64_t a = 0; a < hp.n_head; ++a)
+            for (int64_t b = 0; b < hp.n_head; ++b) {
+                double s_ = a == b ? 1.0 : 0.0;
+                for (int64_t r = 0; r < 16; ++r) s_ += (double) Vm[(size_t) (a * 16 + r)] * (double) U[(size_t) (b * 16 + r)];
+                M[(size_t) (a * hp.n_head + b)] = (float) s_;
+            }
+        set_dev(lg.dev);
+        float* dm = lg.dalloc<float>(M.size(), err);
+        if (!dm || cudaMemcpy(dm, M.data(), M.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+            return fail(err, "the ERNIE DSpark drafter: VHA upload failed");
+        l.vha.d = dm;
+        l.vha.type = 0;
+        l.vha.ne[0] = hp.n_head;
+        l.vha.ne[1] = hp.n_head;
+        l.vha.bytes = M.size() * sizeof(float);
+
+        // Routed experts native format in latent space (nx = lat = 2048, nf = 2048) with SiTU-GLU
+        size_t sg = 0, sd = 0;
+        const strata::TensorInfo* g = d->gm->find(nm("ffn_gate_exps.weight"), &sg);
+        const strata::TensorInfo* dn = d->gm->find(nm("ffn_down_exps.weight"), &sd);
+        std::string ferr;
+        if (!g || !dn || !kc::native_fmt((int) g->type, (int) dn->type, lat, nf, l.fmt, ferr))
+            return fail(err, "the ERNIE DSpark drafter's experts: " + ferr);
+        l.fmt.swiglu_limit = strata::kernels::kSituGlu;
+        blob = std::max<uint64_t>(blob, (l.fmt.bytes + 4095) & ~(uint64_t) 4095);
+        l.raw_rows = dsv4_raw_rows();
+        if (!(l.raw = lg.dalloc<uint16_t>((size_t) (l.raw_rows * hp.hd_k), err))) return false;
+    }
+
+    // Load routed experts into a pinned RAM arena (O_DIRECT when available, zero page-cache footprint).
+    d->blob = blob;
+    const uint64_t arena_bytes = (uint64_t) nb * E * blob;
+    if (!opt.arena_thp && !huge_pin()) setenv("STRATA_NO_ARENA_THP", "1", 1);
+    if (const char* e = ssd_policy::ssd_env("FAST_PIN"); e && e[0] == '1') setenv("STRATA_ARENA_PREFAULT", "1", 1);
+    d->arena = std::make_unique<strata::core::PinnedArena>(arena_bytes);
+    if (!d->arena->valid())
+        return fail(err, "the ERNIE DSpark drafter: " + std::to_string(arena_bytes >> 20) + " MiB of RAM for its experts");
+    {
+        struct ExpPart {
+            int64_t j;
+            int part;
+            size_t shd;
+            size_t dst_off;
+            uint64_t foff;
+            uint64_t slice;
+            const uint8_t* mmap_base;
+            std::string path;
+        };
+        std::vector<ExpPart> jobs;
+        jobs.reserve((size_t) (nb * 3));
+        uint64_t max_slice = 0;
+        const char* names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+        for (int64_t j = 0; j < nb; ++j) {
+            const Layer& l = L[(size_t) (base + j)];
+            const size_t offs[3] = {0, l.fmt.up_off, l.fmt.down_off};
+            for (int part = 0; part < 3; ++part) {
+                size_t shd = 0;
+                const strata::TensorInfo* ti = d->gm->find("blk." + std::to_string(j) + "." + names[part], &shd);
+                if (!ti) return fail(err, "the ERNIE DSpark drafter: missing blk." + std::to_string(j) + "." + names[part]);
+                const uint64_t pay = strata::tensor_payload_bytes(*ti);
+                const uint64_t want = part < 2 ? (uint64_t) nf * l.fmt.gu_row : (uint64_t) lat * l.fmt.d_row;
+                if (pay == 0 || pay % (uint64_t) E || pay / (uint64_t) E != want)
+                    return fail(err, "the ERNIE DSpark drafter: expert tensor shape mismatch");
+                const uint64_t slice = pay / (uint64_t) E;
+                const strata::GgufFile& sf = d->gm->shard(shd);
+                max_slice = std::max(max_slice, slice);
+                jobs.push_back({j, part, shd, offs[part], sf.data_start() + ti->offset, slice, sf.tensor_data(*ti), sf.path()});
+            }
+        }
+        const auto t0 = clk::now();
+        std::vector<std::thread> th;
+        std::atomic<size_t> next{0};
+        std::atomic<bool> bad{false};
+        const int nthr = std::min<int>(8, (int) jobs.size());
+        constexpr int64_t kBatch = 16;
+        constexpr size_t kReadCall = 4u << 20;
+        const size_t bounce_cap = (size_t) kBatch * (size_t) max_slice + 8192;
+        for (int w = 0; w < nthr; ++w)
+            th.emplace_back([&] {
+                void* raw_b = nullptr;
+                uint8_t* bounce = (posix_memalign(&raw_b, 4096, bounce_cap) == 0) ? static_cast<uint8_t*>(raw_b) : nullptr;
+                for (size_t ji; !bad && (ji = next.fetch_add(1)) < jobs.size();) {
+                    const ExpPart& jp = jobs[ji];
+                    int fd = bounce ? open(jp.path.c_str(), O_RDONLY | O_DIRECT) : -1;
+                    if (fd >= 0) {
+                        for (int64_t e0 = 0; e0 < E && !bad; e0 += kBatch) {
+                            const int64_t ne = std::min<int64_t>(kBatch, E - e0);
+                            const uint64_t foff_e = jp.foff + (uint64_t) e0 * jp.slice;
+                            const size_t len = (size_t) ne * (size_t) jp.slice;
+                            const uint64_t a0 = foff_e & ~(uint64_t) 4095;
+                            const size_t needb = (size_t) (foff_e - a0) + len;
+                            const size_t want = (needb + 4095) & ~(size_t) 4095;
+                            size_t got = 0;
+                            while (got < needb) {
+                                const ssize_t rd = pread(fd, bounce + got, std::min(kReadCall, want - got), (off_t) (a0 + got));
+                                if (rd < 0 && errno == EINTR) continue;
+                                if (rd <= 0) break;
+                                got += (size_t) rd;
+                            }
+                            if (got < needb) {
+                                bad = true;
+                                break;
+                            }
+                            const uint8_t* src = bounce + (foff_e - a0);
+                            for (int64_t i = 0; i < ne; ++i) {
+                                uint8_t* dst = d->arena->data() + (uint64_t) (jp.j * E + e0 + i) * blob;
+                                std::memcpy(dst + jp.dst_off, src + (size_t) i * (size_t) jp.slice, (size_t) jp.slice);
+                            }
+                        }
+                        close(fd);
+                    } else {
+                        for (int64_t e = 0; e < E; ++e) {
+                            uint8_t* dst = d->arena->data() + (uint64_t) (jp.j * E + e) * blob;
+                            std::memcpy(dst + jp.dst_off, jp.mmap_base + (uint64_t) e * (size_t) jp.slice, (size_t) jp.slice);
+                        }
+                    }
+                }
+                free(raw_b);
+            });
+        for (auto& t_ : th) t_.join();
+        if (bad) return fail(err, "the ERNIE DSpark drafter: short O_DIRECT read of expert tensors");
+        if (opt.verbose) {
+            fprintf(stderr, "strata-x: DSpark drafter (ERNIE-5.5): %lld blocks of %lld experts top-%lld (%.2f GiB pinned, read in %.1f s), "
+                            "block size %d, mask %d, dense %.2f GiB (%d FP8, saved %.2f GiB)%s, targets",
+                    (long long) nb, (long long) E, (long long) k, arena_bytes / 1073741824.0, ms_since(t0) / 1000.0,
+                    d->block, d->mask, total / 1073741824.0, n_f8, f8_saved / 1073741824.0,
+                    bf16_markov ? " (BF16 Markov)" : "");
+            for (int64_t il : d->tl) fprintf(stderr, " %lld", (long long) il);
+            fprintf(stderr, "\n");
+        }
+        // All dense weights are on GPU 1 and all experts are in d->arena: unmap the GGUF BEFORE posix_fadvise so Linux
+        // actually evicts every dense + expert page from both process PTEs and kernel page cache.
+        std::vector<std::string> shard_paths;
+        shard_paths.reserve(d->gm->size());
+        for (size_t sh = 0; sh < d->gm->size(); ++sh) shard_paths.push_back(d->gm->shard(sh).path());
+        d->gm.reset();
+        for (const std::string& sp : shard_paths)
+            if (const int fd = open(sp.c_str(), O_RDONLY); fd >= 0) {
+                posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                close(fd);
+            }
+    }
+
+    // Opt-in STRATA_DSV41_DSPARK_VRAM_MIB=N: cache hottest drafter experts on GPU 1 (requires DSPARK_GRAPH=1).
+    const bool dsp_graphs = dsv41_dspark_graph_env() && graphs_on;
+    if (const char* ev = std::getenv("STRATA_DSV41_DSPARK_VRAM_MIB"); ev && std::atoi(ev) > 0 && dsp_graphs) {
+        const kc::NativeFmt& f0 = L[(size_t) base].fmt;
+        bool same = true;
+        for (int64_t j = 1; j < nb; ++j)
+            same = same && L[(size_t) (base + j)].fmt.gu_type == f0.gu_type && L[(size_t) (base + j)].fmt.d_type == f0.d_type;
+        const int64_t want = std::min<int64_t>(nb * E, ((int64_t) std::atoi(ev) << 20) / (int64_t) blob);
+        if (want > 0 && same && !f0.mixed_gu() && kn::native_mmvq_grouped_supported(f0.gu_type, (int) lat) &&
+            kn::native_mmvq_grouped_supported(f0.d_type, (int) nf)) {
+            Dspark::Vram& v = d->vram;
+            set_dev(lg.dev);
+            if (!(v.base = lg.dalloc<uint8_t>((size_t) want * blob, err)) ||
+                !(v.d_res = lg.dalloc<int32_t>((size_t) (nb * E), err))) {
+                if (v.base) lg.dfree(v.base);
+                v = Dspark::Vram{};
+                cudaGetLastError();
+                err.clear();
+            } else {
+                v.slots = (int) want;
+                v.res.assign((size_t) (nb * E), -1);
+                v.owner.assign((size_t) want, -1);
+                v.heat.assign((size_t) (nb * E), 0.0f);
+                if (cudaMemcpy(v.d_res, v.res.data(), v.res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fail(err, "the ERNIE DSpark drafter: residency table upload failed");
+                if (opt.verbose)
+                    fprintf(stderr, "strata-x: DSpark drafter (ERNIE-5.5): %lld slots (%.0f MiB) on GPU %d for hot experts\n",
+                            (long long) want, (double) (want * (int64_t) blob) / 1048576.0, lg.dev);
+            }
+        }
+    }
+
+    // Last stage DSpark buffers + mapped graph/sampling I/O buffers.
+    lg.dsp_rows = (int) std::max<int64_t>(kTmax, hp.n_swa);
+    const int64_t ntg = (int64_t) d->tl.size();
+    set_dev(lg.dev);
+    if (!(lg.dsp_feat = lg.dalloc<float>((size_t) (lg.dsp_rows * ntg * n), err)) ||
+        !(lg.dsp_tmp = lg.dalloc<float>((size_t) (lg.dsp_rows * n), err)) ||
+        !(lg.dsp_g = lg.dalloc<float>((size_t) (lg.dsp_rows * n), err)) ||
+        !(lg.dsp_logits = lg.dalloc<float>((size_t) kTmax * V, err)) ||
+        !(lg.dsp_bias = lg.dalloc<float>((size_t) V, err)) ||
+        !(lg.dsp_cin = lg.dalloc<float>((size_t) kTmax * (n + rank), err)) ||
+        !(lg.dsp_cout = lg.dalloc<float>((size_t) kTmax, err)) ||
+        !(lg.dsp_dprev = lg.dalloc<int32_t>((size_t) kTmax + 1, err)) ||
+        !(lg.dsp_dprob = lg.dalloc<float>((size_t) kTmax, err)))
+        return false;
+    {
+        auto mk = [&](size_t bytes, void** hp_, void** dp_) {
+            if (cudaHostAlloc(hp_, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer(dp_, *hp_, 0) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            std::memset(*hp_, 0, bytes);
+            return true;
+        };
+        if (!mk((size_t) kTmax * n * sizeof(float), (void**) &lg.dsp_emb_h, (void**) &lg.dsp_emb_d) ||
+            !mk((size_t) (kTmax + 1) * sizeof(int32_t), (void**) &lg.dsp_tok_h, (void**) &lg.dsp_tok_d) ||
+            !mk((size_t) kTmax * sizeof(float), (void**) &lg.dsp_prob_h, (void**) &lg.dsp_prob_d) ||
+            !mk((size_t) kTmax * sizeof(float), (void**) &lg.dsp_conf_h, (void**) &lg.dsp_conf_d) ||
+            !mk((size_t) kTmax * sizeof(int32_t), (void**) &lg.dsp_cell_h, (void**) &lg.dsp_cell_d) ||
+            !mk(2 * sizeof(int64_t), (void**) &lg.dsp_pos_h, (void**) &lg.dsp_pos_d))
+            return fail(err, "the ERNIE DSpark drafter: mapped I/O buffers failed");
+    }
+    reset_dev_cache();
+    dsp = std::move(d);
+    return true;
+}
+
 // ------------------------------------------------------------------ the trunk's features and the injection
 
 void Stage::dspark_capture(int il, int r0, int rows) {
@@ -358,10 +808,12 @@ bool Stage::dspark_inject(int rows, int64_t pos0, std::string& err, bool use_gra
             if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                 try {
                     window_load(dsp_pos_d + 0, nullptr, nullptr, d_pos, nullptr, 0, nullptr, 0, 0, 0, s);
-                    quant(dsp_feat, xq, nf, rows);
+                    if (dt_needs_q(d.fc)) quant(dsp_feat, xq, nf, rows);
                     pj(d.fc, dsp_feat, xq, dsp_g, rows);
                     rms_norm(dsp_g, d.enc_norm.f(), dsp_g, rows, n, hp.rms_eps, s);
-                    quant(dsp_g, xq, n, rows);
+                    bool need_g_q = false;
+                    for (int64_t j = 0; j < d.n; ++j) need_g_q |= dt_needs_q(L[(size_t) (d.base + j)].wkv);
+                    if (need_g_q) quant(dsp_g, xq, n, rows);
                     for (int64_t j = 0; j < d.n; ++j) {
                         const Layer& l = L[(size_t) (d.base + j)];
                         pj(l.wkv, dsp_g, xq, dkv, rows);
@@ -402,10 +854,12 @@ bool Stage::dspark_inject(int rows, int64_t pos0, std::string& err, bool use_gra
             const int tn = std::min(SB, rows - r0);
             const float* f = dsp_feat + (size_t) r0 * nf;
             float* g = dsp_g + (size_t) r0 * n;
-            quant(f, xq, nf, tn);
+            if (dt_needs_q(d.fc)) quant(f, xq, nf, tn);
             pj(d.fc, f, xq, g, tn);
             rms_norm(g, d.enc_norm.f(), g, tn, n, hp.rms_eps, s);
-            quant(g, xq, n, tn);
+            bool need_g_q = false;
+            for (int64_t j = 0; j < d.n; ++j) need_g_q |= dt_needs_q(L[(size_t) (d.base + j)].wkv);
+            if (need_g_q) quant(g, xq, n, tn);
             for (int64_t j = 0; j < d.n; ++j) {
                 const Layer& l = L[(size_t) (d.base + j)];
                 pj(l.wkv, g, xq, dkv, tn);
@@ -443,18 +897,21 @@ bool Stage::dspark_vram_promote(std::string& err) {
         for (float& h : v.heat) h *= 0.5f;
     const int64_t E = hp.E_of((int) d.base);
     bool changed = false, upload_failed = false;
-    for (int pass = 0; pass < 2; ++pass) {
+    int evictions = 0;
+    const int max_passes = d.ernie ? 8 : 2;
+    for (int pass = 0; pass < max_passes; ++pass) {
+        int slot = -1;
+        for (int si = 0; si < v.slots && slot < 0; ++si)
+            if (v.owner[(size_t) si] < 0) slot = si;
+        if (slot < 0 && evictions >= 2) break;
         int best = -1;
-        float hb = 2.5f;
+        float hb = (d.ernie && slot >= 0) ? 0.5f : 2.5f;
         for (size_t key = 0; key < v.heat.size(); ++key)
             if (v.res[key] < 0 && v.heat[key] > hb) {
                 hb = v.heat[key];
                 best = (int) key;
             }
         if (best < 0) break;
-        int slot = -1;
-        for (int si = 0; si < v.slots && slot < 0; ++si)
-            if (v.owner[(size_t) si] < 0) slot = si;
         if (slot < 0) {
             float hmin = 0.0f;
             for (int si = 0; si < v.slots; ++si) {
@@ -467,6 +924,7 @@ bool Stage::dspark_vram_promote(std::string& err) {
             if (slot < 0 || hb <= 1.5f * hmin + 2.0f) break;
             v.res[(size_t) v.owner[(size_t) slot]] = -1;   // (the victim out, its slot free until the upload below is queued)
             v.owner[(size_t) slot] = -1;
+            ++evictions;
             changed = true;
         }
         const size_t bytes = L[(size_t) (d.base + best / E)].fmt.bytes;
@@ -508,7 +966,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
     int32_t toks[kTmax];
     toks[0] = anchor;
     for (int i = 1; i < T; ++i) toks[i] = d.mask;
-    const bool use_dsp_graph = dspark_graph_on() && d.v41 && m.graphs_on && !dsp_graphs_off && !m.rec &&
+    const bool use_dsp_graph = dspark_graph_on() && (d.v41 || d.ernie) && m.graphs_on && !dsp_graphs_off && !m.rec &&
                                dsp_emb_h && dsp_tok_h && dsp_pos_h && db_seq && db_flag && d_pub_cnt && d_wait_cnt;
     if (dv.base && dv.slots > 0 && (!dv_on || !use_dsp_graph)) {   // (the reserved experts idle: said once a run)
         static std::atomic<bool> said{false};
@@ -536,16 +994,19 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                 float* li = dsp_logits + (size_t) i * V;
                 if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
                 else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
+                if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);   // ERNIE-5.5: MultiMax after Markov bias, before sampling
                 if (cd_on)
                     strata::kernels::coupled_draft_sample(li, V, nullptr, nullptr, V, cd_params, cd_ring, kCdCap, i,
                                                           dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i, s);
                 else
                     argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s);
             }
-            if (d.w1_bf16) dspark_conf_gather_bf16(out, d.w1_bf16, dsp_dprev, dsp_cin, n, (int) d.rank, T, s);
-            else dspark_conf_gather(out, d.w1, dsp_dprev, dsp_cin, n, (int) d.rank, T, s);
-            gemv_t(d.conf.f(), dsp_cin, dsp_cout, (int) (n + d.rank), 1, T);
-            store_mapped(dsp_cout, dsp_conf_d, (size_t) T, s);
+            if (d.has_conf) {
+                if (d.w1_bf16) dspark_conf_gather_bf16(out, d.w1_bf16, dsp_dprev, dsp_cin, n, (int) d.rank, T, s);
+                else dspark_conf_gather(out, d.w1, dsp_dprev, dsp_cin, n, (int) d.rank, T, s);
+                gemv_t(d.conf.f(), dsp_cin, dsp_cout, (int) (n + d.rank), 1, T);
+                store_mapped(dsp_cout, dsp_conf_d, (size_t) T, s);
+            }
             store_mapped(reinterpret_cast<const float*>(dsp_dprev + 1), reinterpret_cast<float*>(dsp_tok_d + 1), (size_t) T, s);
             store_mapped(dsp_dprob, dsp_prob_d, (size_t) T, s);
         };
@@ -559,41 +1020,98 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                 try {
                     const int hcn = (int) hp.hc * n;
                     window_load(dsp_pos_d + 1, dsp_emb_d, nullptr, d_pos, nullptr, 0, R, T, hcn, n, s);
-                    v41_pre_reset(T);
+                    if (d.v41) v41_pre_reset(T);
+                    const int nx = d.ernie ? (int) hp.ex() : n;
+                    const bool f_ernie = d.ernie && ernie_fuse_on() && n <= 4096;   // (mhc_post_rms_eo_w's limit)
+                    bool flat_ok = false;
                     for (int64_t j = 0; j < d.n; ++j) {
                         const int il = (int) (d.base + j);
                         const Layer& l = L[(size_t) il];
                         const int E = (int) hp.E_of(il), k = (int) hp.k_of(il);
-                        mix_in(il, T, R, cur, coef, true);
+                        mix_in(il, T, R, cur, coef, true, flat_ok);
                         attention(il, 0, T, cur, out, false);
-                        mix_out(il, T, out, R, coef, true);
-                        mix_in(il, T, R, cur, coef, false);
-                        gemv_f32_w(l.gate_inp.f(), cur, router, n, E, T, s);
-                        if (!route_publish(il, T, nullptr, nullptr)) {
-                            route(il, T, nullptr);
-                            doorbell_publish(ids, T * k, cur, T * n, dd_ids, dd_x, dd_seq, d_pub_cnt, s);
-                        }
-                        swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared);   // leaves cur's Q8_1 in xq
-                        if (dv_on) {   // (STRATA_DSV41_DSPARK_VRAM_MIB) the resident pairs here, beside the CPU's: a decode layer's hits
-                            const kc::NativeFmt& f = l.fmt;
-                            const int nf = (int) hp.n_ff_exp;
-                            hit_slots(ids, dv.d_res + (size_t) j * E, d_hslot, T * k, s);
-                            kn::native_mmvq_grouped(f.gu_type, dv.base, (size_t) d.blob, 0, f.up_off, d_hslot, xq, k, hit_g, (size_t) nf,
-                                                    hit_u, (size_t) nf, n, nf, T * k, s);
-                            swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
-                            quant(hit_g, hit_xq, T * k * nf, 1);
-                            kn::native_mmvq_grouped(f.d_type, dv.base, (size_t) d.blob, f.down_off, 0, d_hslot, hit_xq, 1, hit_parts,
-                                                    (size_t) n, nullptr, 0, nf, n, T * k, s);
-                            doorbell_wait(dd_flag, dd_abort, d_wait_cnt, s);
-                            moe_combine_pairs(hit_parts, dd_rows, dd_mask, wts, shared, out, n, k, T, s);
+                        mix_out(il, T, out, R, coef, true, nullptr, f_ernie);
+                        mix_in(il, T, R, cur, coef, false, f_ernie);
+                        if (d.ernie) {
+                            const bool rd_pair = l.gate_inp.type == GGML_TYPE_BF16 && l.r_down.type == kDtFP8 &&
+                                                 gemv_pair_w(l.gate_inp.d, nullptr, false, router, (int) l.gate_inp.n_out(),
+                                                             l.r_down.d, static_cast<const uint8_t*>(l.r_down.s), true, hxl, nx, cur, n, T, s);
+                            if (!rd_pair) {
+                                gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);
+                                hy4_moe_in(il, T);
+                            }
+                            if (!route_publish(il, T, nullptr, nullptr)) {
+                                route(il, T, nullptr);
+                                doorbell_publish(ids, T * k, hxl, T * nx, dd_ids, dd_x, dd_seq, d_pub_cnt, s);
+                            }
+                            swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared, /*keep_xq=*/false);
+                            if (dv_on) {
+                                const kc::NativeFmt& f = l.fmt;
+                                const int nf = (int) hp.n_ff_exp;
+                                quant(hxl, xq, nx, T);
+                                hit_slots(ids, dv.d_res + (size_t) j * E, d_hslot, T * k, s);
+                                if (T >= 4 && T * k <= 128 && d_cslot && d_ccnt && d_cpairs) {
+                                    kn::native_mmvq_coalesce_slots(d_hslot, T * k, d_cslot, d_ccnt, d_cpairs, s);
+                                    kn::native_mmvq_grouped_coalesced(f.gu_type, dv.base, (size_t) d.blob, 0, f.up_off, d_cslot, d_ccnt,
+                                                                      d_cpairs, xq, k, hit_g, (size_t) nf, hit_u, (size_t) nf, nx, nf,
+                                                                      T * k, s);
+                                    swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
+                                    quant(hit_g, hit_xq, T * k * nf, 1);
+                                    kn::native_mmvq_grouped_coalesced(f.d_type, dv.base, (size_t) d.blob, f.down_off, 0, d_cslot, d_ccnt,
+                                                                      d_cpairs, hit_xq, 1, hit_parts, (size_t) nx, nullptr, 0, nf, nx,
+                                                                      T * k, s);
+                                } else {
+                                    kn::native_mmvq_grouped(f.gu_type, dv.base, (size_t) d.blob, 0, f.up_off, d_hslot, xq, k, hit_g,
+                                                            (size_t) nf, hit_u, (size_t) nf, nx, nf, T * k, s);
+                                    swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
+                                    quant(hit_g, hit_xq, T * k * nf, 1);
+                                    kn::native_mmvq_grouped(f.d_type, dv.base, (size_t) d.blob, f.down_off, 0, d_hslot, hit_xq, 1,
+                                                            hit_parts, (size_t) nx, nullptr, 0, nf, nx, T * k, s);
+                                }
+                                doorbell_wait(dd_flag, dd_abort, d_wait_cnt, s);
+                                moe_combine_pairs(hit_parts, dd_rows, dd_mask, wts, nullptr, hml, nx, k, T, s);
+                            } else {
+                                doorbell_wait(dd_flag, dd_abort, d_wait_cnt, s);
+                                moe_combine_w(dd_rows, wts, nullptr, hml, nx, k, T, s);
+                            }
+                            hy4_moe_out(il, T, out, /*skip_shared_add=*/f_ernie);
+                            const bool f_next = f_ernie && (j + 1 < d.n);
+                            mix_out(il, T, out, R, coef, false, f_ernie ? shared : nullptr, f_next);
+                            flat_ok = f_next;
                         } else {
-                            doorbell_wait(dd_flag, dd_abort, d_wait_cnt, s);
-                            moe_combine_w(dd_rows, wts, shared, out, n, k, T, s);
+                            gemv_f32_w(l.gate_inp.f(), cur, router, n, E, T, s);
+                            if (!route_publish(il, T, nullptr, nullptr)) {
+                                route(il, T, nullptr);
+                                doorbell_publish(ids, T * k, cur, T * n, dd_ids, dd_x, dd_seq, d_pub_cnt, s);
+                            }
+                            swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared);   // leaves cur's Q8_1 in xq
+                            if (dv_on) {   // (STRATA_DSV41_DSPARK_VRAM_MIB) the resident pairs here, beside the CPU's: a decode layer's hits
+                                const kc::NativeFmt& f = l.fmt;
+                                const int nf = (int) hp.n_ff_exp;
+                                hit_slots(ids, dv.d_res + (size_t) j * E, d_hslot, T * k, s);
+                                kn::native_mmvq_grouped(f.gu_type, dv.base, (size_t) d.blob, 0, f.up_off, d_hslot, xq, k, hit_g, (size_t) nf,
+                                                        hit_u, (size_t) nf, n, nf, T * k, s);
+                                swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
+                                quant(hit_g, hit_xq, T * k * nf, 1);
+                                kn::native_mmvq_grouped(f.d_type, dv.base, (size_t) d.blob, f.down_off, 0, d_hslot, hit_xq, 1, hit_parts,
+                                                        (size_t) n, nullptr, 0, nf, n, T * k, s);
+                                doorbell_wait(dd_flag, dd_abort, d_wait_cnt, s);
+                                moe_combine_pairs(hit_parts, dd_rows, dd_mask, wts, shared, out, n, k, T, s);
+                            } else {
+                                doorbell_wait(dd_flag, dd_abort, d_wait_cnt, s);
+                                moe_combine_w(dd_rows, wts, shared, out, n, k, T, s);
+                            }
+                            mix_out(il, T, out, R, coef, false);
                         }
-                        mix_out(il, T, out, R, coef, false);
                     }
-                    mhc_pre_w(R, cpre, h, n, T, s);
-                    copy_f32(h, out, (size_t) T * n, s);
+                    if (d.ernie) {
+                        rms_norm(R, nullptr, flat, T, hcn, hp.rms_eps, s);
+                        gemv_t(d.hc_fn.f(), flat, mixes, hcn, (int) hp.hc, T);
+                        dsv4_hc_head(R, mixes, d.hc_scale.f(), d.hc_base.f(), hp.hc_eps, h, n, T, s);
+                    } else {
+                        mhc_pre_w(R, cpre, h, n, T, s);
+                    }
+                    copy_f32(h, out, (size_t) T * n, s);   // pre-norm hidden state for confidence head
                     rms_norm(h, d.out_norm.f(), h, T, n, hp.rms_eps, s);
                 } catch (const std::exception& e) {
                     why = e.what();
@@ -646,6 +1164,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
         if (!dsp_graphs_off && dsp_gx1.count(T)) {
             try {
                 if (cudaGraphLaunch(dsp_gx1[T], s) != cudaSuccess) return m.fail(err, "DSpark: blocks graph launch failed");
+                const int nx = d.ernie ? (int) hp.ex() : n;
                 for (int64_t j = 0; j < d.n; ++j) {
                     const int il = (int) (d.base + j);
                     const Layer& l = L[(size_t) il];
@@ -699,7 +1218,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                     }
                     if (!jobs_e.empty())
                         for (int t = 0; t < T; ++t)
-                            kc::native_quant_act(l.fmt, db_x + (size_t) t * n, m.act_q.data() + (size_t) t * kc::kNativeActBytes);
+                            kc::native_quant_act(l.fmt, db_x + (size_t) t * nx, m.act_q.data() + (size_t) t * kc::kNativeActBytes);
                     const uint8_t* gbase = d.arena->data() + (uint64_t) (j * E) * d.blob;
                     std::vector<kc::ExpertJobMulti> jobs(jobs_e.size());
                     for (size_t i = 0; i < jobs_e.size(); ++i) {
@@ -710,7 +1229,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                         jb.nt = jobs_e[i].nt;
                         for (int q = 0; q < jb.nt; ++q) {
                             jb.nact[q] = m.act_q.data() + (size_t) jobs_e[i].t[q] * kc::kNativeActBytes;
-                            jb.out[q] = db_rows + ((size_t) jobs_e[i].t[q] * k + jobs_e[i].j[q]) * n;
+                            jb.out[q] = db_rows + ((size_t) jobs_e[i].t[q] * k + jobs_e[i].j[q]) * nx;
                         }
                     }
                     const auto t1 = clk::now();
@@ -783,8 +1302,8 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                           (size_t) n * sizeof(float), (size_t) T, cudaMemcpyDeviceToDevice, s);
     if (d.v41) v41_pre_reset(T);   // DeepSeek-V4.1 (forward_spec): the blocks' carried pre-mix starts at stream 0
     try {
-        // V4: llama.cpp's non-causal batch; V4.1: DSpark's block (every row sees the 128 positions before it and the block)
-        (d.v41 ? attn_block : attn_noncausal) = true;
+        // V4: llama.cpp's non-causal batch; V4.1 / ERNIE-5.5: DSpark's block (every row sees the 128 positions before it and the block)
+        ((d.v41 || d.ernie) ? attn_block : attn_noncausal) = true;
         for (int64_t j = 0; j < d.n; ++j) {
             const int il = (int) (d.base + j);
             mix_in(il, T, R, cur, coef, true);
@@ -807,6 +1326,8 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
             rms_norm(R, nullptr, flat, T, hcn, hp.rms_eps, s);
             gemv_t(d.hc_fn.f(), flat, mixes, hcn, (int) hp.hc, T);
             dsv4_hc_head(R, mixes, d.hc_scale.f(), d.hc_base.f(), hp.hc_eps, h, n, T, s);
+            if (d.has_conf)
+                cudaMemcpyAsync(out, h, (size_t) T * n * sizeof(float), cudaMemcpyDeviceToDevice, s);   // pre-norm hidden state for confidence head
             rms_norm(h, d.out_norm.f(), h, T, n, hp.rms_eps, s);
         }
         if (m.draft_q4_on || m.head_lo > 0) {
@@ -828,13 +1349,14 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                 float* li = dsp_logits + (size_t) i * V;
                 if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
                 else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
+                if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);
                 if (cd_on)
                     strata::kernels::coupled_draft_sample(li, V, nullptr, nullptr, V, cd_params, cd_ring, kCdCap, i,
                                                           dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i, s);
                 else
                     argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s);
             }
-            if (d.v41) {
+            if (d.has_conf) {
                 if (d.w1_bf16) dspark_conf_gather_bf16(out, d.w1_bf16, dsp_dprev, dsp_cin, n, (int) d.rank, T, s);
                 else dspark_conf_gather(out, d.w1, dsp_dprev, dsp_cin, n, (int) d.rank, T, s);
                 gemv_t(d.conf.f(), dsp_cin, dsp_cout, (int) (n + d.rank), 1, T);
@@ -846,7 +1368,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
             for (int i = 0; i < T; ++i) {
                 dsp_tok[i] = *(volatile int32_t*) (dsp_tok_h + 1 + i);
                 dsp_prob[i] = *(volatile float*) (dsp_prob_h + i);
-                if (d.v41) dsp_conf[i] = *(volatile float*) (dsp_conf_h + i);
+                if (d.has_conf) dsp_conf[i] = *(volatile float*) (dsp_conf_h + i);
             }
         } else {
             // Default untouched path
@@ -855,12 +1377,13 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                 float* li = dsp_logits + (size_t) i * V;
                 if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
                 else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
+                if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);
                 argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s);
             }
             cudaMemcpyAsync(dsp_tok, dsp_dprev + 1, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(dsp_prob, dsp_dprob, (size_t) T * sizeof(float), cudaMemcpyDeviceToHost, s);
             if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "DSpark: the Markov head failed");
-            if (d.v41) {   // the confidence head: proj . [x_i | markov_embed(token before draft i)] (model.py DSparkConfidenceHead)
+            if (d.has_conf) {   // the confidence head: proj . [x_i | markov_embed(token before draft i)] (model.py DSparkConfidenceHead)
                 const int R2 = (int) (n + d.rank);
                 if (d.w1_bf16) {
                     dspark_conf_gather_bf16(out, d.w1_bf16, dsp_dprev, dsp_cin, n, (int) d.rank, T, s);

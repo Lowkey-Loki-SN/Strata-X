@@ -474,6 +474,75 @@ __global__ void persist_kernel(const float* __restrict__ akv, const float* __res
     }
 }
 
+/// Fused HCA T == 1 persist + conditional pool (R = 128, COFF = 1, D = 512, S >= 128): bit-exact with dsv4_compress_pool + persist.
+__global__ void __launch_bounds__(512) compress_step1_kernel(const float* __restrict__ akv, const float* __restrict__ gs,
+                                                             const float* __restrict__ ape, float* __restrict__ ring_kv,
+                                                             float* __restrict__ ring_sc, int S, const float* __restrict__ norm_w,
+                                                             float eps, RopeK rk, __half* __restrict__ cache,
+                                                             int64_t pos0_arg, const int64_t* __restrict__ pos_ptr) {
+    constexpr int D = 512, R = 128;
+    __shared__ float red[D / 32];
+    const int k = threadIdx.x;
+    const int64_t p = pos_of(pos_ptr, pos0_arg);
+    const size_t dst = (size_t) (p % S) * D;
+    const size_t ap = (size_t) (p % R) * D;
+    ring_kv[dst + k] = akv[k];
+    ring_sc[dst + k] = gs[k] + ape[ap + k];
+    if ((p + 1) % R != 0) return;   // 127 of 128 decode tokens exit immediately (block-uniform)
+    const int64_t s0 = p + 1 - R;
+    auto fetch = [&](int64_t q, float& v, float& g) {
+        const size_t row = (size_t) (q % S) * D;
+        v = ring_kv[row + k];
+        g = ring_sc[row + k];
+    };
+    float m = -INFINITY;
+    for (int j = 0; j < R; ++j) {
+        float v_, g_;
+        fetch(s0 + j, v_, g_);
+        m = fmaxf(m, g_);
+    }
+    float wsum[4];
+    for (int w = 0; w < 4; ++w) {
+        float e[32];
+#pragma unroll
+        for (int l = 0; l < 32; ++l) {
+            float v_, g_;
+            fetch(s0 + 32 * w + l, v_, g_);
+            e[l] = expf(g_ - m);
+        }
+        wsum[w] = tree32(e);
+    }
+    const float inv = 1.0f / ((wsum[0] + wsum[2]) + (wsum[1] + wsum[3]));
+    float a[32];
+#pragma unroll
+    for (int l = 0; l < 32; ++l) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float v_, g_;
+            fetch(s0 + l + 32 * i, v_, g_);
+            acc = acc + __fmul_rn(v_, expf(g_ - m) * inv);
+        }
+        a[l] = acc;
+    }
+    const float c = tree32(a);
+    const float sq = warp_sum(__fmul_rn(c, c));
+    if ((k & 31) == 0) red[k >> 5] = sq;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < D / 32; ++w) tot += red[w];
+    const float scale = rsqrtf(tot / (float) D + eps);
+    float e = __fmul_rn(scale, c) * norm_w[k];
+    if (k >= D - kRopeDims) {
+        const float other = __shfl_xor_sync(0xffffffffu, e, 1);
+        float cs, sn;
+        rope_cs(rk, (float) s0, (k - (D - kRopeDims)) >> 1, cs, sn);
+        e = (k & 1) == 0 ? e * cs - other * sn : other * sn + e * cs;
+    }
+    cache[(size_t) (p / R) * D + k] = __float2half_rn(e);
+}
+
 // ------------------------------------------------------------------ lightning indexer
 
 constexpr int kLidHeads = 64, kLidDim = 128;   // the positions per row: the launchers' ratio (V4 4, V4.1 2 or 1)
@@ -2077,6 +2146,17 @@ void dsv4_compress_persist(const Dsv4Compressor& c, const float* akv, const floa
     persist_kernel<<<n_land, 256, 0, st(stream)>>>(akv, gs, ape, ring_kv, ring_sc, c.ratio, c.ring, c.coff * c.d, T, n_land,
                                                    pos0, pos_dev);
     check_launch("dsv4_compress_persist");
+}
+
+bool dsv4_compress_step1(const Dsv4Compressor& c, const float* akv, const float* gs, const float* ape, float* ring_kv,
+                         float* ring_sc, const float* norm_w, float eps, const Dsv4Rope& rope, uint16_t* cache,
+                         int64_t pos0, void* stream, const int64_t* pos_dev) {
+    if (c.ratio != 128 || c.coff != 1 || c.d != 512 || c.hadamard || c.ring < 128) return false;
+    const RopeK rk = rope_consts(rope, false);
+    compress_step1_kernel<<<1, 512, 0, st(stream)>>>(akv, gs, ape, ring_kv, ring_sc, c.ring, norm_w, eps, rk,
+                                                     reinterpret_cast<__half*>(cache), pos0, pos_dev);
+    check_launch("dsv4_compress_step1");
+    return true;
 }
 
 void dsv4_lid_scores(const float* iq, const uint16_t* lid_k, const float* w, float* score, int max_rows, int64_t pos0,

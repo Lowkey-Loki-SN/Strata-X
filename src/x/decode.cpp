@@ -175,9 +175,10 @@ void Stage::release_gpu_waits() {
 /// One layer's GPU work as captured: the same ops as layer_window / moe_window, with the position from d_pos, the
 /// routing handed to the host through the doorbell, the VRAM hits as grouped launches chosen by d_res, and the CPU's rows
 /// taken from mapped memory.  Probes are off (the graph path never runs with a recorder).
-void Stage::layer_graph_body(int il, int T, bool keep) {
+void Stage::layer_graph_body(int il, int T, bool keep, bool& flat_ok) {
     const Layer& l = L[(size_t) il];
     const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used, nf = (int) hp.n_ff_exp;
+    const bool f_ernie = ernie_fuse_on() && hp.arch == Arch::ernie && T <= kTmax && n <= 4096;
     dspark_capture(il, 0, T);   // DSpark: the streams' mean at a target layer's input (in the graph)
     dflash_capture(il, 0, T, false);   // DFlash: the residual there (an earlier stage's: into its mapped block)
     ik_dspark_capture(il, 0, T, false);   // Inkling 2 DSpark: intra-block partial residual (in the graph)
@@ -189,16 +190,19 @@ void Stage::layer_graph_body(int il, int T, bool keep) {
     }
     // Hy4-flash's Engram: its rows were uploaded to hy_eg_rows on this stream before the launch (forward_graph)
     if (const int j = m.hy4_eg_index(il); j >= 0 && m.heg) hy4_engram(il, j, 0, T, hy_eg_rows, hy_eg_valid, kTmax);
-    mix_in(il, T, R, cur, coef, true);
+    mix_in(il, T, R, cur, coef, true, flat_ok);
+    flat_ok = false;
     if (hp.arch == Arch::inkling2) {
         inkling2_attn(il, 0, T, cur, out, keep, R);
     } else {
         attention(il, 0, T, cur, out, keep);
-        mix_out(il, T, out, R, coef, true);
+        mix_out(il, T, out, R, coef, true, nullptr, f_ernie);
+        if (f_ernie) flat_ok = true;
     }
-    mix_in(il, T, R, cur, coef, false);
+    mix_in(il, T, R, cur, coef, false, flat_ok);
+    flat_ok = false;
     if (!hp.is_moe(il)) {
-        swiglu_ffn(il, T, l.ffn_gate, l.ffn_up, l.ffn_down, hp.clamp_sh[(size_t) il], cur, out);
+        swiglu_ffn(il, T, l.ffn_gate, l.ffn_up, l.ffn_down, hp.clamp_sh[(size_t) il], cur, out, /*keep_xq=*/false);
         if (l.ffn_post_norm) rms_norm(out, l.ffn_post_norm.f(), out, T, n, hp.rms_eps, s);   // Hy4-flash's sandwich norm
     } else {
         // Hy4-flash's latent MoE (moe_window's): the experts read xl = routed_down(cur), nx wide
@@ -224,7 +228,7 @@ void Stage::layer_graph_body(int il, int T, bool keep) {
             ahead_compute(il, T);  // (the ids, then their own count)
             doorbell_publish(apred_ids, T * (int) hp.k_of(il + m.ahead_d), nullptr, 0, dd_pred, nullptr, dd_pred_seq, d_pred_cnt, s);
         }
-        if (hp.shexp) swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared);   // leaves cur's Q8_1 columns in xq
+        if (hp.shexp) swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared, /*keep_xq=*/!lat);   // leaves cur's Q8_1 columns in xq when !lat
         else quant(cur, xq, n, T);
         if (lat) quant(hxl, xq, nx, T);   // the hits' columns: the latent's
         const kc::NativeFmt& f = l.fmt;
@@ -290,8 +294,13 @@ void Stage::layer_graph_body(int il, int T, bool keep) {
             moe_combine_pairs(hit_parts, dd_rows, dd_mask, wts, hp.shexp ? shared : nullptr, out, n, k, T, s);
         }
     }
-    if (hp.arch == Arch::inkling2) inkling2_post_ffn_mix_out(il, T, out, R, keep);
-    else mix_out(il, T, out, R, coef, false);
+    if (hp.arch == Arch::inkling2) {
+        inkling2_post_ffn_mix_out(il, T, out, R, keep);
+    } else {
+        const bool f_next = f_ernie && (il + 1 < le);
+        mix_out(il, T, out, R, coef, false, nullptr, f_next);
+        if (f_next) flat_ok = true;
+    }
 }
 
 bool Stage::capture_window(int T, bool keep, std::string& err) {
@@ -330,7 +339,8 @@ bool Stage::capture_window(int T, bool keep, std::string& err) {
         const int64_t pen_le = std::min<int64_t>(le, hp.n_layer);   // moex (§33): the route bias's rows, once a window
         if (!m.route_pen_dev.empty() && m.route_pen_dev[(size_t) di] && pen_le > lb)
             store_mapped(m.route_pen + lb * hp.n_expert, m.route_pen_dev[(size_t) di] + lb * hp.n_expert, (size_t) (pen_le - lb) * hp.n_expert, s);
-        for (int64_t il = lb; il < le; ++il) layer_graph_body((int) il, T, keep);
+        bool flat_ok = false;
+        for (int64_t il = lb; il < le; ++il) layer_graph_body((int) il, T, keep, flat_ok);
         if (!last) {
             store_mapped(R, out_rows_d, (size_t) T * hcn, s);   // the residuals for the next GPU
             if (hp.v41) store_mapped(cpre, out_rows_d + (size_t) kTmax * hcn, (size_t) T * 24, s);

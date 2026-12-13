@@ -4,11 +4,13 @@
 // operation rounded (__fmul_rn / __fadd_rn where a contraction would change a bit); the reductions are float trees or
 // in-order sums, so they differ from torch's in the last bits.
 #include "strata/x/ernie_kernels.hpp"
+#include "strata/x/dsv4_kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -95,6 +97,119 @@ __global__ void __launch_bounds__(256) vha_kernel(const float* __restrict__ in, 
     float* dst = out + (size_t) t * kVhaH * D + d0 + d;
 #pragma unroll
     for (int j = 0; j < JN; ++j) dst[(size_t) (h0 + hb + 4 * j) * D] = acc[j];
+}
+
+// YaRN RoPE constants: a copy of dsv4_kernels.cu's RopeK / rope_consts / rope_cs, so ernie_vha_rope_w gives dsv4_rope's
+// bits - a change to one is a change to the other
+struct ErnieRopeK {
+    float freq[32];
+    float mix[32];
+    float fs;
+    float msc;
+    float sin_sign;
+    int yarn;
+};
+
+static ErnieRopeK ernie_rope_consts(const Dsv4Rope& p, bool inverse) {
+    ErnieRopeK k{};
+    const float theta_scale = powf(p.freq_base, -2.0f / 64.0f);
+    auto corr_dim = [&](float n_rot) {
+        return 64.0f * logf(p.n_ctx_orig / (n_rot * 2.0f * (float) M_PI)) / (2.0f * logf(p.freq_base));
+    };
+    const float start = floorf(corr_dim(p.beta_fast));
+    const float end = ceilf(corr_dim(p.beta_slow));
+    const float c0 = 0.0f > start ? 0.0f : start;
+    const float c1 = 63.0f < end ? 63.0f : end;
+    for (int i = 0; i < 32; ++i) {
+        k.freq[i] = powf(theta_scale, (float) (2 * i) / 2.0f);
+        const float y = ((float) i - c0) / std::max(0.001f, c1 - c0);
+        k.mix[i] = (1.0f - std::min(1.0f, std::max(0.0f, y))) * p.ext_factor;
+    }
+    k.fs = p.freq_scale;
+    k.yarn = p.ext_factor != 0.0f;
+    k.msc = k.yarn ? p.attn_factor * (1.0f + 0.1f * logf(1.0f / p.freq_scale)) : p.attn_factor;
+    k.sin_sign = inverse ? -1.0f : 1.0f;
+    return k;
+}
+
+__device__ __forceinline__ void ernie_rope_cs(const ErnieRopeK& rk, float pos, int k, float& c, float& s) {
+    const float te = pos * rk.freq[k];
+    const float ti = rk.fs * te;
+    float th = ti;
+    if (rk.yarn) {
+        const float mix = rk.mix[k];
+        th = ti * (1.0f - mix) + te * mix;
+    }
+    float sn, cs;
+    sincosf(th, &sn, &cs);
+    c = cs * rk.msc;
+    s = sn * rk.msc * rk.sin_sign;
+}
+
+/// Fused VHA + inverse YaRN RoPE on tile d0 == offs (dims [offs, offs + 64)): bit-exact with ernie_vha_w + dsv4_rope.
+template <int JN>
+__global__ void __launch_bounds__(256) vha_rope_kernel(const float* __restrict__ in, float* __restrict__ out, const float* __restrict__ M,
+                                                       int D, int offs, ErnieRopeK rk, int64_t pos0, const int64_t* __restrict__ pos_dev) {
+    constexpr int HB = 4 * JN;
+    __shared__ float ms[HB][kVhaH];
+    __shared__ float tile[kVhaH][kVhaD];
+    const int d0 = blockIdx.x * kVhaD, h0 = blockIdx.y * HB, t = blockIdx.z;
+    const float* src = in + (size_t) t * kVhaH * D;
+    for (int i = threadIdx.x; i < HB * kVhaH; i += 256) ms[i / kVhaH][i % kVhaH] = M[(size_t) h0 * kVhaH + i];
+    for (int i = threadIdx.x; i < kVhaH * kVhaD; i += 256) tile[i / kVhaD][i % kVhaD] = src[(size_t) (i / kVhaD) * D + d0 + i % kVhaD];
+    __syncthreads();
+    const int d = threadIdx.x % kVhaD, hb = threadIdx.x / kVhaD;
+    float acc[JN];
+#pragma unroll
+    for (int j = 0; j < JN; ++j) acc[j] = 0.0f;
+    for (int g = 0; g < kVhaH; ++g) {
+        const float v = tile[g][d];
+#pragma unroll
+        for (int j = 0; j < JN; ++j) acc[j] = fmaf(ms[hb + 4 * j][g], v, acc[j]);
+    }
+    if (d0 == offs) {
+        float c, sn;
+        ernie_rope_cs(rk, (float) (pos_of(pos_dev, pos0) + t), d >> 1, c, sn);
+        const bool even = (d & 1) == 0;
+#pragma unroll
+        for (int j = 0; j < JN; ++j) {
+            const float v = acc[j];
+            const float o = __shfl_xor_sync(0xffffffffu, v, 1);
+            acc[j] = even ? __fmaf_rn(v, c, -__fmul_rn(o, sn)) : __fmaf_rn(v, c, __fmul_rn(o, sn));
+        }
+    }
+    float* dst = out + (size_t) t * kVhaH * D + d0 + d;
+#pragma unroll
+    for (int j = 0; j < JN; ++j) dst[(size_t) (h0 + hb + 4 * j) * D] = acc[j];
+}
+
+/// Fused VHA + elementwise * sigmoid(gate): bit-exact with ernie_vha_w + hy4_gate_mul.
+template <int JN>
+__global__ void __launch_bounds__(256) vha_gate_kernel(const float* __restrict__ in, float* __restrict__ out, const float* __restrict__ M,
+                                                       const float* __restrict__ gate, int D) {
+    constexpr int HB = 4 * JN;
+    __shared__ float ms[HB][kVhaH];
+    __shared__ float tile[kVhaH][kVhaD];
+    const int d0 = blockIdx.x * kVhaD, h0 = blockIdx.y * HB, t = blockIdx.z;
+    const float* src = in + (size_t) t * kVhaH * D;
+    for (int i = threadIdx.x; i < HB * kVhaH; i += 256) ms[i / kVhaH][i % kVhaH] = M[(size_t) h0 * kVhaH + i];
+    for (int i = threadIdx.x; i < kVhaH * kVhaD; i += 256) tile[i / kVhaD][i % kVhaD] = src[(size_t) (i / kVhaD) * D + d0 + i % kVhaD];
+    __syncthreads();
+    const int d = threadIdx.x % kVhaD, hb = threadIdx.x / kVhaD;
+    float acc[JN];
+#pragma unroll
+    for (int j = 0; j < JN; ++j) acc[j] = 0.0f;
+    for (int g = 0; g < kVhaH; ++g) {
+        const float v = tile[g][d];
+#pragma unroll
+        for (int j = 0; j < JN; ++j) acc[j] = fmaf(ms[hb + 4 * j][g], v, acc[j]);
+    }
+    const size_t base = (size_t) t * kVhaH * D + d0 + d;
+#pragma unroll
+    for (int j = 0; j < JN; ++j) {
+        const size_t idx = base + (size_t) (h0 + hb + 4 * j) * D;
+        out[idx] = __fmul_rn(acc[j], sigmoid_rn(gate[idx]));
+    }
 }
 
 // ------------------------------------------------------------------ routing
@@ -385,6 +500,37 @@ void ernie_vha_w(const float* in, float* out, const float* M, int T, int H, int 
     if (split && T <= 8) vha_kernel<4><<<dim3(D / kVhaD, kVhaH / 16, T), 256, 0, st(stream)>>>(in, out, M, D);
     else vha_kernel<16><<<dim3(D / kVhaD, 1, T), 256, 0, st(stream)>>>(in, out, M, D);
     check_launch("ernie_vha_w");
+}
+
+void ernie_vha_rope_w(const float* in, float* out, const float* M, int T, int H, int D, int offs, const Dsv4Rope& rp,
+                      int64_t pos0, void* stream, const int64_t* pos_dev) {
+    if (H != kVhaH || D <= 0 || D % kVhaD || offs < 0 || offs % kVhaD || offs + 64 > D)
+        throw std::runtime_error("ernie_vha_rope_w: 64 heads of a multiple of 64 values, offs a multiple of 64");
+    if (in == out) throw std::runtime_error("ernie_vha_rope_w: out aliases in");
+    if (T <= 0) return;
+    static const bool split = [] {
+        const char* e = std::getenv("STRATA_ERNIE_VHA_SPLIT");
+        return !(e && e[0] == '0');
+    }();
+    if (T > 65535) throw std::runtime_error("ernie_vha_rope_w: too many tokens");
+    const ErnieRopeK rk = ernie_rope_consts(rp, true);
+    if (split && T <= 8) vha_rope_kernel<4><<<dim3(D / kVhaD, kVhaH / 16, T), 256, 0, st(stream)>>>(in, out, M, D, offs, rk, pos0, pos_dev);
+    else vha_rope_kernel<16><<<dim3(D / kVhaD, 1, T), 256, 0, st(stream)>>>(in, out, M, D, offs, rk, pos0, pos_dev);
+    check_launch("ernie_vha_rope_w");
+}
+
+void ernie_vha_gate_w(const float* in, float* out, const float* M, const float* gate, int T, int H, int D, void* stream) {
+    if (H != kVhaH || D <= 0 || D % kVhaD) throw std::runtime_error("ernie_vha_gate_w: 64 heads of a multiple of 64 values");
+    if (in == out) throw std::runtime_error("ernie_vha_gate_w: out aliases in");
+    if (T <= 0) return;
+    static const bool split = [] {
+        const char* e = std::getenv("STRATA_ERNIE_VHA_SPLIT");
+        return !(e && e[0] == '0');
+    }();
+    if (T > 65535) throw std::runtime_error("ernie_vha_gate_w: too many tokens");
+    if (split && T <= 8) vha_gate_kernel<4><<<dim3(D / kVhaD, kVhaH / 16, T), 256, 0, st(stream)>>>(in, out, M, gate, D);
+    else vha_gate_kernel<16><<<dim3(D / kVhaD, 1, T), 256, 0, st(stream)>>>(in, out, M, gate, D);
+    check_launch("ernie_vha_gate_w");
 }
 
 void ernie_route_w(const float* logits, const float* bias, const float* escale, int E, int k, int32_t* ids, float* wts, int T,

@@ -374,6 +374,8 @@ static bool router_as_bf16(Arch arch, const std::string& n, int type) {
     return false;
 }
 
+bool bf16_pack_fp8_block(const uint16_t* x, uint8_t* q, uint8_t& sc) { return fp8_block(x, q, sc); }
+
 bool Engine::Impl::load_dense(std::string& err) {
     // every tensor but the routed experts and the embedding table (the host reads one row per token); the NextN / MTP
     // blocks only with MTP
@@ -482,8 +484,8 @@ bool Engine::Impl::load_dense(std::string& err) {
     }();
     int64_t head_pct = 0;
     if ((hp.v41 || hp.arch == Arch::ernie || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3) && stages.size() == 2 &&
-        (hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || opt.dspark.empty() || (hp.v41 && dsp_split_head)) &&
-        (hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || !mtp_on || (hp.v41 && dsp_split_head && !opt.dspark.empty())) && !dfl) {
+        (hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || opt.dspark.empty() || ((hp.v41 || hp.arch == Arch::ernie) && dsp_split_head)) &&
+        (hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || !mtp_on || ((hp.v41 || hp.arch == Arch::ernie) && dsp_split_head && !opt.dspark.empty())) && !dfl) {
         const char* e = ssd_policy::ssd_env("HEAD_SPLIT");
         head_pct = e && *e ? std::clamp<int64_t>(std::atoll(e), 0, 90) : (hp.arch == Arch::bailingmoe3 ? 0 : 45);
     }
@@ -2016,7 +2018,7 @@ bool Engine::load(const std::string& gguf, const EngineOptions& o, std::string& 
     {
         const std::string l0 = "blk." + std::to_string(m.hp.n_dense) + ".";
         const bool has_exps = m.gm->find(l0 + "ffn_gate_exps.weight") != nullptr || m.gm->find(l0 + "ffn_gate_up_exps.weight") != nullptr;
-        const bool ssd_family = m.hp.arch == Arch::inkling2 || m.hp.arch == Arch::bailingmoe3;
+        const bool ssd_family = m.hp.arch == Arch::inkling2 || m.hp.arch == Arch::bailingmoe3 || m.hp.arch == Arch::ernie;
         if ((m.hp.v41 || (ssd_family && m.opt.ssd_cache_gib > 0.0 && m.opt.pack.empty())) && m.opt.experts_gguf.empty() && has_exps)
             m.opt.experts_gguf = gguf;
     }
@@ -2029,9 +2031,9 @@ bool Engine::load(const std::string& gguf, const EngineOptions& o, std::string& 
     if (!o.dfly.empty() && !m.mtp_on) return m.fail(err, "--draft-dfly needs --spec N (N >= 2)");
     if (!m.open_dflash(err)) return false;
     if (!m.open_dfly(err)) return false;
-    if (!o.dspark.empty() && m.hp.arch != Arch::dsv4 && m.hp.arch != Arch::inkling2)
-        return m.fail(err, "--draft-dspark drafts for DeepSeek-V4 or Inkling 2");
-    if (!o.dspark.empty() && m.hp.arch == Arch::inkling2 && !m.mtp_on)
+    if (!o.dspark.empty() && m.hp.arch != Arch::dsv4 && m.hp.arch != Arch::inkling2 && m.hp.arch != Arch::ernie)
+        return m.fail(err, "--draft-dspark drafts for DeepSeek-V4, ERNIE-5.5 or Inkling 2");
+    if (!o.dspark.empty() && (m.hp.arch == Arch::inkling2 || m.hp.arch == Arch::ernie) && !m.mtp_on)
         return m.fail(err, "--draft-dspark needs --spec N (N >= 2)");
     if (!m.open_inkling2_dspark(err)) return false;
     if (!o.draft_mtp.empty() && m.hp.arch != Arch::dsv4) return m.fail(err, "--draft-mtp drafts for DeepSeek-V4 only");
@@ -2043,9 +2045,9 @@ bool Engine::load(const std::string& gguf, const EngineOptions& o, std::string& 
     if (m.dfl) m.snap_T = std::min(m.snap_T, m.dfl->block);   // DFlash: the anchor and block - 1 drafts at most
     if (m.dfy) m.snap_T = std::min(m.snap_T, m.dfy->block);   // DFly2: the bonus row and block - 1 drafts at most
     if (m.ik_dsp) m.snap_T = std::min(m.snap_T, m.ik_dsp->block);   // Inkling 2 DSpark: anchor + block - 1 drafts
-    // prompt lookup: Strata's window (the MTP's + 2, or 6 alone); GLM-5.3 within its KDA snapshot rows; opt-in beside V4.1 DSpark
+    // prompt lookup: Strata's window (the MTP's + 2, or 6 alone); GLM-5.3 within its KDA snapshot rows; opt-in beside V4.1/ERNIE DSpark
     const bool dsp_v41_lk =
-        !o.dspark.empty() && m.hp.v41 && std::getenv("STRATA_DSV41_DSPARK_LOOKUP") && std::getenv("STRATA_DSV41_DSPARK_LOOKUP")[0] == '1';
+        !o.dspark.empty() && (m.hp.v41 || m.hp.arch == Arch::ernie) && std::getenv("STRATA_DSV41_DSPARK_LOOKUP") && std::getenv("STRATA_DSV41_DSPARK_LOOKUP")[0] == '1';
     if (o.suffix_draft > 0 && (o.dspark.empty() || dsp_v41_lk || m.ik_dsp)) {
         int S = o.lookup_window > 0 ? o.lookup_window : (m.mtp_on ? m.snap_T + 2 : 6);
         if (m.hp.arch == Arch::glm5) S = std::min(S, m.snap_T);

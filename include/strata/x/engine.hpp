@@ -104,7 +104,7 @@ struct Hparams {
     // hd_k, n_rot, n_swa, o_groups x o_lora, YaRN at crope_base), <= 0 = an MLA + DSA layer (Hy4's MLA: kv_lora, k_mla = 192 +
     // n_rot, v_mla; plain RoPE at rope_base; V4's indexer, idx_heads x idx_dim keeping idx_topk positions before the window);
     // the routed experts in the n_ex latent; clamp_exp / clamp_sh hold kSituGlu (SiTU-GLU on every expert path)
-    bool ernie_dsa(int64_t il) const { return arch == Arch::ernie && il < (int64_t) cratio.size() && cratio[(size_t) il] <= 0; }
+    bool ernie_dsa(int64_t il) const { return arch == Arch::ernie && il < n_layer && il < (int64_t) cratio.size() && cratio[(size_t) il] <= 0; }
     bool is_moe(int64_t il) const { return moe_l.empty() ? il >= n_dense : moe_l[(size_t) il] != 0; }
     bool is_swa(int64_t il) const { return !swa_l.empty() && swa_l[(size_t) il] != 0; }
     int64_t n_kv(int64_t il) const { return head_kv[(size_t) il]; }

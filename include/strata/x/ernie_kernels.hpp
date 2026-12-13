@@ -13,10 +13,17 @@
 
 namespace strata::x {
 
+struct Dsv4Rope;
+
 /// VHA (vLLM-ERNIE attention.py:136-172): out[t, h, :] = sum_g M[h, g] in[t, g, :] for T tokens of H heads of D values,
 /// with M = I + V U^T (H x H, row-major, built at load).  H 64, D a multiple of 64; out must not alias in.  Each output a
 /// float sum over g in order.
 void ernie_vha_w(const float* in, float* out, const float* M, int T, int H, int D, void* stream);
+/// Opt-in (STRATA_ERNIE_FUSE=1): VHA + inverse YaRN RoPE on dims [offs, offs + 64) in one launch (bit-exact with ernie_vha_w + dsv4_rope).
+void ernie_vha_rope_w(const float* in, float* out, const float* M, int T, int H, int D, int offs, const Dsv4Rope& rp,
+                      int64_t pos0, void* stream, const int64_t* pos_dev = nullptr);
+/// Opt-in (STRATA_ERNIE_FUSE=1): VHA + elementwise * sigmoid(gate) in one launch (bit-exact with ernie_vha_w + hy4_gate_mul).
+void ernie_vha_gate_w(const float* in, float* out, const float* M, const float* gate, int T, int H, int D, void* stream);
 
 /// The multi-router MoE's routing (vLLM-ERNIE / SGLang): logits (T, 2E) = [W0 x | W1 x]; score[e] = sigmoid(l0[e]) +
 /// sigmoid(l1[e]); the top k of score + bias in descending order (ties: the lower expert); the weights are the scores at

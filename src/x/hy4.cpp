@@ -1332,15 +1332,18 @@ void Stage::hy4_moe_in(int il, int T) {
     const Layer& l = L[(size_t) il];
     const int n = (int) hp.n_embd, nx = (int) hp.ex();
     if (!l.r_down) return;   // (no latent: the experts read cur)
+    const bool q_dn = dt_needs_q(l.r_down);
     for (int b0 = 0; b0 < T; b0 += SB) {   // (one sub-batch in a decode window)
         const int tn = std::min(SB, T - b0);
-        quant(cur + (size_t) b0 * n, xq, n, tn);
+        if (q_dn) quant(cur + (size_t) b0 * n, xq, n, tn);
         pj(l.r_down, cur + (size_t) b0 * n, xq, hxl + (size_t) b0 * nx, tn);
     }
 }
 
-void Stage::hy4_moe_out(int il, int T, float* out_r) {
+void Stage::hy4_moe_out(int il, int T, float* out_r, bool skip_shared_add) {
     const Layer& l = L[(size_t) il];
+    if (skip_shared_add && l.ffn_post_norm)   // (the caller adds the shared expert later: before the post-norm only)
+        throw std::runtime_error("hy4_moe_out: the shared expert's add cannot move past the post-norm");
     const int n = (int) hp.n_embd, nx = (int) hp.ex();
     probe("ffn_moe_out", il, hml, nx);
     if (l.latent_norm) rms_norm(hml, l.latent_norm.f(), hml, T, nx, hp.rms_eps, s);   // moex (ERNIE-5.5): the latent's norm
@@ -1353,7 +1356,7 @@ void Stage::hy4_moe_out(int il, int T, float* out_r) {
         pj(l.r_up, hml + (size_t) b0 * nx, xq2, out_r + (size_t) b0 * n, tn);
     }
     probe("ffn_shexp", il, shared, n);
-    add_f32(out_r, shared, out_r, T * n, s);
+    if (!skip_shared_add) add_f32(out_r, shared, out_r, T * n, s);
     if (l.ffn_post_norm) rms_norm(out_r, l.ffn_post_norm.f(), out_r, T, n, hp.rms_eps, s);   // (Hy4-flash's; ERNIE-5.5 has none)
     probe("ffn_out", il, out_r, n);
 }

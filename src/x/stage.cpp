@@ -534,25 +534,47 @@ void Stage::gemv_t(const float* W, const float* x, float* y_, int n_in, int n_ou
     }
 }
 
+namespace {
+/// STRATA_X_TC3: 0 = off (SGEMM), 1 = 3 BF16 planes (exact split, 24-bit mantissa), 2 = 2 planes (hi+mid, 16-bit),
+/// 3 = 1 plane (hi, BF16 activations).
+int tc_planes_env() {
+    static const int p = [] {
+        const char* e = std::getenv("STRATA_X_TC3");
+        if (!e || !*e) return 0;
+        if (e[0] == '1') return 3;
+        if (e[0] == '2') return 2;
+        if (e[0] == '3') return 1;
+        return 0;
+    }();
+    return p;
+}
+
+void split_bf16_planes(const float* x, uint16_t* parts, size_t n, int planes, cudaStream_t s) {
+    if (planes == 3) split3_bf16(x, parts, n, s);
+    else if (planes == 2) split2_bf16(x, parts, n, s);
+    else split1_bf16(x, parts, n, s);
+}
+}  // namespace
+
 void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out, int T) {
     // moex (ERNIE55_PLAN, the hill-climb; opt-in STRATA_X_TC3=1): a prompt sub-batch's BF16 / FP8 projection on the tensor
-    // cores - the weights' exact BF16 values (FP8: fp8_bf16), x split exactly into three BF16 planes (split3_bf16), three
-    // GEMMs with F32 accumulation, the small planes first (y = W lo; y += W mid; y += W hi).  The products are exact; the sums
-    // are F32 in another order than the SGEMM's (and the tensor cores' own adder): not the same bits - a KLD check's switch.
+    // cores - the weights' exact BF16 values (FP8: fp8_bf16), x split into 3/2/1 BF16 planes, GEMMs with F32 accumulation,
+    // the small planes first (y = W lo; y += W mid; y += W hi).  The products are exact for 3 planes; the sums are F32 in
+    // another order than the SGEMM's (and the tensor cores' own adder): not the same bits - a KLD check's switch.
     // Held at the cards' power limit: 0.55-0.79x the SGEMM's time (sgemm_bench).  Falls back where the scratch is too small.
-    static const bool tc3 = std::getenv("STRATA_X_TC3") && std::getenv("STRATA_X_TC3")[0] == '1';
-    if (tc3 && T > kTmax && blas && bf16_f32 && (w.type == kDtFP8 || w.type == GGML_TYPE_BF16)) {
+    const int tc_planes = tc_planes_env();
+    if (tc_planes > 0 && T > kTmax && blas && bf16_f32 && (w.type == kDtFP8 || w.type == GGML_TYPE_BF16)) {
         const size_t scb = bf16_f32_n * sizeof(float);
         const size_t row_wb = w.type == kDtFP8 ? (size_t) n_in * sizeof(uint16_t) : 0;
         const size_t wbytes = w.type == kDtFP8 ? (((size_t) n_in * n_out * sizeof(uint16_t) + 255) & ~(size_t) 255) : 0;
-        const size_t tok_xb = 3 * (size_t) n_in * sizeof(uint16_t);
+        const size_t tok_xb = (size_t) tc_planes * (size_t) n_in * sizeof(uint16_t);
         uint8_t* sc = reinterpret_cast<uint8_t*>(bf16_f32);
         cublasHandle_t hb = (cublasHandle_t) blas;
         const float one = 1.0f, zero = 0.0f;
         // moex (opt-in STRATA_X_TC3_TILES=1): the tiles below - a sub-batch in token tiles, a matrix larger than the scratch in
         // row and token tiles; without it TC3 runs only where the whole sub-batch fits, as before
         static const bool tiles = std::getenv("STRATA_X_TC3_TILES") && std::getenv("STRATA_X_TC3_TILES")[0] == '1';
-        // Case 1: whole weight (if FP8) + at least min(T, 256) tokens of 3-plane BF16 x fit in scratch: widen weight once, tile T.
+        // Case 1: whole weight (if FP8) + at least min(T, 256) tokens of BF16 planes x fit in scratch: widen weight once, tile T.
         const int min_tb = std::min(T, 256);
         if (wbytes + (size_t) min_tb * tok_xb <= scb) {
             size_t max_tb = (scb - wbytes) / tok_xb;
@@ -570,10 +592,10 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
                 bool ok = cublasSetStream(hb, s) == CUBLAS_STATUS_SUCCESS;
                 for (int t0 = 0; ok && t0 < T; t0 += Tb) {
                     const int nt = std::min(Tb, T - t0);
-                    split3_bf16(x + (size_t) t0 * n_in, xp, (size_t) nt * n_in, s);
-                    for (int p = 2; ok && p >= 0; --p)
+                    split_bf16_planes(x + (size_t) t0 * n_in, xp, (size_t) nt * n_in, tc_planes, s);
+                    for (int p = tc_planes - 1; ok && p >= 0; --p)
                         ok = cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, n_out, nt, n_in, &one, wb, CUDA_R_16BF, n_in,
-                                          xp + (size_t) p * nt * n_in, CUDA_R_16BF, n_in, p == 2 ? &zero : &one,
+                                          xp + (size_t) p * nt * n_in, CUDA_R_16BF, n_in, p == tc_planes - 1 ? &zero : &one,
                                           y_ + (size_t) t0 * n_out, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F,
                                           CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
                 }
@@ -598,13 +620,13 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
                 bool ok = cublasSetStream(hb, s) == CUBLAS_STATUS_SUCCESS;
                 for (int t0 = 0; ok && t0 < T; t0 += Tb) {
                     const int nt = std::min(Tb, T - t0);
-                    split3_bf16(x + (size_t) t0 * n_in, xp, (size_t) nt * n_in, s);
+                    split_bf16_planes(x + (size_t) t0 * n_in, xp, (size_t) nt * n_in, tc_planes, s);
                     for (int r0 = 0; ok && r0 < n_out; r0 += R) {
                         const int nr = std::min(R, n_out - r0);
                         fp8_bf16(wq + (size_t) r0 * n_in, ws + (size_t) r0 * (n_in / 32), wb, (size_t) nr * n_in, s);
-                        for (int p = 2; ok && p >= 0; --p)
+                        for (int p = tc_planes - 1; ok && p >= 0; --p)
                             ok = cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, nr, nt, n_in, &one, wb, CUDA_R_16BF, n_in,
-                                              xp + (size_t) p * nt * n_in, CUDA_R_16BF, n_in, p == 2 ? &zero : &one,
+                                              xp + (size_t) p * nt * n_in, CUDA_R_16BF, n_in, p == tc_planes - 1 ? &zero : &one,
                                               y_ + (size_t) t0 * n_out + r0, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F,
                                               CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
                     }
@@ -685,16 +707,62 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
     }
 }
 
-void Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_in, int n_out, int T) {
+void Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_in, int n_out, int T, const float* gate) {
+    if (gate && !(w.type == kDtFP8 && T == 1 && n_in % 32 == 0))   // (the gate rides gemv_fp8_heads, at one token only)
+        throw std::runtime_error("heads_mm: a gate needs FP8 heads, one token and n_in a multiple of 32");
     if (w.type == 0 || w.type == GGML_TYPE_BF16 || w.type == kDtFP8) {   // moex (the GGUF set): each head's rows by gemv_dt on its F32 rows (head-major)
         const bool f8 = w.type == kDtFP8;   // (§70: an FP8 head's values n_out x n_in bytes, its scales a 32nd of that)
         const size_t hb = (size_t) n_out * n_in * (w.type == 0 ? sizeof(float) : f8 ? 1 : sizeof(uint16_t));
         // moex (DSV41_BACKLOG #138, DSV41_PLAN §75): the FP8 heads in one launch - the same rows, products and sums as the
         // loop below, which the eight separate launches of a decode layer cost ~14 us (§34's WOA_BATCH on Q8_0)
         if (f8 && T >= 1 && T <= 8 && n_in % 32 == 0) {
-            gemv_fp8_heads(static_cast<const uint8_t*>(w.d), static_cast<const uint8_t*>(w.s), x_hm, y_hm, n_in, n_out, T, H, s);
+            gemv_fp8_heads(static_cast<const uint8_t*>(w.d), static_cast<const uint8_t*>(w.s), x_hm, y_hm, n_in, n_out, T, H, s, gate);
             return;
         }
+#if !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)   // (CUDA only: the AMD compat layer has no strided-batched GEMM)
+        // Opt-in STRATA_X_TC3_HEADS=1 (with STRATA_X_TC3 >= 1): the heads' prompt products as batched strided BF16 tensor-core
+        // GEMMs, as many heads a call as the scratch holds, in place of a gemv_dt per head - cuBLAS's batched kernels sum in
+        // another order than the per-head GEMMs: not their bits
+        static const bool tc3_heads = std::getenv("STRATA_X_TC3_HEADS") && std::getenv("STRATA_X_TC3_HEADS")[0] == '1';
+        const int tc_planes = tc_planes_env();
+        if (tc3_heads && tc_planes > 0 && T > kTmax && H > 1 && blas && bf16_f32 && (f8 || w.type == GGML_TYPE_BF16) && (!f8 || (n_in & 31) == 0)) {
+            const size_t scb = bf16_f32_n * sizeof(float);
+            const size_t w_per_h = f8 ? (size_t) n_out * n_in * sizeof(uint16_t) : 0;
+            const size_t x_per_h = (size_t) tc_planes * (size_t) T * n_in * sizeof(uint16_t);
+            const size_t per_h = w_per_h + x_per_h;
+            const int Hb = (per_h > 0 && scb > 256) ? std::min<int>(H, (int) ((scb - 256) / per_h)) : 0;
+            if (Hb >= 2) {
+                cublasHandle_t hb_blas = (cublasHandle_t) blas;
+                const float one = 1.0f, zero = 0.0f;
+                uint8_t* sc = reinterpret_cast<uint8_t*>(bf16_f32);
+                bool ok = cublasSetStream(hb_blas, s) == CUBLAS_STATUS_SUCCESS;
+                for (int h0 = 0; ok && h0 < H; h0 += Hb) {
+                    const int nh = std::min(Hb, H - h0);
+                    const size_t wb_bytes = f8 ? (((size_t) nh * w_per_h + 255) & ~(size_t) 255) : 0;
+                    const uint16_t* wb = static_cast<const uint16_t*>(w.d) + (size_t) h0 * n_out * n_in;
+                    if (f8) {
+                        fp8_bf16(static_cast<const uint8_t*>(w.d) + (size_t) h0 * hb,
+                                 static_cast<const uint8_t*>(w.s) + (size_t) h0 * (hb >> 5),
+                                 reinterpret_cast<uint16_t*>(sc), (size_t) nh * n_out * n_in, s);
+                        wb = reinterpret_cast<const uint16_t*>(sc);
+                    }
+                    uint16_t* xp = reinterpret_cast<uint16_t*>(sc + wb_bytes);
+                    const size_t x_tot = (size_t) nh * T * n_in;
+                    split_bf16_planes(x_hm + (size_t) h0 * T * n_in, xp, x_tot, tc_planes, s);
+                    for (int p = tc_planes - 1; ok && p >= 0; --p)
+                        ok = cublasGemmStridedBatchedEx(
+                                 hb_blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &one, wb, CUDA_R_16BF, n_in,
+                                 (long long) n_out * n_in, xp + (size_t) p * x_tot, CUDA_R_16BF, n_in, (long long) T * n_in,
+                                 p == tc_planes - 1 ? &zero : &one, y_hm + (size_t) h0 * T * n_out, CUDA_R_32F, n_out,
+                                 (long long) T * n_out, nh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
+                }
+                if (ok) return;
+                static std::atomic<int> said_b{0};
+                if (said_b.fetch_add(1) == 0)
+                    fprintf(stderr, "strata-x: cuBLAS refused a batched BF16 heads GEMM (STRATA_X_TC3_HEADS): falling back to per-head loop\n");
+            }
+        }
+#endif
         for (int hh = 0; hh < H; ++hh) {
             DT v = w;
             v.d = static_cast<const uint8_t*>(w.d) + hh * hb;
@@ -755,7 +823,7 @@ void Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_i
 
 /// One mHC half's front, T tokens: mixes from the RMS-normed flat streams, the coefficients (into coef_r, valid until
 /// the matching mhc_post_w), the weighted read into cur_r, the norm.
-void Stage::mhc_half(int il, int T, const float* Rr, float* cur_r, float* coef_r, bool attn) {
+void Stage::mhc_half(int il, int T, const float* Rr, float* cur_r, float* coef_r, bool attn, bool flat_valid) {
     const Layer& l = L[(size_t) il];
     const DT& fn = attn ? l.hc_attn_fn : l.hc_ffn_fn;
     const DT& sc = attn ? l.hc_attn_scale : l.hc_ffn_scale;
@@ -824,8 +892,10 @@ void Stage::mhc_half(int il, int T, const float* Rr, float* cur_r, float* coef_r
         rms_norm(cur_r, norm.f(), cur_r, T, n, rms_eps(), s);
         return;
     }
-    if (hp.arch == Arch::ernie) ernie_rms_eo_w(Rr, flat, T, 4 * n, rms_eps(), s);   // ERNIE-5.5: 1 / (sqrt(mean) + eps)
-    else rms_norm(Rr, nullptr, flat, T, 4 * n, rms_eps(), s);
+    if (!flat_valid) {
+        if (hp.arch == Arch::ernie) ernie_rms_eo_w(Rr, flat, T, 4 * n, rms_eps(), s);   // ERNIE-5.5: 1 / (sqrt(mean) + eps)
+        else rms_norm(Rr, nullptr, flat, T, 4 * n, rms_eps(), s);
+    }
     // moex (the ERNIE-5.5 hill-climb): a decode window's token - the Sinkhorn chain (mhc_coef_w, whose coefficients the half's
     // post-mix reads first) on s3 beside the half's attention or MoE, joined at mix_out; here the read with its four pre
     // coefficients computed in place and the norm in one launch (mhc_pre_norm_w1), the mixer's rows as their 8 warps' totals
@@ -1046,13 +1116,13 @@ void Stage::gqa(int il, int64_t pos0, int T, const float* in, float* out_r) {
 }
 
 /// The front of a layer half, T tokens of the residual Rr: mHC's read and norm (GLM), or the pre-norm (MiMo).
-void Stage::mix_in(int il, int T, const float* Rr, float* cur_r, float* coef_r, bool attn) {
+void Stage::mix_in(int il, int T, const float* Rr, float* cur_r, float* coef_r, bool attn, bool flat_valid) {
     if (hp.arch == Arch::inkling2) {
         inkling2_mix_in(il, T, Rr, cur_r, attn);
         return;
     }
     if (hp.hc > 1) {
-        mhc_half(il, T, Rr, cur_r, coef_r, attn);
+        mhc_half(il, T, Rr, cur_r, coef_r, attn, flat_valid);
         return;
     }
     const Layer& l = L[(size_t) il];
@@ -1061,7 +1131,8 @@ void Stage::mix_in(int il, int T, const float* Rr, float* cur_r, float* coef_r, 
 }
 
 /// The back of a layer half: mHC's write of x into the streams, or the residual add.
-void Stage::mix_out(int il, int T, const float* x, float* Rr, const float* coef_r, bool attn) {
+void Stage::mix_out(int il, int T, const float* x, float* Rr, const float* coef_r, bool attn,
+                    const float* add_in, bool make_flat) {
     const int n = (int) hp.n_embd;
     if (hp.arch == Arch::inkling2) {
         inkling2_mix_out(il, T, x, Rr, attn);
@@ -1072,6 +1143,10 @@ void Stage::mix_out(int il, int T, const float* x, float* Rr, const float* coef_
         if (mix_wait) {   // moex (#105): the half's coefficients from s3
             cudaStreamWaitEvent(s, mix_join, 0);
             mix_wait = false;
+        }
+        if (add_in || make_flat) {
+            mhc_post_rms_eo_w(x, add_in, Rr, coef_r, make_flat ? flat : nullptr, n, rms_eps(), T, s);
+            return;
         }
         mhc_post_w(x, Rr, coef_r, n, T, s);
         return;
@@ -1097,7 +1172,7 @@ void Stage::attention(int il, int64_t pos0, int T, const float* in, float* out_r
 }
 
 void Stage::swiglu_ffn(int il, int T, const DT& gate, const DT& up, const DT& down, float limit, const float* in,
-                       float* out_r) {
+                       float* out_r, bool keep_xq) {
     const int nf = (int) gate.n_out();
     if (hp.arch == Arch::bailingmoe3 && T > kTmax && mmq_ok(up) && mmq_ok(gate) && up.type == gate.type) {
         const int ni = (int) hp.n_embd;
@@ -1105,9 +1180,12 @@ void Stage::swiglu_ffn(int il, int T, const DT& gate, const DT& up, const DT& do
         mmq_dense_q(up, fu, T);
         mmq_dense_q(gate, fg, T);
     } else {
-        quant(in, xq, (int) hp.n_embd, T);
-        if (!(hp.arch == Arch::bailingmoe3 && T >= 2 && T <= kTmax && gate.type == 8 && up.type == 8 &&
-              kn::native_mmvq_pair(8, gate.d, up.d, xq, fg, fu, (int) hp.n_embd, nf, T, s))) {
+        if (keep_xq || dt_needs_q(up) || dt_needs_q(gate)) quant(in, xq, (int) hp.n_embd, T);
+        const bool fp8_pair = hp.arch == Arch::ernie && ernie_fuse_on() && T == 1 && gate.type == kDtFP8 && up.type == kDtFP8 &&
+                              gemv_pair_w(gate.d, static_cast<const uint8_t*>(gate.s), true, fg, nf,
+                                          up.d, static_cast<const uint8_t*>(up.s), true, fu, nf, in, (int) hp.n_embd, T, s);
+        if (!fp8_pair && !(hp.arch == Arch::bailingmoe3 && T >= 2 && T <= kTmax && gate.type == 8 && up.type == 8 &&
+                           kn::native_mmvq_pair(8, gate.d, up.d, xq, fg, fu, (int) hp.n_embd, nf, T, s))) {
             pj(up, in, xq, fu, T);
             pj(gate, in, xq, fg, T);
         }
@@ -1117,7 +1195,7 @@ void Stage::swiglu_ffn(int il, int T, const DT& gate, const DT& up, const DT& do
     if (hp.arch == Arch::bailingmoe3 && limit > 0.0f) bailingmoe3_swiglu_clamp(fg, fu, fg, (int64_t) T * nf, limit, s);
     else swiglu_clamp(fg, fu, fg, T * nf, limit, s);
     probe(limit > 0.0f ? "ffn_swiglu_limited" : "ffn_swiglu", il, fg, nf);
-    if (!(hp.arch == Arch::bailingmoe3 && T > kTmax && mmq_ok(down))) quant(fg, xq2, nf, T);
+    if (dt_needs_q(down) && !(hp.arch == Arch::bailingmoe3 && T > kTmax && mmq_ok(down))) quant(fg, xq2, nf, T);
     pj(down, fg, xq2, out_r, T);
 }
 
@@ -1154,7 +1232,7 @@ bool Stage::moe_window(int il, int T, std::string& err) {
     if (m.ahead_from(il)) ahead_predict(il, T);   // DeepSeek-V4.1: the next layer's experts guessed (db_pred, mapped)
     cudaMemcpyAsync(m.h_ids, ids, (size_t) T * k * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
     cudaEventRecord(ev, s);
-    if (hp.shexp) swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared);
+    if (hp.shexp) swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared, /*keep_xq=*/!lat);
     else quant(cur, xq, n, T);   // the VRAM hits' Q8_1 columns (the shared expert leaves them otherwise)
     if (lat) quant(hxl, xq, nx, T);   // ... the latent's
     const auto t0 = clk::now();
@@ -1271,7 +1349,7 @@ bool Stage::layer_window(int il, int T, int64_t pos0, bool keep, std::string& er
         if (!moe_window(il, T, err)) return false;
     } else {
         const Layer& l = L[(size_t) il];
-        swiglu_ffn(il, T, l.ffn_gate, l.ffn_up, l.ffn_down, hp.clamp_sh[(size_t) il], cur, out);
+        swiglu_ffn(il, T, l.ffn_gate, l.ffn_up, l.ffn_down, hp.clamp_sh[(size_t) il], cur, out, /*keep_xq=*/false);
         if (l.ffn_post_norm) rms_norm(out, l.ffn_post_norm.f(), out, T, n, hp.rms_eps, s);   // Hy4-flash's sandwich norm
         probe("ffn_out", il, out, n);
     }

@@ -124,6 +124,10 @@ void dsv4_compress_pool(const Dsv4Compressor& c, const float* akv, const float* 
 /// winning a row (llama.cpp's persist rows, llama-kv-cache-dsv4.cpp:503-517): with T > S only the last S tokens land.
 void dsv4_compress_persist(const Dsv4Compressor& c, const float* akv, const float* gs, const float* ape, float* ring_kv,
                            float* ring_sc, int64_t pos0, int T, void* stream, const int64_t* pos_dev = nullptr);
+/// Opt-in (STRATA_ERNIE_FUSE=1): HCA T == 1 fused persist + conditional pool (R = 128, COFF = 1, D = 512, S >= 128) in one launch.
+bool dsv4_compress_step1(const Dsv4Compressor& c, const float* akv, const float* gs, const float* ape, float* ring_kv,
+                         float* ring_sc, const float* norm_w, float eps, const Dsv4Rope& rope, uint16_t* cache,
+                         int64_t pos0, void* stream, const int64_t* pos_dev = nullptr);
 
 // ------------------------------------------------------------------ lightning indexer (DSV4_SPEC 3.6)
 

@@ -30,7 +30,8 @@
 //   - Re-laid: mapping_proj / hc_head_fn transposed (stored [in, out]); the three alphas as scale[0..2]; the two routers
 //     stacked [4096, 1024]; kv_b split per head into attn_k_b [192, 512, 64] (transposed) and attn_v_b [512, 256, 64]
 //     (llama.cpp's MLA layout, Hy4's kernels').
-//   - Not written (yet): DSpark's model.mtp.* (drafting only; a later step), the FlashIndexer add-on (off in the references).
+//   - DSpark's model.mtp.* (the drafter): --dspark-only writes them alone, as an ernie55_dspark GGUF (dspark.cpp's
+//     load_dspark_ernie reads it).  Not written: the FlashIndexer add-on (off in the references).
 //
 // The importance matrix (--imatrix): "ERN55IMX", u32 version 1, u32 n_layer, u32 n_expert, u32 d_in, u32 d_ff, then per
 // layer per expert f64 gate_up[d_in] (sum of squared latent inputs), f64 down[d_ff] (sum of squared SiTU-GLU outputs),
@@ -316,7 +317,7 @@ int main(int argc, char** argv) {
     std::string model, out, imx_path, reuse_path, measure_out, measure_types = "iq3_xxs,iq3_s,q3_k,iq4_xs,q4_k", measure_layers;
     int threads = (int) std::thread::hardware_concurrency(), n_layers_out = -1, measure_k = 16;
     double split_gb = 48.0;
-    bool dry = false, fakequant = false;
+    bool dry = false, fakequant = false, dspark_only = false;
     std::vector<std::string> types;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -332,6 +333,7 @@ int main(int argc, char** argv) {
         else if (a == "--split-gb") split_gb = std::atof(next().c_str());
         else if (a == "--threads") threads = std::max(1, std::atoi(next().c_str()));
         else if (a == "--dry-run") dry = true;
+        else if (a == "--dspark-only") dspark_only = true;
         else if (a == "--reuse") reuse_path = next();
         else if (a == "--measure") measure_out = next();
         else if (a == "--fakequant") fakequant = true;
@@ -341,7 +343,7 @@ int main(int argc, char** argv) {
         else die("unknown option " + a);
     }
     if ((!measure_out.empty() || fakequant) && out.empty()) out = "-";   // (--measure and --fakequant write no set)
-    if (model.empty() || out.empty()) die("usage: --model DIR --out PREFIX [--types gu=TYPE[:LAYERS]] [--imatrix F] [--layers N]");
+    if (model.empty() || out.empty()) die("usage: --model DIR --out PREFIX [--types gu=TYPE[:LAYERS]] [--imatrix F] [--layers N] [--dspark-only]");
     init_e4m3();
     ggml_quantize_init(GGML_TYPE_IQ3_XXS);   // (the i-quants' grids, once, before the threads)
 
@@ -399,10 +401,15 @@ int main(int argc, char** argv) {
     if (!imx_path.empty() && !imx.load(imx_path)) die(imx_path + ": not an ERN55IMX v1 file");
     if (!imx_path.empty() && (imx.n_layer != (uint32_t) n_layer || imx.n_expert != E || imx.d_in != lat || imx.d_ff != nf))
         die("the importance matrix's geometry is not the model's");
-    for (int il = first_dense; il < nl; ++il)
-        for (ggml_type t : {t_gu[il], t_d[il]})
-            if (ggml_quantize_requires_imatrix(t) && imx_path.empty())
-                die(std::string(ggml_type_name(t)) + " needs an importance matrix (--imatrix)");
+    if (!dspark_only) {
+        for (int il = first_dense; il < nl; ++il)
+            for (ggml_type t : {t_gu[il], t_d[il]})
+                if (ggml_quantize_requires_imatrix(t) && imx_path.empty())
+                    die(std::string(ggml_type_name(t)) + " needs an importance matrix (--imatrix)");
+    } else {
+        ggml_quantize_init(t_gu[first_dense]);
+        ggml_quantize_init(t_d[first_dense]);
+    }
 
     Src src;
     src.open(model);
@@ -619,6 +626,131 @@ int main(int argc, char** argv) {
         });
     };
     const ggml_type BF = GGML_TYPE_BF16, F = GGML_TYPE_F32;
+    Meta md;
+    if (dspark_only) {
+        int n_mtp = 0;
+        while (src.has("model.mtp." + std::to_string(n_mtp) + ".input_layernorm.weight")) ++n_mtp;
+        if (n_mtp <= 0) die("--dspark-only: no model.mtp.0.input_layernorm.weight in checkpoint");
+        const ggml_type dt_gu = t_gu[first_dense], dt_d = t_d[first_dense];
+        if (ggml_quantize_requires_imatrix(dt_gu) || ggml_quantize_requires_imatrix(dt_d))   // (no importance matrix covers them)
+            std::fprintf(stderr, "--dspark-only: the drafter's %s / %s experts quantized with uniform importance weights\n",
+                         ggml_type_name(dt_gu), ggml_type_name(dt_d));
+        dense("model.mtp.feature_projection.weight", "fc.weight", BF);
+        dense("model.mtp.feature_norm.weight", "enc.output_norm.weight", F);
+        dense("model.mtp.mhc_contract.hc_head_fn", "output_hc_fn.weight", F, true);
+        dense("model.mtp.mhc_contract.hc_head_base", "output_hc_base.weight", F);
+        dense("model.mtp.mhc_contract.hc_head_scale", "output_hc_scale.weight", F);
+        dense("model.mtp.norm.weight", "output_norm.weight", F);
+        dense("model.mtp.markov_head.markov_w1.weight", "markov_w1.weight", BF, true);
+        dense("model.mtp.markov_head.markov_w2.weight", "markov_w2.weight", BF, false);
+        dense("model.mtp.confidence_head.projection.weight", "confidence.weight", F);
+        for (int j = 0; j < n_mtp; ++j) {
+            const std::string p = "model.mtp." + std::to_string(j) + ".", b = "blk." + std::to_string(j) + ".";
+            dense(p + "input_layernorm.weight", b + "attn_norm.weight", F);
+            dense(p + "post_attention_layernorm.weight", b + "ffn_norm.weight", F);
+            for (const char* side : {"attn", "ffn"}) {
+                const std::string hp = p + (std::string(side) == "attn" ? "self_attention_hyper_connection." : "mlp_hyper_connection.");
+                dense(hp + "mapping_proj.weight", b + "hc_" + side + "_fn.weight", F, true);
+                dense(hp + "bias", b + "hc_" + side + "_base.weight", F);
+                add(b + "hc_" + side + "_scale.weight", F, {3}, [&src, hp](uint8_t* dst) {
+                    float* d = reinterpret_cast<float*>(dst);
+                    int64_t r, c;
+                    d[0] = src.f32(hp + "alpha_pre", r, c)[0];
+                    d[1] = src.f32(hp + "alpha_post", r, c)[0];
+                    d[2] = src.f32(hp + "alpha_res", r, c)[0];
+                });
+            }
+            const std::string a = p + "self_attn.";
+            dense(a + "gate_proj.weight", b + "attn_gate.weight", BF);
+            dense(a + "vha_postmix_U", b + "attn_vha_u.weight", F);
+            dense(a + "vha_postmix_V", b + "attn_vha_v.weight", F);
+            dense(a + "linear_q_down_proj.weight", b + "attn_q_a.weight", BF);
+            dense(a + "q_layernorm.weight", b + "attn_q_a_norm.weight", F);
+            dense(a + "linear_q_up_proj.weight", b + "attn_q_b.weight", BF);
+            dense(a + "linear_kv_proj.weight", b + "attn_kv.weight", BF);
+            dense(a + "kv_layernorm.weight", b + "attn_kv_a_norm.weight", F);
+            dense(a + "core_attention.attn_sink", b + "attn_sinks.weight", F);
+            dense(a + "linear_o_group_proj", b + "attn_output_a.weight", BF);
+            dense(a + "o_proj.weight", b + "attn_output_b.weight", BF);
+            const std::string m = p + "block_sparse_moe.";
+            add(b + "ffn_gate_inp.weight", BF, {n, 2 * E}, [&src, m](uint8_t* dst) {
+                uint16_t* d = reinterpret_cast<uint16_t*>(dst);
+                for (const char* g : {"gate.weight", "gate.weight_1"}) {
+                    const st::Tensor& t = src.t(m + g);
+                    if (t.dtype != st::DType::BF16) die(m + g + ": not BF16");
+                    src.bytes(t, d);
+                    d += t.nbytes / 2;
+                }
+            });
+            dense(m + "e_score_correction_bias", b + "exp_probs_b.bias", F);
+            dense(m + "gate.routed_scaling_factor_param", b + "ffn_exp_scale.weight", F);
+            dense(m + "fc1_latent_proj.weight", b + "ffn_routed_down.weight", BF);
+            dense(m + "fc2_latent_proj.weight", b + "ffn_routed_up.weight", BF);
+            dense(m + "latent_norm.weight", b + "ffn_latent_norm.weight", F);
+            dense(m + "shared_experts.w1.weight", b + "ffn_gate_shexp.weight", BF);
+            dense(m + "shared_experts.w3.weight", b + "ffn_up_shexp.weight", BF);
+            dense(m + "shared_experts.w2.weight", b + "ffn_down_shexp.weight", BF);
+            for (const char* role : {"gate", "up", "down"}) {
+                const std::string w = std::string(role) == "gate" ? "w1" : std::string(role) == "up" ? "w3" : "w2";
+                const bool dn_role = std::string(role) == "down";
+                const ggml_type t = dn_role ? dt_d : dt_gu;
+                const int64_t cols = dn_role ? nf : lat, rows = dn_role ? lat : nf;
+                const uint64_t slice = row_bytes(t, cols) * (uint64_t) rows;
+                add(b + "ffn_" + role + "_exps.weight", t, {cols, rows, E},
+                    [&src, m, w, t, cols, rows, slice, E, threads](uint8_t* dst) {
+                        const bool need_im = ggml_quantize_requires_imatrix(t);
+                        std::vector<float> ones(need_im ? (size_t) cols : 0, 1.0f);
+                        const float* qw = need_im ? ones.data() : nullptr;
+                        std::atomic<int64_t> next{0};
+                        auto work = [&]() {
+                            for (int64_t e; (e = next.fetch_add(1)) < E;) {
+                                int64_t r, c;
+                                const std::vector<float> v = src.f32(m + "experts." + std::to_string(e) + "." + w + ".weight", r, c);
+                                if (r != rows || c != cols) die(m + "experts: an expert of another shape");
+                                const size_t got = ggml_quantize_chunk(t, v.data(), dst + (uint64_t) e * slice, 0, rows, cols, qw);
+                                if (got != slice) die("ggml_quantize_chunk wrote another size");
+                            }
+                        };
+                        std::vector<std::thread> th;
+                        for (int k = 0; k < threads; ++k) th.emplace_back(work);
+                        for (auto& x : th) x.join();
+                    });
+            }
+        }
+        const std::string A = "ernie55_dspark.";
+        md.str("general.architecture", "ernie55_dspark");
+        md.str("general.name", "ERNIE-5.5-Flash-Preview-DSpark");
+        md.u32("general.alignment", (uint32_t) kAlign);
+        md.u32(A + "block_count", (uint32_t) n_mtp);
+        md.u32(A + "block_size", (uint32_t) ci("dspark_block_size"));
+        md.u32(A + "markov_rank", (uint32_t) ci("dspark_markov_rank"));
+        std::vector<int32_t> tl;
+        // HF dspark_target_layer_ids = layers AFTER which features are captured (e.g. [40, 41, 42]);
+        // store as strata-x pre-layer capture indices [il + 1] (e.g. [41, 42, 43] where n_layer=43 is trunk output).
+        const auto* tli = cfg.find("dspark_target_layer_ids");
+        if (!tli || tli->arr.empty()) die("--dspark-only: no dspark_target_layer_ids in config.json");
+        for (const js::Value& v : tli->arr) tl.push_back((int32_t) v.i + 1);
+        md.arr_i32(A + "target_layers", tl);
+        md.u32("tokenizer.ggml.mask_token_id", (uint32_t) ci("dspark_noise_token_id"));
+        md.u32(A + "embedding_length", (uint32_t) n);
+        md.u32(A + "attention.head_count", (uint32_t) ci("num_attention_heads"));
+        md.u32(A + "attention.key_length", (uint32_t) ci("head_dim"));
+        md.u32(A + "rope.dimension_count", (uint32_t) ci("qk_rope_head_dim"));
+        md.u32(A + "attention.q_lora_rank", (uint32_t) ci("q_lora_rank"));
+        md.u32(A + "attention.sliding_window", (uint32_t) ci("sliding_window"));
+        md.u32(A + "attention.output_group_count", (uint32_t) ci("o_groups"));
+        md.u32(A + "attention.output_lora_rank", (uint32_t) ci("o_lora_rank"));
+        md.f32(A + "attention.layer_norm_rms_epsilon", (float) cf("rms_norm_eps"));
+        md.f32(A + "rope.freq_base", (float) cf("rope_theta"));
+        md.u32(A + "hyper_connection.count", (uint32_t) ci("hc_mult"));
+        md.u32(A + "hyper_connection.sinkhorn_iterations", (uint32_t) ci("hc_sinkhorn_iters"));
+        md.f32(A + "hyper_connection.epsilon", (float) cf("hc_eps"));
+        md.u32(A + "expert_count", (uint32_t) E);
+        md.u32(A + "expert_used_count", (uint32_t) ci("num_experts_per_tok"));
+        md.u32(A + "expert_feed_forward_length", (uint32_t) nf);
+        md.u32(A + "expert_latent_length", (uint32_t) lat);
+        md.str(A + "convert.expert_types", std::string(ggml_type_name(dt_gu)) + "/" + ggml_type_name(dt_d));
+    } else {
     dense("model.embed_tokens.weight", "token_embd.weight", BF);
     for (int il = 0; il < nl; ++il) {
         const std::string p = "model.layers." + std::to_string(il) + ".", b = "blk." + std::to_string(il) + ".";
@@ -766,7 +898,6 @@ int main(int argc, char** argv) {
     dense("model.lm_head.multimax_ts", "output.multimax_ts", F);
 
     // ---- the metadata
-    Meta md;
     const std::string A = "ernie55.";
     md.str("general.architecture", "ernie55");
     md.str("general.name", "ERNIE-5.5-Flash-Preview");
@@ -826,6 +957,7 @@ int main(int argc, char** argv) {
         // The importance matrix's file name only: a set's metadata must not carry a local path.
         md.str("ernie55.convert.imatrix", imx_path.empty() ? "none" : imx_path.substr(imx_path.find_last_of("/\\") + 1));
     }
+    }  // else (!dspark_only)
 
     // ---- the split: files of at most split_gb, tensors in plan order, offsets 4096-aligned
     const uint64_t cap = (uint64_t) (split_gb * 1e9);
@@ -885,7 +1017,12 @@ int main(int argc, char** argv) {
         return 0;
     }
     const int K = (int) files.size();
+    const bool single_file = dspark_only && K == 1;
     auto fname = [&](int k) {
+        if (single_file) {
+            if (out.size() >= 5 && out.compare(out.size() - 5, 5, ".gguf") == 0) return out;
+            return out + ".gguf";
+        }
         char b[64];
         std::snprintf(b, sizeof b, "-%05d-of-%05d.gguf", k + 1, K);
         return out + b;
@@ -900,9 +1037,11 @@ int main(int argc, char** argv) {
         // at the header padded to 4,096 - the later files of the first full set were read at the wrong offsets
         // (moex/tools/ernie55/fix_split_alignment.py patches such a set in place)
         if (k > 0) sm.u32("general.alignment", (uint32_t) kAlign);
-        sm.u16("split.no", (uint16_t) k);
-        sm.u16("split.count", (uint16_t) K);
-        sm.i32("split.tensors.count", (int32_t) plan.size());
+        if (!single_file) {
+            sm.u16("split.no", (uint16_t) k);
+            sm.u16("split.count", (uint16_t) K);
+            sm.i32("split.tensors.count", (int32_t) plan.size());
+        }
         kvs.insert(kvs.end(), sm.kv.begin(), sm.kv.end());
         const std::vector<uint8_t> h = header(kvs, files[(size_t) k]);
         const std::string path = fname(k) + ".tmp";

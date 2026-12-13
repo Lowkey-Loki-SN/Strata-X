@@ -776,7 +776,7 @@ void Engine::Impl::save_draft_exps_cache(const char* path, uint64_t src_hash, in
 bool Engine::Impl::init_draft_q4_head(std::string& err) {
     const char* e = std::getenv("STRATA_DSV41_DRAFT_Q4_HEAD");
     if (!e || e[0] != '1') return true;
-    if (!((hp.v41 && dsp) || (hp.arch == Arch::bailingmoe3 && mtp_on))) return true;
+    if (!((hp.v41 && dsp) || (hp.arch == Arch::ernie && dsp) || (hp.arch == Arch::bailingmoe3 && mtp_on))) return true;
     size_t shd = 0;
     const strata::TensorInfo* ti = gm->find("output.weight", &shd);
     if (!ti || ti->shape.size() < 2 || (int64_t) ti->shape[0] != hp.n_embd || (int64_t) ti->shape[1] != hp.n_vocab)
@@ -818,6 +818,15 @@ bool Engine::Impl::init_draft_q4_head(std::string& err) {
         const uintptr_t p0 = (reinterpret_cast<uintptr_t>(src_base) + 4095u) & ~(uintptr_t) 4095u;
         const uintptr_t p1 = (reinterpret_cast<uintptr_t>(src_base) + (size_t) V * src_row) & ~(uintptr_t) 4095u;
         if (p1 > p0) madvise(reinterpret_cast<void*>(p0), (size_t) (p1 - p0), MADV_DONTNEED);
+    }
+    // ERNIE-5.5: the slice's page cache too (the trunk's RAM); V4.1 and Ling-3 keep it cached, as before - their next start
+    // reads it from memory
+    if (hp.arch == Arch::ernie) {
+        const strata::GgufFile& sf = gm->shard(shd);
+        if (const int fd = open(sf.path().c_str(), O_RDONLY); fd >= 0) {
+            posix_fadvise(fd, (off_t) (sf.data_start() + ti->offset), (off_t) ((size_t) V * src_row), POSIX_FADV_DONTNEED);
+            close(fd);
+        }
     }
 
     if (head_lo > 0 && stages.size() == 2) {
@@ -947,6 +956,7 @@ bool Engine::Impl::load_dspark_v41(std::string& err) {
     if (opt.pack.empty()) return fail(err, "deepseek41: the DSpark experts are in the pack directory (--pack DIR)");
     auto d = std::make_unique<Dspark>();
     d->v41 = true;
+    d->has_conf = true;
     d->n = nb;
     d->block = (int) bs;
     d->base = n_load;

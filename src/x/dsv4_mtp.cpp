@@ -503,18 +503,23 @@ bool Stage::prompt_mtp_dsv4(int T, int n_next, int64_t pos0, const int32_t* next
 bool Stage::arena_moe(int il, int T, const ExpertSrc& src, std::string& err) {
     const Layer& l = L[(size_t) il];
     const int n = (int) hp.n_embd, E = (int) hp.E_of(il), k = (int) hp.k_of(il);
-    gemv_f32_w(l.gate_inp.f(), cur, router, n, E, T, s);
+    const bool lat = (bool) l.r_down;
+    const int nx = lat ? (int) hp.ex() : n;
+    if (l.gate_inp.type == 0) gemv_f32_w(l.gate_inp.f(), cur, router, n, (int) l.gate_inp.n_out(), T, s);
+    else gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);
+    if (lat) hy4_moe_in(il, T);
     route(il, T, nullptr);
+    const float* x_in = lat ? hxl : cur;
     const bool mapped = m.am_mapped && m.am_x_h && m.am_ids_h && m.am_parts_h;
     float* hx = mapped ? m.am_x_h : m.h_x;
     int32_t* hids = mapped ? m.am_ids_h : m.h_ids;
     float* hparts = mapped ? m.am_parts_h : m.h_parts;
     if (mapped) {
         // Copy-engine-free transfer via GPU copy kernel into mapped memory (avoids waiting behind VRAM swap DMAs)
-        store_mapped(cur, m.am_x_d, (size_t) T * n, s);
+        store_mapped(x_in, m.am_x_d, (size_t) T * nx, s);
         store_mapped(reinterpret_cast<const float*>(ids), reinterpret_cast<float*>(m.am_ids_d), (size_t) T * k, s);
     } else {
-        cudaMemcpyAsync(m.h_x, cur, (size_t) T * n * sizeof(float), cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(m.h_x, x_in, (size_t) T * nx * sizeof(float), cudaMemcpyDeviceToHost, s);
         cudaMemcpyAsync(m.h_ids, ids, (size_t) T * k * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
     }
     cudaEventRecord(ev, s);
@@ -545,7 +550,7 @@ bool Stage::arena_moe(int il, int T, const ExpertSrc& src, std::string& err) {
             it->nt++;
         }
     for (int t = 0; t < T; ++t)
-        kc::native_quant_act(l.fmt, hx + (size_t) t * n, m.act_q.data() + (size_t) t * kc::kNativeActBytes);
+        kc::native_quant_act(l.fmt, hx + (size_t) t * nx, m.act_q.data() + (size_t) t * kc::kNativeActBytes);
     std::vector<kc::ExpertJobMulti> jobs(jobs_e.size());
     for (size_t i = 0; i < jobs_e.size(); ++i) {
         kc::ExpertJobMulti& jb = jobs[i];
@@ -556,7 +561,7 @@ bool Stage::arena_moe(int il, int T, const ExpertSrc& src, std::string& err) {
         jb.nt = jobs_e[i].nt;
         for (int q = 0; q < jb.nt; ++q) {
             jb.nact[q] = m.act_q.data() + (size_t) jobs_e[i].t[q] * kc::kNativeActBytes;
-            jb.out[q] = hparts + ((size_t) jobs_e[i].t[q] * k + jobs_e[i].j[q]) * n;
+            jb.out[q] = hparts + ((size_t) jobs_e[i].t[q] * k + jobs_e[i].j[q]) * nx;
         }
     }
     const auto t1 = clk::now();
@@ -572,9 +577,14 @@ bool Stage::arena_moe(int il, int T, const ExpertSrc& src, std::string& err) {
             fprintf(stderr, "strata-x: drafter MoE (%lld calls): router wait %.2f ms, pool %.2f ms, %.1f experts a call\n",
                     (long long) t_cnt, t_wait / t_cnt, t_pool / t_cnt, (double) t_jobs / t_cnt);
     }
-    if (mapped) copy_f32(m.am_parts_d, parts, (size_t) T * k * n, s);
-    else cudaMemcpyAsync(parts, m.h_parts, (size_t) T * k * n * sizeof(float), cudaMemcpyHostToDevice, s);
-    moe_combine_w(parts, wts, shared, out, n, k, T, s);
+    if (mapped) copy_f32(m.am_parts_d, parts, (size_t) T * k * nx, s);
+    else cudaMemcpyAsync(parts, m.h_parts, (size_t) T * k * nx * sizeof(float), cudaMemcpyHostToDevice, s);
+    if (lat) {
+        moe_combine_w(parts, wts, nullptr, hml, nx, k, T, s);
+        hy4_moe_out(il, T, out);
+    } else {
+        moe_combine_w(parts, wts, shared, out, n, k, T, s);
+    }
     return true;
 }
 

@@ -431,7 +431,7 @@ void ExpertPool::diag(std::FILE* f) const {
                  (uint32_t) (h >> 16) & 0xffffu, done_.load(), parked_.load(), n_, sleepers_.load(), mode_);
     std::fprintf(f, "  expert pool threads:");
     for (int i = 0; i < n_; ++i) {
-        const int32_t s = wstate_[(size_t) i].load();
+        const int32_t s = wstate_[(size_t) i].s.load();
         if (s == kParked) std::fprintf(f, " w%d=parked", i);
         else if (s == kSleeping) std::fprintf(f, " w%d=sleeping", i);
         else if (s == kBetween) std::fprintf(f, " w%d=draining", i);
@@ -451,10 +451,9 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
     if (const char* e = std::getenv("STRATA_POOL_SPREAD"); e && e[0] == '1') spread_ = true;   // moex (§40)
-    if (const char* e = std::getenv("STRATA_POOL_PIPELINE"); e && e[0] == '1') {   // moex (DSV41_BACKLOG #94)
-        pipeline_ = true;
-        gu_left_.reset(new std::atomic<int64_t>[kMaxSplitMulti]);
-        dn_ready_.reset(new std::atomic<uint32_t>[kMaxSplitMulti]);
+    if (const char* e = std::getenv("STRATA_POOL_PIPELINE"); e && (e[0] == '1' || e[0] == '2')) {   // moex (DSV41_BACKLOG #94)
+        pipeline_ = e[0] - '0';
+        pipe_.reset(new PipeSlot[kMaxSplitMulti]);
     }
     if (n_workers > 0) {
         n_ = n_workers;
@@ -465,8 +464,8 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     }
     if (n_ < 1) n_ = 1;
     scratch_.resize((size_t) n_);
-    wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
-    for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
+    wstate_.reset(new WorkerState[(size_t) n_]);
+    for (int i = 0; i < n_; ++i) wstate_[(size_t) i].s.store(kParked);
     hstate_ms_.store(now_ms());
     g_diag_pool.store(this);
     strata::core::diag_pool_fn().store(&diag_active_pool);
@@ -532,13 +531,13 @@ void ExpertPool::worker(int id) {
             if ((++spins & 1023u) != 0) continue;
             if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) continue;
             std::unique_lock<std::mutex> lk(sleep_mu_);
-            wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
+            wstate_[(size_t) id].s.store(kSleeping, std::memory_order_relaxed);
             sleepers_.fetch_add(1, std::memory_order_seq_cst);
             sleep_cv_.wait(lk, [&] {
                 return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
             });
             sleepers_.fetch_sub(1, std::memory_order_relaxed);
-            wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+            wstate_[(size_t) id].s.store(kParked, std::memory_order_relaxed);
         }
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
@@ -548,9 +547,9 @@ void ExpertPool::worker(int id) {
         // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more.
         // Every job is the same size (all experts are 1,382,400 bytes), so there is nothing to schedule.  Only
         // this epoch's jobs: if the host has already moved on, the claims fail and the worker parks again.
-        wstate_[(size_t) id].store(kBetween, std::memory_order_relaxed);
+        wstate_[(size_t) id].s.store(kBetween, std::memory_order_relaxed);
         drain(id, scratch_[(size_t) id], seen);
-        wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+        wstate_[(size_t) id].s.store(kParked, std::memory_order_relaxed);
         parked_.fetch_add(1, std::memory_order_acq_rel);   // back at the park
     }
 }
@@ -630,12 +629,12 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         bool active;
         explicit PackGenGuard(uint64_t g, bool on) : active(on) { if (active) native_act_pack_gen_set(g); }
         ~PackGenGuard() { if (active) native_act_pack_gen_set(0); }
-    } pack_guard(pack_gen_.load(std::memory_order_acquire), mode_ == 5 || mode_ == 6 || mode_ == 8);
+    } pack_guard(pack_gen_.load(std::memory_order_acquire), mode_ == 5 || mode_ == 6 || mode_ == 8 || mode_ == 9);
     for (;;) {
         const int ci = claim(epoch);
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
-        if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
+        if (id >= 0) wstate_[(size_t) id].s.store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
         if (mode_ == 0) {
             const ExpertJob& j = jobs_[i];
@@ -650,6 +649,44 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const int e = (int) i / parts_b_, part = (int) i % parts_b_;
             const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
+        } else if (mode_ == 9) {   // opt-in STRATA_POOL_PIPELINE=2: cache-line-aligned per-expert slices
+            if ((int64_t) i < mtasks_gu_) {
+                const int per = (int) nfmt_->n_ff;
+                int e, ti;
+                if (mtasks_gu_ >= 4 * p_gu_) {   // nb >= 4: cross-expert spread across aligned slices for full DRAM bank ILP
+                    const int gi = spread_ ? (int) ((int64_t) i * mspread_gu_ % mtasks_gu_) : (int) i;
+                    e = gi / p_gu_;
+                    ti = gi - e * p_gu_;
+                } else {   // nb <= 3: expert-major order with intra-expert spread so expert 0 finishes early
+                    e = (int) i / p_gu_;
+                    const int pt = (int) i - e * p_gu_;
+                    ti = spread_ ? (int) ((int64_t) pt * mspread_gu_ % p_gu_) : pt;
+                }
+                const int r0 = ti * rpt_gu_;
+                const int r1 = std::min(per, r0 + rpt_gu_);
+                native_rows(5, e, r0, r1);
+                if (pipe_[(size_t) e].gu_left.fetch_sub(r1 - r0, std::memory_order_acq_rel) == r1 - r0) {
+                    native_quant_expert(e);
+                    pipe_[(size_t) e].dn_ready.store(1, std::memory_order_release);
+                }
+            } else {
+                const int k = (int) ((int64_t) i - mtasks_gu_);
+                const int per = (int) nfmt_->n_embd;
+                int e, ti;
+                if (mtasks_dn_ >= 4 * p_dn_) {
+                    const int gi = spread_ ? (int) ((int64_t) k * mspread_dn_ % mtasks_dn_) : k;
+                    e = gi / p_dn_;
+                    ti = gi - e * p_dn_;
+                } else {
+                    e = k / p_dn_;
+                    const int pt = k - e * p_dn_;
+                    ti = spread_ ? (int) ((int64_t) pt * mspread_dn_ % p_dn_) : pt;
+                }
+                const int r0 = ti * rpt_dn_;
+                const int r1 = std::min(per, r0 + rpt_dn_);
+                while (pipe_[(size_t) e].dn_ready.load(std::memory_order_acquire) == 0) _mm_pause();
+                native_rows(6, e, r0, r1);
+            }
         } else if (mode_ == 8) {   // moex (DSV41_BACKLOG #94): the merged batch - its gate/up tasks, then its down tasks
             if ((int64_t) i < mtasks_gu_) {
                 const int per = (int) nfmt_->n_ff;
@@ -660,9 +697,9 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     const int r1 = (int) std::min<int64_t>(per, r0 + (g1 - r));
                     native_rows(5, e, r0, r1);
                     // the task that brings the expert's rows in quantizes them: acq_rel, so it sees every other task's rows
-                    if (gu_left_[(size_t) e].fetch_sub(r1 - r0, std::memory_order_acq_rel) == r1 - r0) {
+                    if (pipe_[(size_t) e].gu_left.fetch_sub(r1 - r0, std::memory_order_acq_rel) == r1 - r0) {
                         native_quant_expert(e);
-                        dn_ready_[(size_t) e].store(1, std::memory_order_release);
+                        pipe_[(size_t) e].dn_ready.store(1, std::memory_order_release);
                     }
                     r += r1 - r0;
                 }
@@ -674,7 +711,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 for (int64_t r = g0; r < g1;) {
                     const int e = (int) (r / per), r0 = (int) (r % per);
                     const int r1 = (int) std::min<int64_t>(per, r0 + (g1 - r));
-                    while (dn_ready_[(size_t) e].load(std::memory_order_acquire) == 0) _mm_pause();
+                    while (pipe_[(size_t) e].dn_ready.load(std::memory_order_acquire) == 0) _mm_pause();
                     native_rows(6, e, r0, r1);
                     r += r1 - r0;
                 }
@@ -868,7 +905,42 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         pack_gen_.store(g_pack_gen.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_release);
-        if (pipeline_) {   // moex (DSV41_BACKLOG #94): the two phases as one batch (mode 8), each expert's down rows when it is ready
+        if (pipeline_ == 2) {   // opt-in STRATA_POOL_PIPELINE=2: cache-line-aligned per-expert slices, expert-major order
+            const int threads = n_ + (host_works_ ? 1 : 0);
+            auto stride = [&](int tasks) {
+                int st = (std::max)(1, tasks / (std::max)(1, threads));
+                while (std::gcd(st, tasks) != 1) ++st;
+                return st;
+            };
+            auto plan_per = [&](int64_t per, int& p_out, int& rpt_out) {
+                const int align = (per >= 32 && (per % 32) == 0 && nb >= 2) ? 32 : ((per >= 16 && (per % 16) == 0) ? 16 : 1);
+                // Keep per-expert slices 16/32-row aligned and bounded so atomics stay low across nb=1..96.
+                const int target_total = tasks_ > 0 ? tasks_ : (nb == 1 ? 128 : (std::min)(512, nb * 64));
+                const int target_p = (std::max)(1, (target_total + nb - 1) / nb);
+                int rpt = (int) ((per + target_p - 1) / target_p);
+                rpt = ((rpt + align - 1) / align) * align;
+                if (rpt < align) rpt = align;
+                if (rpt > (int) per) rpt = (int) per;
+                const int p = (int) ((per + rpt - 1) / rpt);
+                p_out = p;
+                rpt_out = rpt;
+            };
+            plan_per(f.n_ff, p_gu_, rpt_gu_);
+            plan_per(f.n_embd, p_dn_, rpt_dn_);
+            mtasks_gu_ = nb * p_gu_;
+            mtasks_dn_ = nb * p_dn_;
+            mspread_gu_ = spread_ ? stride(nb >= 4 ? mtasks_gu_ : p_gu_) : 1;
+            mspread_dn_ = spread_ ? stride(nb >= 4 ? mtasks_dn_ : p_dn_) : 1;
+            for (int e = 0; e < nb; ++e) {
+                pipe_[(size_t) e].gu_left.store(f.n_ff, std::memory_order_relaxed);
+                pipe_[(size_t) e].dn_ready.store(0, std::memory_order_relaxed);
+            }
+            const auto a = std::chrono::steady_clock::now();
+            run_phase(9, mtasks_gu_ + mtasks_dn_);
+            ms_multi_gu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+            continue;
+        }
+        if (pipeline_ == 1) {   // moex (DSV41_BACKLOG #94): the two phases as one batch (mode 8), each expert's down rows when it is ready
             const int threads = n_ + (host_works_ ? 1 : 0);
             auto stride = [&](int tasks) {
                 int st = (std::max)(1, tasks / (std::max)(1, threads));
@@ -882,8 +954,8 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             mspread_gu_ = spread_ ? stride(mtasks_gu_) : 1;
             mspread_dn_ = spread_ ? stride(mtasks_dn_) : 1;
             for (int e = 0; e < nb; ++e) {
-                gu_left_[(size_t) e].store(f.n_ff, std::memory_order_relaxed);
-                dn_ready_[(size_t) e].store(0, std::memory_order_relaxed);
+                pipe_[(size_t) e].gu_left.store(f.n_ff, std::memory_order_relaxed);
+                pipe_[(size_t) e].dn_ready.store(0, std::memory_order_relaxed);
             }
             const auto a = std::chrono::steady_clock::now();
             run_phase(8, mtasks_gu_ + mtasks_dn_);   // (begin_batch's release orders the counters before any claim)

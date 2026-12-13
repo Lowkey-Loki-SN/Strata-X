@@ -363,7 +363,7 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
         const char* e = std::getenv("STRATA_X_SPEC_PIPE");
         return (e && e[0] == '1') || ssd_policy::ssd_env_flag("SPEC_PIPE", false);
     }();
-    const bool spec_opt = (hp.v41 || rio != nullptr) && spec_opt_env;
+    const bool spec_opt = (hp.v41 || hp.arch == Arch::ernie || rio != nullptr) && spec_opt_env;
     const bool spec_filter = (hp.v41 || rio != nullptr) && spec_filter_env;
     const bool miss_budget = rio != nullptr && miss_budget_env;
     static const bool dsp_gate_conf = [] {
@@ -372,11 +372,11 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
     }();
     if (spec_opt) dgate.robust = true;
     if (miss_budget) dgate.miss_budget = true;
-    // moex: DFly2's (and opt-in V4.1 DSpark's) drafts are coupled by default (STRATA_SPEC_COUPLED=0 keeps argmax;
+    // moex: DFly2's (and opt-in V4.1 / ERNIE-5.5 DSpark's) drafts are coupled by default (STRATA_SPEC_COUPLED=0 keeps argmax;
     // preserves target sampling distribution when route bias is off; with route bias a multi-row window shares one penalty table)
-    const bool dsp_v41_opt = dsp && dsp->v41 && spec_opt;
+    const bool dsp_v41_opt = dsp && (dsp->v41 || dsp->ernie) && spec_opt;
     const bool cd_want = sp.spec_coupled >= 0 ? sp.spec_coupled != 0 : (opt.coupled_draft || cd_env || ((dfy || ik_dsp || dsp_v41_opt) && !cd_env_off));
-    if (use_mtp && (!dsp || dsp_v41_opt) && lg.cd_params && cd_want && sp.temperature > 0.0f && !penalized(sp)) {
+    if (use_mtp && (!dsp || dsp_v41_opt || dsp->ernie) && lg.cd_params && cd_want && sp.temperature > 0.0f && !penalized(sp)) {
         const kn::SamplerParams cp = chain_of(sp, samp_hist_cap, false);
         set_dev(lg.dev);
         lg.cd_on = cudaMemcpyAsync(lg.cd_params, &cp, sizeof cp, cudaMemcpyHostToDevice, lg.s) == cudaSuccess &&
@@ -389,10 +389,10 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
     // Strata's prompt lookup (EngineOptions::suffix_draft): the request's context into the suffix drafter, then every token
     // emitted; per window the policy may take the lookup's continuation instead of the MTP's drafts (generate.cpp's serial
     // loop: only where the MTP's own first draft agrees, never the request's first window)
-    const bool dsp_v41_lk = dsp && dsp->v41 && std::getenv("STRATA_DSV41_DSPARK_LOOKUP") && std::getenv("STRATA_DSV41_DSPARK_LOOKUP")[0] == '1';
+    const bool dsp_v41_lk = dsp && (dsp->v41 || dsp->ernie) && std::getenv("STRATA_DSV41_DSPARK_LOOKUP") && std::getenv("STRATA_DSV41_DSPARK_LOOKUP")[0] == '1';
     const bool lk_on = lookup_S >= 2 && sfx && policy && !r.plain && (!dsp || dsp_v41_lk);
-    // DFlash/DFly2/Inkling 2 DSpark/opt-in V4.1 DSpark window: the cost-aware choice or spec-min-p
-    const bool cost_gate = (dfl || dfy || ik_dsp || dsp_v41_opt) && use_mtp && (sp.spec_policy >= 0 ? sp.spec_policy : opt.spec_policy) == 1;
+    // DFlash/DFly2/Inkling 2 DSpark/opt-in V4.1 & ERNIE DSpark window: the cost-aware choice or spec-min-p
+    const bool cost_gate = (dfl || dfy || ik_dsp || dsp_v41_opt || (dsp && dsp->ernie)) && use_mtp && (sp.spec_policy >= 0 ? sp.spec_policy : opt.spec_policy) == 1;
     cost_gate_active = cost_gate;
     struct CostGateOff {
         bool& f;
@@ -434,7 +434,7 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
         const bool drive_slow = (dsp_v41_opt || (ik_dsp && spec_opt)) && dsv41::DriveGuard::get() && dsv41::DriveGuard::get()->engaged();
         const float eff_conf = (drive_slow && slow_conf > 0.0f) ? std::max(conf_min, slow_conf) : conf_min;
         const float eff_cum = (drive_slow && slow_cum > 0.0f) ? std::max(cum_min, slow_cum) : cum_min;
-        const bool eff_cut = dsp && dsp->v41 && (eff_conf > 0.0f || eff_cum > 0.0f);
+        const bool eff_cut = dsp && dsp->has_conf && (eff_conf > 0.0f || eff_cum > 0.0f);
         if (use_mtp && have_draft) {
             int cap = std::max(0, std::min({spec - 1, room - 1, hp.arch == Arch::glm5 || hp.arch == Arch::bailingmoe3 || dmtp ? kTmax : lg.mtp_heads()}));
             if (dfy) cap = std::min(cap, lg.dfy_n);
@@ -607,7 +607,7 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
         }();
         const bool slow_now = slow_skip && (spec_filter || miss_budget) &&
                               (drive_slow || (dsv41::DriveGuard::get() && dsv41::DriveGuard::get()->engaged()));
-        if ((dfl || dfy || ik_dsp || dsp_v41_opt || (miss_budget && dsp)) && use_mtp) {   // DFlash/DFly2/Inkling 2 DSpark/V4.1 DSpark window policy
+        if ((dfl || dfy || ik_dsp || dsp_v41_opt || (dsp && dsp->ernie) || (miss_budget && dsp)) && use_mtp) {   // DFlash/DFly2/Inkling 2 DSpark/V4.1 & ERNIE DSpark window policy
             if (!slow_now) {
                 const double raw_vms = ms_since(tv);
                 const double ssd_wait_ms = std::max(0.0, ssd_st.ms_ssd_wait - ssd0);
