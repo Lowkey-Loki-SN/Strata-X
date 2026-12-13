@@ -124,6 +124,15 @@ inline bool dsv41_cand_keys() {
     return on;
 }
 
+/// moex, opt-in STRATA_SSD_FREE_HINT=1 (STRATA_DSV41_ alias): the SSD cache takes a free slot from RecordIo's per-pool
+/// stacks before scanning its pools (ssd_victim), and its plain scan gives an empty slot at once.  Off: the scans alone, as
+/// released.  A record's bytes are the same in whichever slot it lands; which slot can differ, and with it later evictions
+/// (parked and lent blocks, bounce slots) and drive reads - with a route bias the cache's contents steer the routing
+inline bool ssd_free_hint_on() {
+    static const bool on = ssd_policy::ssd_env_flag("FREE_HINT", false);
+    return on;
+}
+
 /// 32 BF16 values as kDtFP8's E4M3 codes and scale byte (engine.cpp's FP8-dense packing): true when those give the values
 /// exactly (dspark.cpp: the ERNIE-5.5 drafter's FP8-origin BF16 matrices back to FP8)
 bool bf16_pack_fp8_block(const uint16_t* x, uint8_t* q, uint8_t& sc);
@@ -1648,6 +1657,34 @@ struct Engine::Impl {
         /// 64-slot default: one pool of the largest record for every layer.
         std::vector<uint64_t> pool_stride;
         std::vector<std::vector<int>> pool_slots;   ///< [pool]: its slots, in cs
+        // moex (opt-in STRATA_SSD_FREE_HINT=1): each pool's slots known to be free, for ssd_victim to take without a scan -
+        // regular pinned Tier-2a slots, then the bounce slots, then unpinned Tier-2b ones (the scans' order).  A slot goes on
+        // a stack where it becomes free; a taken entry is checked again (still empty, not parked, pinned, held, lent or being
+        // read), and one only blocked for now goes back.  in_free: on a stack (one entry a slot).  All under mu
+        std::vector<std::vector<int>> pool_free_pin, pool_free_bounce, pool_free_el;
+        std::vector<uint8_t> in_free;
+        void note_free(int i) {
+            if (!ssd_free_hint_on() || i < 0 || (size_t) i >= cs.size()) return;
+            if (in_free.size() < cs.size()) in_free.resize(cs.size(), 0);
+            if (in_free[(size_t) i]) return;
+            const Slot& c = cs[(size_t) i];
+            if (c.key >= 0 || c.pool < 0 || (size_t) c.pool >= pool_stride.size()) return;
+            if (pool_free_pin.size() < pool_stride.size()) pool_free_pin.resize(pool_stride.size());
+            if (pool_free_bounce.size() < pool_stride.size()) pool_free_bounce.resize(pool_stride.size());
+            if (pool_free_el.size() < pool_stride.size()) pool_free_el.resize(pool_stride.size());
+            in_free[(size_t) i] = 1;
+            (c.eblock >= 0 ? pool_free_el : c.bounce ? pool_free_bounce : pool_free_pin)[(size_t) c.pool].push_back(i);
+        }
+        void seed_free_slots() {   // every free slot, highest index first so the lowest is taken first
+            if (!ssd_free_hint_on()) return;
+            for (size_t i = cs.size(); i-- > 0;) {
+                const Slot& c = cs[i];
+                if (c.key >= 0) continue;
+                if (c.eblock >= 0 && (size_t) c.eblock < elastic_parked.size() && elastic_parked[(size_t) c.eblock]) continue;
+                if ((size_t) i < lent.size() && lent[i]) continue;
+                note_free((int) i);
+            }
+        }
         std::vector<int> layer_pool;                ///< [layer]: the pool its records go to
         std::vector<int> kept_cold;                 ///< [pool]: PROMPT_ADMIT_COLD evictions this request
         std::vector<uint8_t> cached;                ///< [key]: a slot holds its record (or its read is in flight)
@@ -1749,7 +1786,8 @@ struct Engine::Impl {
     /// The cache's victim for key's record: the least recently used slot of its pool (that pool full: a larger one) not pinned
     /// by this layer's call, not used by the running prompt, with no read in flight; -1 if none.  Under rio->mu.  below >= 0
     /// (moex, KEEP_DONE): only an empty slot (taken first) or one holding an expert of a layer below it.  pinned_only: Tier-2a
-    /// pinned slots only (D2H swap/lend copies).  own_pool_only: restrict search to key's own pool.
+    /// pinned slots only (D2H swap/lend copies).  own_pool_only: restrict search to key's own pool.  With STRATA_SSD_FREE_HINT
+    /// a free slot of key's own pool from RecordIo's stacks is taken before the scans.
     int ssd_victim(int64_t key, int64_t below = -1, bool pinned_only = false, bool own_pool_only = false, int64_t long_below = -1);
     /// Opt-in Elastic Tier-2b cache (STRATA_DSV41_ELASTIC_FLOOR_GIB): pageable unpinned mmap slots + 250 ms RAM/PSI watchdog
     bool elastic_cache_init(const std::vector<int32_t>& plan_slot, std::string& err);

@@ -1058,8 +1058,9 @@ uint64_t Engine::Impl::lend_buf_max_bytes() const {
         return (e && e[0]) ? std::atof(e) : -1.0;
     }();
     if (env_gib > 0.0) return (uint64_t) (env_gib * 1073741824.0);
-    // Match the 4.5 GiB headroom reserved above elastic_floor_gib in elastic_cache_init so large prompts stay within the
-    // reserve; excess lent experts fall back to pinned Tier-2a slots via prompt_keep_take().  Without elastic_on, cap at 8 GiB.
+    // The default reserve elastic_cache_init keeps above elastic_floor_gib with LEND_BUF (4.5 GiB), so large prompts stay
+    // within it (with STRATA_SSD_ELASTIC_RESERVE_GIB lower, elastic_ensure_room parks blocks - dropping their records - before
+    // the buffer grows); excess lent experts fall back to pinned Tier-2a slots via prompt_keep_take().  Without elastic_on, 8 GiB.
     if (rio && rio->elastic_on) return (uint64_t) (4.5 * 1073741824.0);
     return 8ull << 30;
 }
@@ -1247,7 +1248,21 @@ bool Engine::Impl::elastic_cache_init(const std::vector<int32_t>& plan_slot, std
     const uint64_t avail_now = mem_available_bytes();
     const uint64_t pend = r.pin_pending.load(std::memory_order_acquire);
     const uint64_t avail = avail_now > pend ? avail_now - pend : 0;
-    const double reserve_gib = floor_gib + (lend_buf_on() ? 4.5 : 1.0);   // keep room for lend_buf + runtime above floor
+    // Opt-in STRATA_SSD_ELASTIC_RESERVE_GIB=N overrides the static reserve above elastic_floor_gib (default: 4.5 GiB with
+    // LEND_BUF=1, 1.0 GiB otherwise); prompt.cpp calls elastic_ensure_room() dynamically before lend_buf grows.
+    const double extra_res = [] {
+        const char* re = ssd_env("ELASTIC_RESERVE_GIB");
+        if (!re || !re[0]) return -1.0;
+        char* end = nullptr;
+        const double v = std::strtod(re, &end);
+        if (end == re || *end != '\0' || !std::isfinite(v) || !(v > 0.0) || v > 1e6) {
+            fprintf(stderr, "strata-x: ELASTIC_RESERVE_GIB '%s' is not a positive number of GiB: the default reserve\n", re);
+            return -1.0;
+        }
+        if (v < 0.5) fprintf(stderr, "strata-x: ELASTIC_RESERVE_GIB %g raised to 0.5 GiB (the least it takes)\n", v);
+        return std::max(0.5, v);
+    }();
+    const double reserve_gib = floor_gib + (extra_res >= 0.0 ? extra_res : (lend_buf_on() ? 4.5 : 1.0));   // keep room for lend_buf + runtime above floor
     const uint64_t reserve = (uint64_t) (reserve_gib * 1073741824.0);
     if (avail <= reserve) {
         if (opt.verbose)
@@ -1428,6 +1443,8 @@ void Engine::Impl::elastic_watchdog_start() {
                             if (unparked < 0 && rr.elastic_parked[eb] && !rr.elastic_reclaiming[eb]) {
                                 rr.elastic_parked[eb] = 0;
                                 unparked = (int) eb;
+                                for (int i = rr.elastic_first[eb]; i < rr.elastic_first[eb] + rr.elastic_n[eb]; ++i)
+                                    if (rr.cs[(size_t) i].key < 0) rr.note_free(i);
                             }
                             active += !rr.elastic_parked[eb];
                         }
@@ -1572,6 +1589,44 @@ int Engine::Impl::ssd_victim(int64_t key, int64_t below, bool pinned_only, bool 
     const size_t pi_end = own_pool_only ? std::min(pi0 + 1, r.pool_stride.size()) : r.pool_stride.size();
     const bool strong = strong_cache_on();
     const int prob_pct = strong_prob_pct();
+    // moex (opt-in STRATA_SSD_FREE_HINT=1): a slot of the request's own pool known to be free (RecordIo's stacks: regular
+    // pinned, bounce, then unpinned Tier-2b slots - the scans' order) before the scans below, in each of which an empty slot
+    // of that pool wins.  Entries are checked again; one free but pinned for now (this epoch, the prompt's, deep) or being
+    // read goes back on its stack
+    if (ssd_free_hint_on() && pi0 < r.pool_stride.size() && r.pool_stride[pi0] >= need) {
+        std::vector<int> later;
+        auto pop_free = [&](std::vector<int>& fv) -> int {
+            int got = -1;
+            later.clear();
+            while (!fv.empty()) {
+                const int i = fv.back();
+                fv.pop_back();
+                const RecordIo::Slot& c = r.cs[(size_t) i];
+                // taken, parked, lent or held: off the stack (cache_unlend / rio_bounce_unlend / ssd_release put it back)
+                if (c.key >= 0 || r.lent[(size_t) i] || r.hold[(size_t) i] ||
+                    (c.eblock >= 0 && ((size_t) c.eblock >= r.elastic_parked.size() || r.elastic_parked[(size_t) c.eblock]))) {
+                    if ((size_t) i < r.in_free.size()) r.in_free[(size_t) i] = 0;
+                    continue;
+                }
+                if (c.pin == r.epoch || r.ppin[(size_t) i] || r.dpin[(size_t) i] ||
+                    (c.h && !c.h->done.load(std::memory_order_acquire))) {
+                    later.push_back(i);   // free, blocked for now: back below
+                    continue;
+                }
+                if ((size_t) i < r.in_free.size()) r.in_free[(size_t) i] = 0;
+                got = i;
+                break;
+            }
+            for (auto it = later.rbegin(); it != later.rend(); ++it) fv.push_back(*it);
+            return got;
+        };
+        if (pi0 < r.pool_free_pin.size())
+            if (const int i = pop_free(r.pool_free_pin[pi0]); i >= 0) return i;
+        if (pi0 < r.pool_free_bounce.size())
+            if (const int i = pop_free(r.pool_free_bounce[pi0]); i >= 0) return i;
+        if (!pinned_only && pi0 < r.pool_free_el.size())
+            if (const int i = pop_free(r.pool_free_el[pi0]); i >= 0) return i;
+    }
     auto colder = [&](const RecordIo::Slot& a, const RecordIo::Slot& b) {
         if (strong) return a.strong_tick != b.strong_tick ? a.strong_tick < b.strong_tick : a.tick < b.tick;
         return a.tick < b.tick;
@@ -1643,6 +1698,7 @@ int Engine::Impl::ssd_victim(int64_t key, int64_t below, bool pinned_only, bool 
             if (c.pin == r.epoch || r.ppin[(size_t) i] || r.dpin[(size_t) i] || r.hold[(size_t) i] || r.lent[(size_t) i]) continue;
             if (c.h && !c.h->done.load(std::memory_order_acquire)) continue;
             if (below >= 0 && (c.key < 0 || c.key / hp.n_expert >= below)) continue;   // (KEEP_DONE's: a finished layer's)
+            if (below < 0 && c.key < 0 && ssd_free_hint_on()) return i;   // (FREE_HINT: an empty slot at once)
             if (pcg && long_below >= 0) {
                 if (c.key < 0) return i;   // empty slot always wins immediately
                 if (ssd_policy::long_below_skip(long_below, false, c.key / hp.n_expert, r.prefer_ge)) continue;
@@ -1871,6 +1927,8 @@ int Engine::Impl::prompt_keep_slot(int64_t key, int cnt, int rows, int hot, bool
             } else if (v >= 0 && hot_ok) {
                 best = v;
                 r.adm_hot.fetch_add(1, std::memory_order_relaxed);
+            } else if (v >= 0 && r.cs[(size_t) v].key < 0) {
+                r.note_free(v);   // (FREE_HINT: an empty slot not taken goes back on its stack; nothing without it)
             }
             share = false;
         }
@@ -2009,7 +2067,9 @@ void Engine::Impl::prompt_keep_drop(int slot) {
         r.where.erase(c.key);
         if (!r.cached.empty()) r.cached[(size_t) c.key] = 0;
         c.key = -1;
+        if (ssd_free_hint_on()) c.tick = 0;   // (FREE_HINT: the next record taken goes here, as after ssd_free_dup)
         c.strong_tick = 0;
+        r.note_free(slot);
     }
     if (r.dpin[(size_t) slot]) {
         r.dpin[(size_t) slot] = 0;
@@ -2083,7 +2143,10 @@ void Engine::Impl::cache_unlend() {
     RecordIo& r = *rio;
     std::lock_guard<std::mutex> lk(r.mu);
     for (const int k : r.lent_blocks)
-        for (int i = r.block_first[(size_t) k]; i < r.block_first[(size_t) k] + r.block_n[(size_t) k]; ++i) r.lent[(size_t) i] = 0;
+        for (int i = r.block_first[(size_t) k]; i < r.block_first[(size_t) k] + r.block_n[(size_t) k]; ++i) {
+            r.lent[(size_t) i] = 0;
+            if (r.cs[(size_t) i].key < 0) r.note_free(i);
+        }
     r.lent_blocks.clear();
 }
 
@@ -2102,6 +2165,7 @@ void Engine::Impl::ssd_release(int slot) {
     RecordIo& r = *rio;
     std::lock_guard<std::mutex> lk(r.mu);
     if (r.hold[(size_t) slot] > 0) --r.hold[(size_t) slot];
+    if (r.cs[(size_t) slot].key < 0) r.note_free(slot);   // (FREE_HINT; nothing without it)
     if (r.hold[(size_t) slot] == 0 && !r.ppin[(size_t) slot] && r.dpin[(size_t) slot]) {
         r.dpin[(size_t) slot] = 0;
         --r.deep_n;
@@ -2183,6 +2247,8 @@ void Engine::Impl::rio_bounce_unlend() {
                 r.where[br.saved_key] = si;
                 if ((size_t) br.saved_key < r.cached.size()) r.cached[(size_t) br.saved_key] = 1;
                 any_restored = true;
+            } else if (r.cs[(size_t) si].key < 0) {
+                r.note_free(si);
             }
             br.saved_key = -1;
             br.saved_tick = 0;
@@ -2312,6 +2378,10 @@ void Engine::Impl::ssd_warm(const std::vector<int64_t>& rank, size_t n_prof, con
 void Engine::Impl::ssd_warm_finish() {
     if (warm_submit.joinable()) warm_submit.join();
     if (warm_picks.empty() || !rio) {
+        if (rio && ssd_free_hint_on()) {
+            std::lock_guard<std::mutex> lk(rio->mu);
+            rio->seed_free_slots();
+        }
         warm_slot.clear();
         warm_done.clear();
         return;
@@ -2391,6 +2461,7 @@ void Engine::Impl::ssd_warm_finish() {
             bytes += L[(size_t) (key / NE)].fmt.bytes;
             ++ok;
         }
+        r.seed_free_slots();
         if (ctrace) std::fflush(ctrace);   // (STRATA_DSV41_CACHE_TRACE: the start's events on disk now)
     }
     if (opt.verbose || bad)
@@ -2453,6 +2524,7 @@ void Engine::Impl::ssd_free_dup(int slot, int64_t key) {
     c.key = -1;
     c.tick = 0;   // the next record taken goes here
     c.strong_tick = 0;
+    r.note_free(slot);
 }
 
 void Engine::Impl::prompt_keep_reset() {
@@ -2478,6 +2550,7 @@ void Engine::Impl::prompt_keep_reset() {
                 c.key = -1;
                 c.tick = 0;   // the next record taken goes here
                 c.strong_tick = 0;
+                r.note_free(sl);
             }
         for (auto& c : r.cs) c.kept_share = 0;
         std::fill(r.ppin.begin(), r.ppin.end(), 0);
