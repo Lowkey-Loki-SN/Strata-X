@@ -315,21 +315,25 @@ private:
         /// moex: rows of kPoolMaxFF, not FF (640): the native path (modes 5/6) runs any n_ff up to it - GLM-5.3-Flash
         /// and DeepSeek-V4-Flash have 2048-wide experts, DeepSeek-V4.1-Flash 2304-wide.  The S2 path still uses the first FF of each row.
         alignas(64) float ff[MAXT][kPoolMaxFF];
-        ActQ a2[MAXT];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
+    };
+    struct SplitMultiA2 {
+        ActQ a2[MAXT];   // S2 / Q2_0 down activations (lazily allocated so K-quant/MXFP4/IQ packs save 58 KiB/expert)
     };
     const NativeFmt* nfmt_ = nullptr;
     std::atomic<uint64_t> pack_gen_{0};
     std::vector<SplitBufMulti> split_multi_;
+    std::vector<SplitMultiA2> split_multi_a2_;
     /// moex (DSV41_BACKLOG #94), opt-in STRATA_POOL_PIPELINE=1: run_split_multi_native's two phases as one batch (mode 8) -
     /// its gate/up tasks, then its down tasks, claimed in that order; an expert's down rows start once its own gate/up rows are
     /// in and quantized (the task that finishes them quantizes it, where the host did every expert's between the phases), not
     /// after every expert's.  Every row is the same dot product: the same bits.
     /// Opt-in STRATA_POOL_PIPELINE=2 (mode 9): cache-line-aligned per-expert task slices (no cross-expert tasks, no 64B false
-    /// sharing on ff/out) with expert-major pipeline order and optional intra-expert stride spreading.
+    /// sharing on ff/out) with wave-of-4 expert-major pipeline order and intra-wave stride spreading.
     int pipeline_ = 0;
     int64_t mrows_gu_ = 0, mrows_dn_ = 0;
     int mtasks_gu_ = 1, mtasks_dn_ = 1, mspread_gu_ = 1, mspread_dn_ = 1;
+    int mspread_gu_last_ = 1, mspread_dn_last_ = 1;
     int p_gu_ = 1, p_dn_ = 1, rpt_gu_ = 16, rpt_dn_ = 16;
     struct alignas(64) PipeSlot {
         std::atomic<int64_t> gu_left{0};

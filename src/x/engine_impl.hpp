@@ -365,7 +365,8 @@ public:
     cudaStream_t s3 = nullptr;
     cudaEvent_t mix_fork = nullptr, mix_join = nullptr;
     bool mix_wait = false;   ///< a half's coefficients are on s3: mix_out waits for mix_join first
-    cudaEvent_t ev = nullptr, hand = nullptr, swap_ev = nullptr;
+    cudaEvent_t ev = nullptr, hand = nullptr, swap_ev = nullptr, dsp_prom_ev = nullptr;
+    bool dsp_prom_pending = false;
     EngineStats st;                  ///< this stage's counters (Engine::stats sums them)
     std::atomic<int64_t> us_gate_own{0};   ///< moex (§41): its issuer's share of RecordIo::us_gate (the routing waits, no read in flight)
 
@@ -504,6 +505,11 @@ public:
                      const std::atomic<bool>* abort_wait = nullptr);   // the host's half of a MoE layer: doorbell, misses, release
     // Pipelined 2-GPU speculative verification scratch (STRATA_SSD_SPEC_PIPE=1; lazily allocated only when used)
     std::vector<uint8_t> stage_act_q;                       // per-stage quantized activations for concurrent service_moe
+    // Reusable per-stage service_moe host scratch (eliminates 40x/window heap alloc/free; safe across g0/g1 pipeline threads)
+    std::vector<kc::ExpertJobMulti> sm_jobs;
+    std::vector<int64_t> sm_keys;
+    std::vector<uint8_t> sm_strong;
+    std::vector<int32_t> sm_pred;
     int pipe_row_off = 0;                                   // window row offset for micro-batch B spec_picks
     float* pipe_dsp_feat = nullptr;                         // GPU 1 saved DSpark features [kTmax, nt * n]
     float* pipe_df_feat = nullptr;                          // GPU 1 saved DFlash / Inkling 2 DSpark features [kTmax, nt * n]
@@ -711,6 +717,7 @@ public:
     int dsp_rows = 0;
     int32_t* dsp_dprev = nullptr;    ///< the Markov head on the device: [0] the anchor, [i + 1] draft i (kTmax + 1)
     float* dsp_dprob = nullptr;      ///< ... draft i's probability (kTmax)
+    void* dsp_ap_scratch = nullptr;  ///< 64-CTA argmax_prob scratch for DSpark Markov head
     float *dsp_emb_h = nullptr, *dsp_emb_d = nullptr;     ///< mapped (kTmax, n): DSpark block embeddings (ARENA_MAPPED)
     int32_t *dsp_tok_h = nullptr, *dsp_tok_d = nullptr;   ///< mapped (kTmax + 1): anchor + drafted tokens
     float *dsp_prob_h = nullptr, *dsp_prob_d = nullptr;   ///< mapped (kTmax): draft probabilities
@@ -928,6 +935,7 @@ public:
     std::vector<uint8_t*> rbounce;
     std::vector<cudaEvent_t> rbounce_ev;
     std::vector<uint8_t> rbounce_used;   ///< opt-in STRATA_SSD_BOUNCE_CACHE=1: set when prompt writes rbounce[b]
+    uint64_t rbounce_stride = 0;         ///< per-stage record byte stride allocated for rbounce[]
     int rbounce_next = 0;
     /// Dedicated 8-slot pinned staging ring for unpinned Tier-2b and lend-buffer H2D/D2H transfers (opt-in elastic / lend_buf;
     /// never shared with rbounce/Prefetch so zero aliasing)
@@ -959,7 +967,7 @@ public:
     /// top-k with the selection bias; DeepSeek-V4's sqrt-softplus top-k with its bias - in its first n_hash layers the ids
     /// by token from tok_d (the rows' token ids on this GPU)
     void route(int il, int T, const int32_t* tok_d, const float* pen = nullptr);   ///< pen: the opt-in route bias (decode)
-    bool route_publish(int il, int T, const int32_t* tok_d, const float* pen);   ///< moex (#112): route() + the doorbell's publish
+    bool route_publish(int il, int T, const int32_t* tok_d, const float* pen, bool skip_x = false);   ///< moex (#112): route() + the doorbell's publish
     /// the family's layer-half front (mHC's read + norm, or the pre-norm) and back (mHC's write, or the residual add), and
     /// the attention half's mixer
     void mix_in(int il, int T, const float* Rr, float* cur_r, float* coef_r, bool attn, bool flat_valid = false);
@@ -1032,7 +1040,7 @@ public:
     uint8_t* lend_top(size_t need, int64_t cap, bool& failed, std::string& err);
     void give_back_slots();                                           ///< queue the lent slots' refill (one sync)
     void refill_issue();                                              ///< give_back_slots' copies, queued
-    void refill_finish();                                             ///< give_back_slots' wait, check and release
+    void refill_finish(bool verify = true);                           ///< give_back_slots' wait, check and release
     std::vector<std::pair<int32_t, int32_t>> refilled;                ///< (slot, key) queued by refill_issue
     std::vector<int> refill_held;   ///< moex (DSV41_PLAN §45, STRATA_DSV41_REFILL_ASYNC): the SSD cache slots its copies read
     /// One chunk of the prompt through this stage's layers.  `toks` (the first stage) or `hand_in` (pinned rows from
@@ -2091,21 +2099,26 @@ struct Engine::Impl {
     /// run the layers before the first engram layer; the host waits for them just before that layer's MoE is served, and its
     /// graph waits for the host's word (Stage::db_egf) before it reads them
     bool eg_late = false;
-    int64_t eg_late_layer = -1;   ///< the first engram layer (eg_late's wait)
+    int64_t eg_late_layer = -1;      ///< the first engram layer (eg_late's Phase-1 wait)
+    int64_t eg_late_layer2 = -1;     ///< last MoE layer before the second engram layer (Phase-2 wait; -1 if single-phase)
     struct EgHelper {
         std::thread th;
         std::mutex mu;
         std::condition_variable cv;
+        std::condition_variable done_cv;
         bool stop = false;
-        uint64_t seq = 0;                    ///< jobs posted (the host's; under mu)
-        std::atomic<uint64_t> done_seq{0};   ///< the last job done
+        uint64_t seq = 0;                       ///< jobs posted (the host's; under mu)
+        std::atomic<uint64_t> phase1_seq{0};    ///< last job whose Phase-1 (layer 0) rows finished
+        std::atomic<uint64_t> done_seq{0};      ///< the last job completely done (all engram layers)
         int64_t pos0 = 0;
         int T = 0, cap = 0, r0 = 0;
         uint8_t* buf = nullptr;
-        bool ok = true;                      ///< the last job's result (read after done_seq)
+        bool phase1_ok = true;
+        std::string phase1_err;
+        bool ok = true;                         ///< the last job's result (read after done_seq)
         std::string err;
         // moex (DSV41_BACKLOG #140, DSV41_PLAN §76; eg_ring): the graph's wait for job arm_seq's rows is released by whoever
-        // comes second - the helper when it finishes (arm set), or the host when it arms and finds the job done.  Under mu
+        // comes second - the helper when Phase 1 finishes (arm set), or the host when it arms and finds Phase 1 done.  Under mu
         bool arm = false;
         uint64_t arm_seq = 0;
         volatile uint32_t* ring_ptr = nullptr;
@@ -2114,12 +2127,12 @@ struct Engine::Impl {
     std::unique_ptr<EgHelper> eg_help;
     void eg_help_post(int64_t pos0, int T, uint8_t* buf, int cap, int r0);   ///< eg_rows on the helper
     /// moex (DSV41_BACKLOG #140, DSV41_PLAN §76; STRATA_DSV41_EG_RING=0: off): the first engram layer's rows' half too runs in
-    /// the layer before (eg_pre_kv), behind the graph's wait for the rows - which the helper then releases itself as its fetch
-    /// ends, while the host is still in that layer's CPU experts (the host's own word came only after them).  eg_help_arm:
-    /// after the first stage's graph is launched - the wait's count taken, the word written now if the rows are in already
+    /// the layer before (eg_pre_kv), behind the graph's wait for the rows - which the helper then releases itself as Phase 1
+    /// ends, while the host is still in that layer's CPU experts.
     bool eg_ring = false;
     void eg_help_arm(Stage& g);
-    bool eg_help_wait(std::string& err);   ///< ... done (its result); also before the window buffer is written another way
+    bool eg_help_wait_phase1(std::string& err);   ///< wait for Phase 1 (first engram layer's rows)
+    bool eg_help_wait(std::string& err);          ///< ... done (all engram layers); also before the window buffer is written another way
     void eg_help_stop();
     std::vector<std::pair<void*, size_t>> rec_maps;   ///< the record files' read-only mappings
     bool dsv41_split_ok(int64_t K) const;          ///< a two-GPU split at K shares no compressed rows, list or candidates
@@ -2341,6 +2354,7 @@ struct Engine::Impl {
     /// reads; route_pen_update rewrites it between windows.
     float route_margin = 0.0f;
     float* route_pen = nullptr;   ///< [layer][expert], mapped
+    std::vector<float> route_pen_shadow;   ///< host-RAM shadow so route_pen_update only writes changed mapped entries
     /// moex (DSV41_PLAN §33), opt-in STRATA_DSV41_PEN_DEVICE=1: each stage's copy of the table in VRAM, which its decode
     /// graph's first node pulls from the mapped table (the stage's rows; the host writes the table only between windows):
     /// the routing kernel read the mapped table over PCIe, 384 floats in 12 dependent loads - 18 us of a decode layer, 13 from

@@ -241,6 +241,250 @@ int check_q2k512(std::mt19937& rng, int n_embd, int n_ff, float lim) {
     return bad;
 }
 
+int check_q3k512(std::mt19937& rng, int n_embd, int n_ff, float lim) {
+    if (!cpu512) return 0;
+    const auto* tq3 = ggml_get_type_traits_cpu(GGML_TYPE_Q3_K);
+    const auto* tq8 = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+    const size_t q3_row = ggml_row_size(GGML_TYPE_Q3_K, n_embd);
+    const size_t q8_row = ggml_row_size(GGML_TYPE_Q8_K, n_embd);
+    const size_t up_off = (size_t) n_ff * q3_row;
+    std::vector<uint8_t> blob(2 * up_off);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> tmp((size_t) n_embd);
+    for (int r = 0; r < 2 * n_ff; ++r) {
+        for (auto& v : tmp) v = nd(rng);
+        ggml_quantize_chunk(GGML_TYPE_Q3_K, tmp.data(), blob.data() + (size_t) r * q3_row, 0, 1, n_embd, nullptr);
+    }
+    // Adversarial boundary rows: extreme hmask (0x00 / 0xff), extreme qs (0x00 / 0xff), extreme 6-bit scales (-32 / +31)
+    if (n_ff >= 2) {
+        const int nb = n_embd / 256;
+        for (int b = 0; b < nb; ++b) {
+            uint8_t* r0p = blob.data() + (size_t) b * 110;
+            uint8_t* r1p = blob.data() + q3_row + (size_t) b * 110;
+            std::memset(r0p, 0x00, 32);             // hmask = 0 (all high bits -> q = -4..-1)
+            std::memset(r0p + 32, 0x00, 64);        // qs = 0 -> q = -4
+            std::memset(r0p + 96, 0x00, 12);        // 6-bit scale = 0 -> -32
+            std::memset(r1p, 0xff, 32);             // hmask = 0xff (all high bits -> q = 0..+3)
+            std::memset(r1p + 32, 0xff, 64);        // qs = 3 -> q = +3
+            std::memset(r1p + 96, 0xff, 12);        // 6-bit scale = 63 -> +31
+        }
+    }
+    int bad = 0;
+    static uint64_t gen = 300;
+    for (int nt = 1; nt <= 9; ++nt) {   // nt=9 exercises the second batch of 8
+        cpu::native_act_pack_gen_set(++gen);
+        std::vector<uint8_t> a((size_t) nt * q8_row);
+        std::vector<const void*> ap(nt);
+        for (int t = 0; t < nt; ++t) {
+            for (auto& v : tmp) v = nd(rng) * (t % 3 == 2 ? 10.f : 1.f);
+            tq8->from_float(tmp.data(), a.data() + (size_t) t * q8_row, n_embd);
+            if (t == 0 && nt == 9) {   // force extreme signed int8 activations (-128 / +127) and matching bsums
+                const int nb = n_embd / 256;
+                for (int b = 0; b < nb; ++b) {
+                    int8_t* qs = reinterpret_cast<int8_t*>(a.data() + (size_t) b * 292 + 4);
+                    int16_t* bs = reinterpret_cast<int16_t*>(a.data() + (size_t) b * 292 + 260);
+                    const int8_t qv = (b & 1) ? (int8_t) -128 : (int8_t) 127;
+                    for (int k = 0; k < 256; ++k) qs[k] = qv;
+                    for (int j = 0; j < 16; ++j) bs[j] = (int16_t) (16 * (int) qv);
+                }
+            }
+            ap[t] = a.data() + (size_t) t * q8_row;
+        }
+        std::vector<std::vector<float>> out(nt, std::vector<float>((size_t) n_ff, -999.f)), ff = out;
+        std::vector<std::vector<float>> out_b(nt, std::vector<float>((size_t) n_ff, -999.f)), ff_b = out_b;
+        std::vector<float*> op(nt), fp(nt), op_b(nt), fp_b(nt);
+        for (int t = 0; t < nt; ++t) {
+            op[t] = out[t].data(); fp[t] = ff[t].data();
+            op_b[t] = out_b[t].data(); fp_b[t] = ff_b[t].data();
+        }
+        // Split across non-zero r0 slices (matching how the CPU worker pool dispatches row ranges)
+        const int r_mid = n_ff / 3;
+        cpu::q3k512_rows(blob.data(), q3_row, n_embd, ap.data(), nt, op.data(), 0, r_mid);
+        cpu::q3k512_rows(blob.data(), q3_row, n_embd, ap.data(), nt, op.data(), r_mid, n_ff);
+        cpu::q3k512_gu_rows(blob.data(), blob.data() + up_off, q3_row, n_embd, ap.data(), nt, fp.data(), 0, r_mid, lim);
+        cpu::q3k512_gu_rows(blob.data(), blob.data() + up_off, q3_row, n_embd, ap.data(), nt, fp.data(), r_mid, n_ff, lim);
+        cpu::q3k512_rows_bsums(blob.data(), q3_row, n_embd, ap.data(), nt, op_b.data(), 0, r_mid);
+        cpu::q3k512_rows_bsums(blob.data(), q3_row, n_embd, ap.data(), nt, op_b.data(), r_mid, n_ff);
+        cpu::q3k512_gu_rows_bsums(blob.data(), blob.data() + up_off, q3_row, n_embd, ap.data(), nt, fp_b.data(), 0, r_mid, lim);
+        cpu::q3k512_gu_rows_bsums(blob.data(), blob.data() + up_off, q3_row, n_embd, ap.data(), nt, fp_b.data(), r_mid, n_ff, lim);
+        const auto* tq3_f = ggml_get_type_traits(GGML_TYPE_Q3_K);
+        std::vector<float> wf((size_t) n_embd), af((size_t) n_embd);
+        auto deq_q8k = [](const void* src, float* dst, int n) {
+            const uint8_t* p = static_cast<const uint8_t*>(src);
+            for (int b = 0; b < n / 256; ++b) {
+                float d;
+                std::memcpy(&d, p + (size_t) b * 292, 4);
+                const int8_t* qs = reinterpret_cast<const int8_t*>(p + (size_t) b * 292 + 4);
+                for (int k = 0; k < 256; ++k) dst[(size_t) b * 256 + (size_t) k] = d * (float) qs[k];
+            }
+        };
+        int bad_b = 0;
+        for (int t = 0; t < nt; ++t) {
+            deq_q8k(ap[t], af.data(), n_embd);
+            for (int r = 0; r < n_ff; ++r) {
+                float g = 0.f, u = 0.f;
+                tq3->vec_dot(n_embd, &g, 0, blob.data() + (size_t) r * q3_row, 0, ap[t], 0, 1);
+                tq3->vec_dot(n_embd, &u, 0, blob.data() + up_off + (size_t) r * q3_row, 0, ap[t], 0, 1);
+                const float ref_f = ref_glu(g, u, lim);
+                if (std::memcmp(&out[t][r], &g, 4) != 0 || std::memcmp(&ff[t][r], &ref_f, 4) != 0) {
+                    if (bad < 5)
+                        std::printf("  q3k512 lim %g nt %d t %d r %d: row %.9g vs %.9g, gu %.9g vs %.9g\n",
+                                    (double) lim, nt, t, r, out[t][r], g, ff[t][r], ref_f);
+                    ++bad;
+                }
+                // Exact FP64 dot reference with condition-number norm (|fl(w.x) - w.x| <= eps * sum|w_i*x_i|).
+                tq3_f->to_float(blob.data() + (size_t) r * q3_row, wf.data(), n_embd);
+                double g64 = 0.0, gnorm = 0.0;
+                for (int k = 0; k < n_embd; ++k) {
+                    const double p = (double) wf[(size_t) k] * (double) af[(size_t) k];
+                    g64 += p;
+                    gnorm += std::fabs(p);
+                }
+                tq3_f->to_float(blob.data() + up_off + (size_t) r * q3_row, wf.data(), n_embd);
+                double u64 = 0.0, unorm = 0.0;
+                for (int k = 0; k < n_embd; ++k) {
+                    const double p = (double) wf[(size_t) k] * (double) af[(size_t) k];
+                    u64 += p;
+                    unorm += std::fabs(p);
+                }
+                const float ref_f64 = ref_glu((float) g64, (float) u64, lim);
+                const double err_r = std::fabs((double) out_b[t][r] - g64) / std::max(1.0, gnorm);
+                const double g_scale = std::max({1.0, std::fabs((double) ref_f64), gnorm * std::max(1.0, std::fabs(u64)),
+                                                 unorm * std::max(1.0, std::fabs(g64))});
+                const double err_f = std::fabs((double) ff_b[t][r] - (double) ref_f64) / g_scale;
+                if (err_r > 1e-6 || err_f > 2e-6 || !std::isfinite(out_b[t][r]) || !std::isfinite(ff_b[t][r])) {
+                    if (bad_b < 5)
+                        std::printf("  q3k512_bsums lim %g nt %d t %d r %d: row %.9g vs fp64 %.9g (err %.3e), gu %.9g vs %.9g (err %.3e)\n",
+                                    (double) lim, nt, t, r, out_b[t][r], g64, err_r, ff_b[t][r], ref_f64, err_f);
+                    ++bad_b;
+                }
+            }
+        }
+        bad += bad_b;
+    }
+    cpu::native_act_pack_gen_set(0);
+    std::printf("q3k512_rows + q3k512_gu_rows (bitwise) + bsums (vs FP64) %d x %d, lim %g: %s\n", n_embd, n_ff, (double) lim,
+                bad ? "DIFFERS" : "OK for nt 1..9 (incl. boundary values & r0 slices)");
+    return bad;
+}
+
+int check_q3k_native(std::mt19937& rng, int n_embd, int n_ff, float lim, bool post_silu) {
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(GGML_TYPE_Q3_K, GGML_TYPE_Q3_K, n_embd, n_ff, f, err)) {
+        std::printf("native_fmt Q3_K: %s\n", err.c_str());
+        return 1;
+    }
+    f.swiglu_limit = lim;
+    f.post_silu_clamp = post_silu;
+    const auto* tq3 = ggml_get_type_traits_cpu(GGML_TYPE_Q3_K);
+    const auto* tq8 = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+    std::vector<uint8_t> blob(f.bytes);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> tmp((size_t) std::max(n_embd, n_ff));
+    for (int r = 0; r < n_ff; ++r) {
+        for (int c = 0; c < n_embd; ++c) tmp[(size_t) c] = nd(rng);
+        ggml_quantize_chunk(GGML_TYPE_Q3_K, tmp.data(), blob.data() + (size_t) r * f.gu_row, 0, 1, n_embd, nullptr);
+        for (int c = 0; c < n_embd; ++c) tmp[(size_t) c] = nd(rng);
+        ggml_quantize_chunk(GGML_TYPE_Q3_K, tmp.data(), blob.data() + f.up_off + (size_t) r * f.gu_row, 0, 1, n_embd, nullptr);
+    }
+    for (int r = 0; r < n_embd; ++r) {
+        for (int c = 0; c < n_ff; ++c) tmp[(size_t) c] = nd(rng);
+        ggml_quantize_chunk(GGML_TYPE_Q3_K, tmp.data(), blob.data() + f.down_off + (size_t) r * f.d_row, 0, 1, n_ff, nullptr);
+    }
+    int bad = 0;
+    const size_t q8_e = ggml_row_size(GGML_TYPE_Q8_K, n_embd), q8_f = ggml_row_size(GGML_TYPE_Q8_K, n_ff);
+    for (int nt : {1, 2, 6}) {
+        std::vector<uint8_t> a((size_t) nt * q8_e), hq((size_t) nt * q8_f);
+        std::vector<const void*> ap(nt), hp(nt);
+        for (int t = 0; t < nt; ++t) {
+            for (int c = 0; c < n_embd; ++c) tmp[(size_t) c] = nd(rng);
+            tq8->from_float(tmp.data(), a.data() + (size_t) t * q8_e, n_embd);
+            ap[t] = a.data() + (size_t) t * q8_e;
+        }
+        std::vector<std::vector<float>> ff1(nt, std::vector<float>((size_t) n_ff)), ff2 = ff1;
+        std::vector<std::vector<float>> o1(nt, std::vector<float>((size_t) n_embd)), o2 = o1;
+        std::vector<float*> fp1(nt), fp2(nt), op1(nt), op2(nt);
+        for (int t = 0; t < nt; ++t) {
+            fp1[t] = ff1[t].data(); fp2[t] = ff2[t].data();
+            op1[t] = o1[t].data(); op2[t] = o2[t].data();
+        }
+        cpu::native_gu_rows(f, blob.data(), ap.data(), nt, fp1.data(), 0, n_ff);
+        cpu::native_gu_rows_split(f, blob.data(), blob.data() + f.up_off, ap.data(), nt, fp2.data(), 0, n_ff);
+        for (int t = 0; t < nt; ++t) {
+            cpu::native_quant_h(f, ff1[t].data(), hq.data() + (size_t) t * q8_f);
+            hp[t] = hq.data() + (size_t) t * q8_f;
+        }
+        cpu::native_down_rows(f, blob.data(), hp.data(), nt, op1.data(), 0, n_embd);
+        cpu::native_down_rows_at(f, blob.data() + f.down_off, hp.data(), nt, op2.data(), 0, n_embd);
+        const char* q3e = std::getenv("STRATA_Q3K_MT");
+        const int q3_mode = (!cpu512 || !q3e) ? 0 : (q3e[0] == '2' ? 2 : (q3e[0] == '1' ? 1 : 0));
+        const auto* tq3_f = ggml_get_type_traits(GGML_TYPE_Q3_K);
+        std::vector<float> wf((size_t) std::max(n_embd, n_ff)), af((size_t) std::max(n_embd, n_ff));
+        auto deq_q8k = [](const void* src, float* dst, int n) {
+            const uint8_t* p = static_cast<const uint8_t*>(src);
+            for (int b = 0; b < n / 256; ++b) {
+                float d;
+                std::memcpy(&d, p + (size_t) b * 292, 4);
+                const int8_t* qs = reinterpret_cast<const int8_t*>(p + (size_t) b * 292 + 4);
+                for (int k = 0; k < 256; ++k) dst[(size_t) b * 256 + (size_t) k] = d * (float) qs[k];
+            }
+        };
+        for (int t = 0; t < nt; ++t) {
+            if (q3_mode == 2) deq_q8k(ap[t], af.data(), n_embd);
+            for (int r = 0; r < n_ff; ++r) {
+                float g = 0.f, u = 0.f;
+                tq3->vec_dot(n_embd, &g, 0, blob.data() + (size_t) r * f.gu_row, 0, ap[t], 0, 1);
+                tq3->vec_dot(n_embd, &u, 0, blob.data() + f.up_off + (size_t) r * f.gu_row, 0, ap[t], 0, 1);
+                float ref = 0.f;
+                if (post_silu && lim > 0.0f) {
+                    const float sv = std::min(g / (1.f + std::exp(-g)), lim);
+                    const float uv = std::clamp(u, -lim, lim);
+                    ref = sv * uv;
+                } else {
+                    ref = ref_glu(g, u, lim);
+                }
+                if (q3_mode == 2) {
+                    tq3_f->to_float(blob.data() + (size_t) r * f.gu_row, wf.data(), n_embd);
+                    double g64 = 0.0, gn = 0.0;
+                    for (int k = 0; k < n_embd; ++k) { const double p = (double) wf[(size_t) k] * (double) af[(size_t) k]; g64 += p; gn += std::fabs(p); }
+                    tq3_f->to_float(blob.data() + f.up_off + (size_t) r * f.gu_row, wf.data(), n_embd);
+                    double u64 = 0.0, un = 0.0;
+                    for (int k = 0; k < n_embd; ++k) { const double p = (double) wf[(size_t) k] * (double) af[(size_t) k]; u64 += p; un += std::fabs(p); }
+                    const float ref64 = (post_silu && lim > 0.0f)
+                        ? std::min((float) g64 / (1.f + std::exp(-(float) g64)), lim) * std::clamp((float) u64, -lim, lim)
+                        : ref_glu((float) g64, (float) u64, lim);
+                    const double gs = std::max({1.0, std::fabs((double) ref64), gn * std::max(1.0, std::fabs(u64)), un * std::max(1.0, std::fabs(g64))});
+                    const double r1 = std::fabs((double) ff1[t][r] - (double) ref64) / gs;
+                    if (r1 > 2e-6 || std::memcmp(&ff1[t][r], &ff2[t][r], 4) != 0) ++bad;
+                } else if (std::memcmp(&ff1[t][r], &ref, 4) != 0 || std::memcmp(&ff2[t][r], &ref, 4) != 0) {
+                    ++bad;
+                }
+            }
+            if (q3_mode == 2) deq_q8k(hp[t], af.data(), n_ff);
+            for (int r = 0; r < n_embd; ++r) {
+                float ref = 0.f;
+                tq3->vec_dot(n_ff, &ref, 0, blob.data() + f.down_off + (size_t) r * f.d_row, 0, hp[t], 0, 1);
+                if (q3_mode == 2) {
+                    tq3_f->to_float(blob.data() + f.down_off + (size_t) r * f.d_row, wf.data(), n_ff);
+                    double d64 = 0.0, dn = 0.0;
+                    for (int k = 0; k < n_ff; ++k) { const double p = (double) wf[(size_t) k] * (double) af[(size_t) k]; d64 += p; dn += std::fabs(p); }
+                    const double r1 = std::fabs((double) o1[t][r] - d64) / std::max(1.0, dn);
+                    if (r1 > 1e-6 || std::memcmp(&o1[t][r], &o2[t][r], 4) != 0) ++bad;
+                } else if (std::memcmp(&o1[t][r], &ref, 4) != 0 || std::memcmp(&o2[t][r], &ref, 4) != 0) {
+                    ++bad;
+                }
+            }
+        }
+    }
+    const char* q3e = std::getenv("STRATA_Q3K_MT");
+    const int q3_mode = (!cpu512 || !q3e) ? 0 : (q3e[0] == '2' ? 2 : (q3e[0] == '1' ? 1 : 0));
+    std::printf("native Q3_K dispatch (all 5 paths, q3k_mt=%d) %d x %d lim %g post_silu %d: %s\n", q3_mode,
+                n_embd, n_ff, (double) lim, (int) post_silu,
+                bad ? "DIFFERS" : (q3_mode == 2 ? "exact integer dot (FP32 lane-order)" : "bitwise equal"));
+    return bad;
+}
+
 int check_pack_cache(std::mt19937& rng) {
     if (!cpu512) return 0;
     const int n = 2048, rows = 32;
@@ -308,8 +552,34 @@ int check_pack_cache(std::mt19937& rng) {
             const float got = t == 0 ? o3[r] : o4[r];
             if (std::memcmp(&ref, &got, 4) != 0) ++bad;
         }
+    // Also exercise PackCache<Q3KPack> in q3k512_rows (always uses PackCache unconditionally)
+    const auto* tq3 = ggml_get_type_traits_cpu(GGML_TYPE_Q3_K);
+    const size_t q3_row = ggml_row_size(GGML_TYPE_Q3_K, n);
+    std::vector<uint8_t> wq3((size_t) rows * q3_row);
+    for (int r = 0; r < rows; ++r) {
+        for (auto& v : tmp) v = nd(rng);
+        ggml_quantize_chunk(GGML_TYPE_Q3_K, tmp.data(), wq3.data() + (size_t) r * q3_row, 0, 1, n, nullptr);
+    }
+    cpu::native_act_pack_gen_set(504);
+    cpu::q3k512_rows(wq3.data(), q3_row, n, qp, 2, op1, 0, rows);
+    cpu::q3k512_rows(wq3.data(), q3_row, n, qp, 2, op2, 0, rows);
+    for (int r = 0; r < rows; ++r)
+        if (std::memcmp(&o1[r], &o3[r], 4) != 0 || std::memcmp(&o2[r], &o4[r], 4) != 0) ++bad;
+    for (int t = 0; t < 2; ++t) {
+        for (auto& v : tmp) v = nd(rng);
+        tq8->from_float(tmp.data(), aq8.data() + (size_t) t * q8_row, n);
+    }
+    cpu::native_act_pack_gen_set(505);
+    cpu::q3k512_rows(wq3.data(), q3_row, n, qp, 2, op2, 0, rows);
+    for (int t = 0; t < 2; ++t)
+        for (int r = 0; r < rows; ++r) {
+            float ref = 0.f;
+            tq3->vec_dot(n, &ref, 0, wq3.data() + (size_t) r * q3_row, 0, qp[t], 0, 1);
+            const float got = t == 0 ? o3[r] : o4[r];
+            if (std::memcmp(&ref, &got, 4) != 0) ++bad;
+        }
     cpu::native_act_pack_gen_set(0);
-    std::printf("PackCache (mx512_gu_rows + q2k512_rows) reuse + gen invalidation: %s\n", bad ? "FAILED" : "OK");
+    std::printf("PackCache (mx512_gu_rows + q2k512_rows + q3k512_rows) reuse + gen invalidation: %s\n", bad ? "FAILED" : "OK");
     return bad;
 }
 
@@ -345,6 +615,50 @@ void bench(std::mt19937& rng) {
                     nt, rows * row / k / 1e9, 1e9 * k / rows / nt, k5 > 0 ? rows * row / k5 / 1e9 : 0.0,
                     k5 > 0 ? 1e9 * k5 / rows / nt : 0.0, rows * row / g / 1e9, 1e9 * g / rows / nt);
     }
+    if (cpu::cpu_avx512bw_ok()) {
+        const int qn = 5120, qrows = 2304 * 8;   // 8 experts' gate rows (~40.5 MB)
+        const auto* tq3 = ggml_get_type_traits_cpu(GGML_TYPE_Q3_K);
+        const auto* tq8 = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+        const size_t q3_row = ggml_row_size(GGML_TYPE_Q3_K, qn), q8_row = ggml_row_size(GGML_TYPE_Q8_K, qn);
+        std::vector<uint8_t> wq3((size_t) qrows * q3_row);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<float> tmp((size_t) qn);
+        for (int r = 0; r < qrows; ++r) {
+            if (r < 64) {
+                for (auto& v : tmp) v = nd(rng);
+                ggml_quantize_chunk(GGML_TYPE_Q3_K, tmp.data(), wq3.data() + (size_t) r * q3_row, 0, 1, qn, nullptr);
+            } else {
+                std::memcpy(wq3.data() + (size_t) r * q3_row, wq3.data() + (size_t) (r & 63) * q3_row, q3_row);
+            }
+        }
+        std::printf("Q3_K bench (%d x %d, %.1f MB):\n", qrows, qn, qrows * q3_row / 1e6);
+        for (int nt = 1; nt <= 6; ++nt) {
+            std::vector<uint8_t> aq8((size_t) nt * q8_row);
+            std::vector<const void*> ap(nt);
+            std::vector<std::vector<float>> out(nt, std::vector<float>((size_t) qrows));
+            std::vector<float*> op(nt);
+            for (int t = 0; t < nt; ++t) {
+                for (auto& v : tmp) v = nd(rng);
+                tq8->from_float(tmp.data(), aq8.data() + (size_t) t * q8_row, qn);
+                ap[t] = aq8.data() + (size_t) t * q8_row;
+                op[t] = out[t].data();
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            cpu::q3k512_rows(wq3.data(), q3_row, qn, ap.data(), nt, op.data(), 0, qrows);
+            const double k5 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < qrows; ++r)
+                for (int t = 0; t < nt; ++t) {
+                    float s;
+                    tq3->vec_dot(qn, &s, 0, wq3.data() + (size_t) r * q3_row, 0, ap[t], 0, 1);
+                    out[t][r] = s;
+                }
+            const double g = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("  nt %d: q3k512 %.2f GB/s (%5.1f ns/row-tok)   ggml-cpu %.2f GB/s (%5.1f ns)   speedup %.2fx\n",
+                        nt, qrows * q3_row / k5 / 1e9, 1e9 * k5 / qrows / nt, qrows * q3_row / g / 1e9,
+                        1e9 * g / qrows / nt, g / k5);
+        }
+    }
 }
 
 }  // namespace
@@ -372,6 +686,11 @@ int main(int argc, char** argv) {
     bad += check_q2k512(rng, 2560, 63, 0.0f);
     bad += check_q2k512(rng, 2560, 63, 10.0f);
     bad += check_q2k512(rng, 2560, 63, strata::kernels::kSituGlu);
+    bad += check_q3k512(rng, 2560, 63, 0.0f);
+    bad += check_q3k512(rng, 2560, 63, 10.0f);
+    bad += check_q3k512(rng, 2560, 63, strata::kernels::kSituGlu);
+    bad += check_q3k_native(rng, 512, 256, 0.0f, false);
+    bad += check_q3k_native(rng, 512, 256, 7.0f, true);
     bad += check_pack_cache(rng);
     std::printf("mx_avx2_parity: %s\n", bad ? "FAILED" : "all bitwise equal");
     return bad ? 1 : 0;

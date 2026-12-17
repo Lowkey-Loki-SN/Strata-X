@@ -12,8 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHERS = (
-    (ROOT / "launch-dsv4.1-flash-ud-q2kxl.sh", ROOT / "strata-dsv41-ud-q2kxl.json"),
-    (ROOT / "launch-dsv4.1-flash.sh", ROOT / "strata-dsv41-native.json"),
+    (ROOT / "launch-dsv4.1-flash-1214.sh", ROOT / "strata-dsv41-1214-q3q2u.json"),
 )
 
 

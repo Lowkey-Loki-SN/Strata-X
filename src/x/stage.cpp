@@ -115,6 +115,7 @@ Stage::~Stage() {
     if (ev) cudaEventDestroy(ev);
     if (hand) cudaEventDestroy(hand);
     if (swap_ev) cudaEventDestroy(swap_ev);
+    if (dsp_prom_ev) cudaEventDestroy(dsp_prom_ev);
     if (cs) cudaStreamDestroy(cs);
     if (s) cudaStreamDestroy(s);
 }
@@ -382,7 +383,8 @@ bool Stage::alloc(std::string& err) {
         cudaEventCreateWithFlags(&join_ev, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&hand, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&swap_ev, cudaEventDisableTiming) != cudaSuccess)
+        cudaEventCreateWithFlags(&swap_ev, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&dsp_prom_ev, cudaEventDisableTiming) != cudaSuccess)
         return m.fail(err, "streams/events on GPU " + std::to_string(dev));
     const size_t wb = scratch_bytes(m, kTmax, kTmax, cand_rows(), ik_blk_cap());
     uint8_t* w = dalloc<uint8_t>(wb, err);
@@ -461,9 +463,19 @@ void Stage::probe_i32(const char* name, int il, int32_t* d, int64_t n) {
 
 void Stage::mm_t(const DT& w, const void* xq_, float* y_, int T) {
     const int ni = (int) w.n_in(), no = (int) w.n_out();
-    for (int c0 = 0; c0 < T; c0 += kTmax)
-        kn::native_mmvq(w.type, w.d, static_cast<const uint8_t*>(xq_) + (size_t) c0 * q8(ni), y_ + (size_t) c0 * no, ni,
-                        no, std::min(kTmax, T - c0), s);
+    static const bool q8_mma = [] {
+        const char* e = std::getenv("STRATA_X_Q8_MMA");
+        return e && e[0] == '1';
+    }();
+    for (int c0 = 0; c0 < T; c0 += kTmax) {
+        const int nc = std::min(kTmax, T - c0);
+        const uint8_t* xc = static_cast<const uint8_t*>(xq_) + (size_t) c0 * q8(ni);
+        float* yc = y_ + (size_t) c0 * no;
+        if (q8_mma && w.type == GGML_TYPE_Q8_0 && nc >= 4 && (ni & 255) == 0 &&
+            q8_mma_w(w.d, xc, yc, ni, no, nc, s))
+            continue;
+        kn::native_mmvq(w.type, w.d, xc, yc, ni, no, nc, s);
+    }
 }
 
 void Stage::quant(const float* x, void* xq_, int n, int ncols) {
@@ -618,12 +630,14 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
                 uint16_t* xp = reinterpret_cast<uint16_t*>(sc);
                 uint16_t* wb = reinterpret_cast<uint16_t*>(sc + xb_tile);
                 bool ok = cublasSetStream(hb, s) == CUBLAS_STATUS_SUCCESS;
-                for (int t0 = 0; ok && t0 < T; t0 += Tb) {
-                    const int nt = std::min(Tb, T - t0);
-                    split_bf16_planes(x + (size_t) t0 * n_in, xp, (size_t) nt * n_in, tc_planes, s);
-                    for (int r0 = 0; ok && r0 < n_out; r0 += R) {
-                        const int nr = std::min(R, n_out - r0);
-                        fp8_bf16(wq + (size_t) r0 * n_in, ws + (size_t) r0 * (n_in / 32), wb, (size_t) nr * n_in, s);
+                // Row-tile outer: widen each huge FP8 weight tile once instead of ceil(T/Tb) times.
+                for (int r0 = 0; ok && r0 < n_out; r0 += R) {
+                    const int nr = std::min(R, n_out - r0);
+                    fp8_bf16(wq + (size_t) r0 * n_in, ws + (size_t) r0 * (n_in / 32), wb, (size_t) nr * n_in, s);
+                    for (int t0 = 0; ok && t0 < T; t0 += Tb) {
+                        const int nt = std::min(Tb, T - t0);
+                        if (r0 == 0 || T > Tb)
+                            split_bf16_planes(x + (size_t) t0 * n_in, xp, (size_t) nt * n_in, tc_planes, s);
                         for (int p = tc_planes - 1; ok && p >= 0; --p)
                             ok = cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, nr, nt, n_in, &one, wb, CUDA_R_16BF, n_in,
                                               xp + (size_t) p * nt * n_in, CUDA_R_16BF, n_in, p == tc_planes - 1 ? &zero : &one,
@@ -874,7 +888,7 @@ void Stage::mhc_half(int il, int T, const float* Rr, float* cur_r, float* coef_r
         return;
     }
     static const bool mix_side_w = [] { return ssd_policy::ssd_env_flag("SPEC_OPT", false); }();
-    if (mix_side && hp.v41 && fn.type == 0 && hc_split && hc_part && (T == 1 || (mix_side_w && T <= kTmax)) && n <= 5 * 1024 && !m.rec && il < hp.n_layer &&
+    if (mix_side && hp.v41 && fn.type == 0 && hc_split && hc_part && (T == 1 || (mix_side_w && T <= kTmax)) && n <= 5 * 1024 && !m.rec &&
         cpre_b && cpre == win.cpre && s3) {
         const int half = 2 * il + (attn ? 0 : 1);
         const size_t off = (size_t) (coef_r - coef);
@@ -884,12 +898,10 @@ void Stage::mhc_half(int il, int T, const float* Rr, float* cur_r, float* coef_r
         cudaStreamWaitEvent(s3, mix_fork, 0);
         rms_norm(Rr, nullptr, flat, T, 4 * n, rms_eps(), s3);
         gemv_f32_split(fn.f(), flat, mixes, hc_part, 4 * n, 24, T, s3);
-        mhc_coef_w(mixes, sc.f(), bs.f(), coef_r, hp.hc_eps, (int) hp.sinkhorn_iters, T, s3);
-        cudaMemcpyAsync(cp_out, coef_r, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, s3);
+        mhc_coef_w(mixes, sc.f(), bs.f(), coef_r, hp.hc_eps, (int) hp.sinkhorn_iters, T, s3, cp_out);
         cudaEventRecord(mix_join, s3);
         mix_wait = true;
-        mhc_pre_w(Rr, cp_in, cur_r, n, T, s);
-        rms_norm(cur_r, norm.f(), cur_r, T, n, rms_eps(), s);
+        mhc_pre_rms_norm_w(Rr, cp_in, cur_r, norm.f(), n, rms_eps(), T, s);
         return;
     }
     if (!flat_valid) {
@@ -1181,10 +1193,17 @@ void Stage::swiglu_ffn(int il, int T, const DT& gate, const DT& up, const DT& do
         mmq_dense_q(gate, fg, T);
     } else {
         if (keep_xq || dt_needs_q(up) || dt_needs_q(gate)) quant(in, xq, (int) hp.n_embd, T);
-        const bool fp8_pair = hp.arch == Arch::ernie && ernie_fuse_on() && T == 1 && gate.type == kDtFP8 && up.type == kDtFP8 &&
+        static const bool v41_pair = [] {
+            const char* e = std::getenv("STRATA_DSV41_PRELOAD");
+            return e && e[0] == '1';
+        }();
+        const bool fp8_pair = ((hp.arch == Arch::ernie && ernie_fuse_on()) || (hp.arch == Arch::dsv4 && hp.v41 && v41_pair)) &&
+                              T == 1 && gate.type == kDtFP8 && up.type == kDtFP8 &&
                               gemv_pair_w(gate.d, static_cast<const uint8_t*>(gate.s), true, fg, nf,
                                           up.d, static_cast<const uint8_t*>(up.s), true, fu, nf, in, (int) hp.n_embd, T, s);
-        if (!fp8_pair && !(hp.arch == Arch::bailingmoe3 && T >= 2 && T <= kTmax && gate.type == 8 && up.type == 8 &&
+        const bool q8_pair_ok = (hp.arch == Arch::bailingmoe3 && T >= 2 && T <= kTmax) ||
+                                (hp.arch == Arch::dsv4 && hp.v41 && v41_pair && T >= 2 && T <= 3);
+        if (!fp8_pair && !(q8_pair_ok && gate.type == 8 && up.type == 8 &&
                            kn::native_mmvq_pair(8, gate.d, up.d, xq, fg, fu, (int) hp.n_embd, nf, T, s))) {
             pj(up, in, xq, fu, T);
             pj(gate, in, xq, fg, T);
@@ -1474,7 +1493,7 @@ void Stage::head(int T, bool last_only) {
 void Stage::lm_head_draft(const float* hx, float* out_logits, int T) {
     const int n = (int) hp.n_embd, V = (int) hp.n_vocab;
     if (m.draft_q4_on) {
-        if (m.head_lo > 0) {
+        if (m.draft_q4_lo.d && m.head_lo > 0) {
             const int V0 = (int) m.head_lo, V1 = V - V0;
             Stage& g0 = *m.stages[0];
             store_mapped(hx, m.hs_x_d, (size_t) T * n, s);

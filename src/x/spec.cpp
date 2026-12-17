@@ -586,6 +586,16 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
             }
             while (a < T - 1 && y[a] == win[a + 1]) ++a;
         }
+        // Overlap async DSpark inject of accepted rows (GPU 1) behind CPU finish_spec_window / maintain_cache / swap_round.
+        bool dsp_injected = false;
+        double inj_ms = 0.0;
+        if (use_mtp && dsp) {
+            const auto td_inj = clk::now();
+            if (!lg.dspark_inject(a + 1, pos, err, true)) return false;
+            inj_ms = ms_since(td_inj);
+            r.draft_ms += inj_ms;
+            dsp_injected = true;
+        }
         int draft_only_ssd = -1;
         if (miss_budget && want_filter_ssd && !spec_ssd_new.empty()) {
             const ssd_policy::SpecAcceptedKeys row0_keys = ssd_policy::spec_accepted_keys(spec_picks, 1);
@@ -609,7 +619,7 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
                               (drive_slow || (dsv41::DriveGuard::get() && dsv41::DriveGuard::get()->engaged()));
         if ((dfl || dfy || ik_dsp || dsp_v41_opt || (dsp && dsp->ernie) || (miss_budget && dsp)) && use_mtp) {   // DFlash/DFly2/Inkling 2 DSpark/V4.1 & ERNIE DSpark window policy
             if (!slow_now) {
-                const double raw_vms = ms_since(tv);
+                const double raw_vms = std::max(0.0, ms_since(tv) - inj_ms);
                 const double ssd_wait_ms = std::max(0.0, ssd_st.ms_ssd_wait - ssd0);
                 double vms = raw_vms;
                 if (spec_opt || miss_budget) vms = std::max(5.0, raw_vms - ssd_wait_ms);
@@ -679,12 +689,28 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
         }
         for (int j = 0; j < kept; ++j) live.push_back(win[j]);
         if (use_mtp) {
-            const auto td = clk::now();
-            int32_t nt[kTmax];                                             // the token after each kept row = what was emitted
-            for (int j = 0; j < kept; ++j) nt[j] = emitted[j];
-            if (!lg.mtp_catchup(kept, nt, lg.mtp_hsrc(), pos, d_tok[0], d_prob[0], err)) return false;
-            have_draft = true;
-            r.draft_ms += ms_since(td);
+            if (dsp_injected) {
+                if (!stopped) {
+                    const auto td = clk::now();
+                    static const int rows_env = std::getenv("STRATA_DSV41_DSPARK_ROWS") ? std::atoi(std::getenv("STRATA_DSV41_DSPARK_ROWS")) : 0;
+                    int nd_dsp = (int) dsp->block;
+                    if (rows_env > 0) nd_dsp = std::min(nd_dsp, rows_env);
+                    else if (rows_env < 0 && spec_cap > 1)
+                        nd_dsp = std::min(nd_dsp, (req_cap > 1 ? std::min(req_cap, spec_cap) : spec_cap) - 1);
+                    if (!lg.dspark_draft(emitted[kept - 1], pos + kept, nd_dsp, err)) return false;
+                    d_tok[0] = lg.dsp_n > 0 ? lg.dsp_tok[0] : 0;
+                    d_prob[0] = lg.dsp_n > 0 ? lg.dsp_prob[0] : 0.0f;
+                    have_draft = true;
+                    r.draft_ms += ms_since(td);
+                }
+            } else {
+                const auto td = clk::now();
+                int32_t nt[kTmax];                                             // the token after each kept row = what was emitted
+                for (int j = 0; j < kept; ++j) nt[j] = emitted[j];
+                if (!lg.mtp_catchup(kept, nt, lg.mtp_hsrc(), pos, d_tok[0], d_prob[0], err)) return false;
+                have_draft = true;
+                r.draft_ms += ms_since(td);
+            }
         }
         if (lk_on && !stopped && r.windows > 1 && !slow_now) {
             if (chain_k > 0) policy->observe_chain(T_mtp, chain_k, a, chain_match, ms_since(t_round));
@@ -721,8 +747,19 @@ void Engine::Impl::warm_decode() {
     go(1, false);
     // the verify windows the loop runs: with snapshots on GLM-5.3 / Inkling 2 / BailingMoE3 (run_window's keep), without on MiMo and DeepSeek-V4
     const bool keep_w = hp.arch == Arch::glm5 || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3;
-    if (mtp_on && (dsp || dfl || dfy || ik_dsp)) {   // DSpark, DFlash, DFly2: the trunk's verify windows (the drafter runs eagerly)
-        for (int T = 2; T <= snap_T; ++T) go(T, keep_w);
+    if (mtp_on && (dsp || dfl || dfy || ik_dsp)) {   // DSpark, DFlash, DFly2: the trunk's verify windows (+ T=7,8 for lookup chain)
+        const int max_warm_T = (dsp && lookup_S > 0) ? kTmax : snap_T;
+        for (int T = 2; T <= max_warm_T; ++T) go(T, keep_w);
+        if (dsp && (dsp->v41 || dsp->ernie)) {
+            Stage& lg = last_stage();
+            const int nd = std::min((int) dsp->block, kTmax);
+            for (int rows = 1; rows <= std::min(nd + 1, kTmax); ++rows)
+                for (int rep = 0; rep < 2; ++rep) {
+                    if (!lg.dspark_inject(rows, 0, err, true)) err.clear();
+                }
+            for (int rep = 0; rep < 2; ++rep)
+                if (!lg.dspark_draft(1, 1, nd, err)) err.clear();
+        }
     } else if (mtp_on) {
         for (int T = 2; T <= snap_T; ++T) go(T, keep_w);
         Stage& lg = last_stage();

@@ -1156,6 +1156,8 @@ bool Engine::Impl::forward_graph(const int32_t* toks, int T, int64_t pos0, bool 
     if (heg && !hy4_eg_window(toks, pos0, T, err)) return false;   // Hy4-flash's Engram: the rows, queued before the launches
     Stage* prev = nullptr;
     const int key = T * 2 + (keep ? 1 : 0);
+    // Queue every stage's CUDA graph up front (with cross-GPU handoff events) before entering stage 0's service_moe loop:
+    // GPU 1's graph is already waiting in hardware on GPU 0's handoff event with zero host launch latency gap.
     for (auto& gp : stages) {
         Stage& g = *gp;
         if (prev) {   // the next GPU's graph starts once the previous one has written its residuals (mapped memory)
@@ -1167,24 +1169,36 @@ bool Engine::Impl::forward_graph(const int32_t* toks, int T, int64_t pos0, bool 
         set_dev(g.dev);
         if (auto it = g.gx_hit_ok.find(key); it != g.gx_hit_ok.end()) g.hit_ok = it->second;
         if (auto it = g.gx_strong_pub_ok.find(key); it != g.gx_strong_pub_ok.end()) g.strong_pub_ok = it->second;
-        if (cudaGraphLaunch(g.gx[key], g.s) != cudaSuccess) return fail(err, "graph launch failed on GPU " + std::to_string(g.dev));
+        if (cudaGraphLaunch(g.gx[key], g.s) != cudaSuccess) {
+            for (auto& x : stages) x->release_gpu_waits();
+            return fail(err, "graph launch failed on GPU " + std::to_string(g.dev));
+        }
         // moex (§76, eg_ring): the graph's wait for the engram rows is in the layer before the first engram layer - released by
-        // the fetch's thread as it ends (or here, if it has ended), not by this thread after that layer's CPU experts
+        // the fetch's thread as Phase 1 ends (or here, if it has ended), not by this thread after that layer's CPU experts
         if (eg_ring && eg && &g == stages[0].get()) eg_help_arm(g);
+        prev = &g;
+    }
+    for (auto& gp : stages) {
+        Stage& g = *gp;
         for (int64_t il = g.lb; il < g.le; ++il) {
-            if (eg_late && eg && il == eg_late_layer) {   // moex (§42): the graph waits here for the rows (layer_graph_body)
-                if (!eg_help_wait(err)) {
+            if (eg_late && eg && il == eg_late_layer) {   // moex (§42): Phase 1 (first engram layer's rows)
+                if (!eg_help_wait_phase1(err)) {
                     for (auto& x : stages) x->release_gpu_waits();
                     return false;
                 }
                 if (!eg_ring) *g.db_egf = ++g.host_egf;
+            }
+            if (eg_late && eg && eg_late_layer2 >= 0 && il == eg_late_layer2) {   // Phase 2 (remaining engram layers) before GPU reaches them
+                if (!eg_help_wait(err)) {
+                    for (auto& x : stages) x->release_gpu_waits();
+                    return false;
+                }
             }
             if (hp.is_moe(il) && !g.service_moe((int) il, T, err)) {
                 for (auto& x : stages) x->release_gpu_waits();
                 return false;
             }
         }
-        prev = &g;
     }
     Stage& lastg = last_stage();
     set_dev(lastg.dev);
@@ -1370,8 +1384,11 @@ bool Engine::Impl::spec_pipe_verify(const SamplingParams& sp, const int32_t* win
         if (eg_ring && eg) eg_help_arm(g0);
         for (int64_t il = g0.lb; il < g0.le; ++il) {
             if (eg_late && eg && il == eg_late_layer) {
-                if (!eg_help_wait(e0)) return false;
+                if (!eg_help_wait_phase1(e0)) return false;
                 if (!eg_ring) *g0.db_egf = ++g0.host_egf;
+            }
+            if (eg_late && eg && eg_late_layer2 >= 0 && il == eg_late_layer2) {
+                if (!eg_help_wait(e0)) return false;
             }
             if (hp.is_moe(il) &&
                 !g0.service_moe((int) il, Ts, e0, nullptr, (il == g0_last_moe) ? wait_rel : nullptr, abort_w))

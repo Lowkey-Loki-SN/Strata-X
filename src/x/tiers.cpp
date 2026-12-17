@@ -1925,24 +1925,71 @@ void Engine::Impl::swap_round() {
         int32_t slot;
     };
     std::vector<Cand> plan;
-    for (int64_t il = hp.n_dense; il < n_xl; ++il) {
-        if (stage_of(il).n_slots == 0 || L[(size_t) il].fmt.bytes > slot_bytes) continue;
-        if (il >= hp.n_layer && nx_count > 0) continue;   // the drafter's experts are pinned in their region
-        std::vector<std::pair<float, int>> cands, victims;   // (usage, expert)
-        for (int e = 0; e < (int) E; ++e) {
-            const size_t key = (size_t) (il * E + e);
-            if (resident[key] >= 0) {
-                if (!slot_pinned[(size_t) resident[key]] && !slot_pending[(size_t) resident[key]]) victims.push_back({heat[key], e});
-            } else if (heat[key] >= 2.0f && !key_pending[key]) {
-                cands.push_back({heat[key], e});
+    static const bool cross_layer = ssd_policy::ssd_env_flag("CROSS_LAYER_SWAP", false);
+    if (!cross_layer) {
+        for (int64_t il = hp.n_dense; il < n_xl; ++il) {
+            if (stage_of(il).n_slots == 0 || L[(size_t) il].fmt.bytes > slot_bytes) continue;
+            if (il >= hp.n_layer && nx_count > 0) continue;   // the drafter's experts are pinned in their region
+            std::vector<std::pair<float, int>> cands, victims;   // (usage, expert)
+            for (int e = 0; e < (int) E; ++e) {
+                const size_t key = (size_t) (il * E + e);
+                if (resident[key] >= 0) {
+                    if (!slot_pinned[(size_t) resident[key]] && !slot_pending[(size_t) resident[key]]) victims.push_back({heat[key], e});
+                } else if (heat[key] >= 2.0f && !key_pending[key]) {
+                    cands.push_back({heat[key], e});
+                }
+            }
+            std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            std::sort(victims.begin(), victims.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (size_t i = 0; i < cands.size() && i < victims.size(); ++i) {
+                if (cands[i].first < victims[i].first + 1.5f) break;   // the i-th hottest against the i-th coldest
+                plan.push_back({cands[i].first - victims[i].first, (int) il, cands[i].second,
+                                resident[(size_t) (il * E + victims[i].second)]});
             }
         }
-        std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        std::sort(victims.begin(), victims.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        for (size_t i = 0; i < cands.size() && i < victims.size(); ++i) {
-            if (cands[i].first < victims[i].first + 1.5f) break;   // the i-th hottest against the i-th coldest
-            plan.push_back({cands[i].first - victims[i].first, (int) il, cands[i].second,
-                            resident[(size_t) (il * E + victims[i].second)]});
+    } else {
+        // Opt-in STRATA_DSV41_CROSS_LAYER_SWAP=1: pair hottest non-resident experts against coldest resident victims
+        // across all layers sharing the same GPU stage and record byte size (zero quality impact; dynamic per-layer VRAM share).
+        struct GroupKey {
+            int di;
+            uint64_t bytes;
+            bool operator<(const GroupKey& o) const { return di != o.di ? di < o.di : bytes < o.bytes; }
+        };
+        struct Entry {
+            float h;
+            int il, e;
+            int32_t slot;
+        };
+        std::map<GroupKey, std::vector<Entry>> gcands, gvictims;
+        for (int64_t il = hp.n_dense; il < n_xl; ++il) {
+            const Stage& g = stage_of(il);
+            const uint64_t fbytes = L[(size_t) il].fmt.bytes;
+            if (g.n_slots == 0 || fbytes > slot_bytes) continue;
+            if (il >= hp.n_layer && nx_count > 0) continue;   // the drafter's experts are pinned in their region
+            const GroupKey gk{g.di, fbytes};
+            auto& cands = gcands[gk];
+            auto& victims = gvictims[gk];
+            for (int e = 0; e < (int) E; ++e) {
+                const size_t key = (size_t) (il * E + e);
+                const int32_t sl = resident[key];
+                if (sl >= 0) {
+                    if (!slot_pinned[(size_t) sl] && !slot_pending[(size_t) sl] && slot_dev[(size_t) sl] == g.di &&
+                        slot_cap(sl) >= fbytes)
+                        victims.push_back({heat[key], (int) il, e, sl});
+                } else if (heat[key] >= 2.0f && !key_pending[key]) {
+                    cands.push_back({heat[key], (int) il, e, -1});
+                }
+            }
+        }
+        for (auto& [gk, cands] : gcands) {
+            auto& victims = gvictims[gk];
+            if (cands.empty() || victims.empty()) continue;
+            std::sort(cands.begin(), cands.end(), [](const Entry& a, const Entry& b) { return a.h > b.h; });
+            std::sort(victims.begin(), victims.end(), [](const Entry& a, const Entry& b) { return a.h < b.h; });
+            for (size_t i = 0; i < cands.size() && i < victims.size(); ++i) {
+                if (cands[i].h < victims[i].h + 1.5f) break;
+                plan.push_back({cands[i].h - victims[i].h, cands[i].il, cands[i].e, victims[i].slot});
+            }
         }
     }
     const int budget = opt.adapt_swaps > 0 ? opt.adapt_swaps
@@ -1991,6 +2038,7 @@ void Engine::Impl::swap_round() {
         ps.ret = s_in.pinned && arena && ram_off[(size_t) key_in] >= 0 ? ram_off[(size_t) key_in] : -1;
         ps.ret_cap = ps.ret >= 0 ? ram_cap[(size_t) key_in] : 0;
         set_dev(g.dev);
+        const uint64_t vbytes = vkey >= 0 ? L[(size_t) (vkey / E)].fmt.bytes : L[(size_t) c.il].fmt.bytes;
         if (vkey >= 0 && ram_off[(size_t) vkey] < 0 && cslot >= 0 && swap_cache() && on_ssd(vkey)) {
             // moex (DSV41_PLAN §44): the incoming record from its cache slot - the victim into a cache slot of its own (phase 0,
             // while it stays resident; published when its copy lands), not an exchange blob nothing would hand back
@@ -2004,7 +2052,7 @@ void Engine::Impl::swap_round() {
                     cudaStreamWaitEvent(g.cs, g.swap_ev, 0);
                     ordered[(size_t) g.di] = 1;
                 }
-                cudaMemcpyAsync(rio->cs[(size_t) vs].p, slot_ptr(c.slot), L[(size_t) c.il].fmt.bytes, cudaMemcpyDeviceToHost, g.cs);
+                cudaMemcpyAsync(rio->cs[(size_t) vs].p, slot_ptr(c.slot), vbytes, cudaMemcpyDeviceToHost, g.cs);
                 cudaEventCreateWithFlags(&ps.ev, cudaEventDisableTiming);
                 cudaEventRecord(ps.ev, g.cs);
                 slot_pending[(size_t) c.slot] = 1;
@@ -2021,7 +2069,7 @@ void Engine::Impl::swap_round() {
             // RAM copy.  Under STRATA_X_RECYCLE=1 (moex, PORT_AUDIT_ALL §6): such a swap first claims a blob a swap in flight
             // owes (it waits for a later round), the fallback's double gives its blob back at the next round's sweep, and a
             // victim of an expert read from the file takes a blob only from the pool's surplus - else its place in the file
-            const uint64_t need = L[(size_t) c.il].fmt.bytes;
+            const uint64_t need = vbytes;
             size_t best = xpool.size(), fit = 0;   // the smallest free blob that holds the victim; how many hold it
             for (size_t i = 0; i < xpool.size(); ++i)
                 if (xpool[i].second >= need) {
@@ -2058,7 +2106,7 @@ void Engine::Impl::swap_round() {
                     cudaStreamWaitEvent(g.cs, g.swap_ev, 0);
                     ordered[(size_t) g.di] = 1;
                 }
-                cudaMemcpyAsync(arena->data() + ps.xb, slot_ptr(c.slot), L[(size_t) c.il].fmt.bytes, cudaMemcpyDeviceToHost, g.cs);
+                cudaMemcpyAsync(arena->data() + ps.xb, slot_ptr(c.slot), vbytes, cudaMemcpyDeviceToHost, g.cs);
                 cudaEventCreateWithFlags(&ps.ev, cudaEventDisableTiming);
                 cudaEventRecord(ps.ev, g.cs);
                 slot_pending[(size_t) c.slot] = 1;

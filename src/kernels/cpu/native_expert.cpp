@@ -245,6 +245,26 @@ bool iq_one_token(int type) {
 }
 
 namespace {
+bool q2k_mt_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q2K_MT");
+        return cpu_avx512bw_ok() && v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+// 0 = ggml-cpu default; 1 = bit-exact AVX-512BW Q3_K; 2 = exact integer block dot via BlockQ8K::bsums (320 B/blk).
+int q3k_mt_mode() noexcept {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_Q3K_MT");
+        if (!cpu_avx512bw_ok() || v == nullptr) return 0;
+        if (v[0] == '2') return 2;
+        if (v[0] == '1') return 1;
+        return 0;
+    }();
+    return mode;
+}
+
 /// Matrix-vector rows for an arbitrary single weight tensor (used for mixed gate/up types or post-SiLU clamped SwiGLU).
 void native_dot_rows(int type, const uint8_t* w, size_t row_bytes, int n_cols, const void* const* act, int nt,
                      float* const* out, int r0, int r1) {
@@ -252,12 +272,14 @@ void native_dot_rows(int type, const uint8_t* w, size_t row_bytes, int n_cols, c
     static const char* mt_env = std::getenv("STRATA_IQ_MT_MIN");
     static const int mt_min_all = mt_env ? std::atoi(mt_env) : 2;
     const int mt_min = mt_env == nullptr && iq_one_token(type) ? 1 : mt_min_all;
-    static const bool q2k_mt = [] {
-        const char* v = std::getenv("STRATA_Q2K_MT");
-        return cpu_avx512bw_ok() && v != nullptr && v[0] == '1';
-    }();
-    if (q2k_mt && type == 10) {
+    if (q2k_mt_enabled() && type == 10 && n_cols > 0 && n_cols % 256 == 0) {
         q2k512_rows(w, row_bytes, n_cols, act, nt, out, r0, r1);
+        return;
+    }
+    const int q3m = q3k_mt_mode();
+    if (q3m > 0 && type == 11 && n_cols > 0 && n_cols % 256 == 0) {
+        if (q3m == 2) q3k512_rows_bsums(w, row_bytes, n_cols, act, nt, out, r0, r1);
+        else q3k512_rows(w, row_bytes, n_cols, act, nt, out, r0, r1);
         return;
     }
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
@@ -380,12 +402,15 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr;
     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
     // Opt-in AVX-512BW multi-token Q2_K (type 10, bit-exact against ggml_vec_dot_q2_K_q8_K for any nt >= 1)
-    static const bool q2k_mt = [] {
-        const char* v = std::getenv("STRATA_Q2K_MT");
-        return cpu_avx512bw_ok() && v != nullptr && v[0] == '1';
-    }();
-    if (q2k_mt && f.gu_type == 10) {
+    if (q2k_mt_enabled() && f.gu_type == 10 && f.n_embd > 0 && f.n_embd % 256 == 0) {
         q2k512_gu_rows(blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, f.swiglu_limit);
+        return;
+    }
+    // Opt-in AVX-512BW multi-token Q3_K (type 11: 1 = bit-exact, 2 = exact integer block dot via bsums)
+    const int q3m = q3k_mt_mode();
+    if (q3m > 0 && f.gu_type == 11 && f.n_embd > 0 && f.n_embd % 256 == 0) {
+        if (q3m == 2) q3k512_gu_rows_bsums(blob, blob + f.up_off, f.gu_row, (int) f.n_embd, act, nt, ff, r0, r1, f.swiglu_limit);
+        else q3k512_gu_rows(blob, blob + f.up_off, f.gu_row, (int) f.n_embd, act, nt, ff, r0, r1, f.swiglu_limit);
         return;
     }
     // Unsloth UD-Q4_K_XL's Q4_K gate/up: the multi-token kernel is bit-exact against ggml's per-token dot (any group
@@ -448,12 +473,15 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     static const int mt_min_all = mt_env ? std::atoi(mt_env) : 2;
     const int mt_min = mt_env == nullptr && iq_one_token(f.d_type) ? 1 : mt_min_all;   // moex: as the gate/up rows'
     // Opt-in AVX-512BW multi-token Q2_K (type 10, bit-exact against ggml_vec_dot_q2_K_q8_K for any nt >= 1)
-    static const bool q2k_mt = [] {
-        const char* v = std::getenv("STRATA_Q2K_MT");
-        return cpu_avx512bw_ok() && v != nullptr && v[0] == '1';
-    }();
-    if (q2k_mt && f.d_type == 10) {
+    if (q2k_mt_enabled() && f.d_type == 10 && f.n_ff > 0 && f.n_ff % 256 == 0) {
         q2k512_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
+    // Opt-in AVX-512BW multi-token Q3_K (type 11: 1 = bit-exact, 2 = exact integer block dot via bsums)
+    const int q3m = q3k_mt_mode();
+    if (q3m > 0 && f.d_type == 11 && f.n_ff > 0 && f.n_ff % 256 == 0) {
+        if (q3m == 2) q3k512_rows_bsums(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        else q3k512_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
@@ -509,6 +537,16 @@ void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate, const uint8_t
         native_gu_rows_separate(f, gate, up, act, nt, ff, r0, r1);
         return;
     }
+    if (q2k_mt_enabled() && f.gu_type == 10 && f.n_embd > 0 && f.n_embd % 256 == 0) {
+        native_gu_rows_separate(f, gate, up, act, nt, ff, r0, r1);
+        return;
+    }
+    const int q3m = q3k_mt_mode();
+    if (q3m > 0 && f.gu_type == 11 && f.n_embd > 0 && f.n_embd % 256 == 0) {
+        if (q3m == 2) q3k512_gu_rows_bsums(gate, up, f.gu_row, (int) f.n_embd, act, nt, ff, r0, r1, f.swiglu_limit);
+        else q3k512_gu_rows(gate, up, f.gu_row, (int) f.n_embd, act, nt, ff, r0, r1, f.swiglu_limit);
+        return;
+    }
     if (mx256_on(f.gu_type, nt)) {   // moex: MXFP4 in place in a mapping too (bit-exact)
         mx_gu_rows(f, gate, up, act, nt, ff, r0, r1);
         return;
@@ -537,6 +575,16 @@ void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate, const uint8_t
 
 void native_down_rows_at(const NativeFmt& f, const uint8_t* down, const void* const* hq, int nt, float* const* out,
                          int r0, int r1) {
+    if (q2k_mt_enabled() && f.d_type == 10 && f.n_ff > 0 && f.n_ff % 256 == 0) {
+        q2k512_rows(down, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
+    const int q3m = q3k_mt_mode();
+    if (q3m > 0 && f.d_type == 11 && f.n_ff > 0 && f.n_ff % 256 == 0) {
+        if (q3m == 2) q3k512_rows_bsums(down, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        else q3k512_rows(down, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
     if (mx256_on(f.d_type, nt)) {   // moex: MXFP4 in place in a mapping too (bit-exact)
         mx_rows(down, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;

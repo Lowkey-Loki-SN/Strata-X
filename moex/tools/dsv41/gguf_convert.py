@@ -552,9 +552,9 @@ def patch_writer() -> None:
 
 # ---------------------------------------------------------------------------------------------------------------
 
-def stage_model_dir(rel: Release, out: Path) -> Path:
+def stage_model_dir(rel: Release, out: Path, model_dir_name: str = MODEL_DIR_NAME) -> Path:
     """config + tokenizer + the dense safetensors, linked into a folder the converter reads as the model."""
-    src = out / ".src" / MODEL_DIR_NAME
+    src = out / ".src" / model_dir_name
     src.mkdir(parents=True, exist_ok=True)
     want = {}
     for f in ("config.json", "tokenizer.json", "tokenizer_config.json"):
@@ -796,6 +796,7 @@ def main() -> None:
     ap.add_argument("--release", type=Path, default=DEF_RELEASE, help="the release on disk (default %(default)s)")
     ap.add_argument("--out", type=Path, default=DEF_OUT, help="output folder (default %(default)s)")
     ap.add_argument("--name", default="DeepSeek-V4.1-Flash-1017-MXFP4", help="file name stem")
+    ap.add_argument("--model-name", default=MODEL_DIR_NAME, help="staged directory / GGUF general.name")
     ap.add_argument("--split-max-size", default="51G", help="largest file of the set (default %(default)s: 7 layers)")
     ap.add_argument("--shards", default="", help="files of the set to write, 1-based (e.g. 1,8 or 2-7,9)")
     ap.add_argument("--plan", action="store_true", help="print the set's plan and write plan.json, nothing else")
@@ -850,7 +851,7 @@ def main() -> None:
         deepseek41.DeepseekV41Model.set_vocab = set_vocab_with_template
     CHECK = RecordCheck(REL)
 
-    src = stage_model_dir(REL, args.out)
+    src = stage_model_dir(REL, args.out, args.model_name)
     sys.argv = ["convert_hf_to_gguf.py", str(src), "--outfile", str(args.out / f"{args.name}.gguf"),
                 "--outtype", "bf16", "--split-max-size", args.split_max_size, "--no-tensor-first-split"]
     convert_hf_to_gguf.main()

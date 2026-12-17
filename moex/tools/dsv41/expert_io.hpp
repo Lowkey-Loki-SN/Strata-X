@@ -152,6 +152,24 @@ public:
         done_cv_.wait(g, [&] { return r->done.load(std::memory_order_acquire); });
     }
 
+    // Block until at least one handle in hs[0..n) completes; returns its index (or n if n == 0).
+    size_t wait_any(const Handle* hs, size_t n) {
+        if (n == 0) return 0;
+        for (size_t i = 0; i < n; ++i)
+            if (!hs[i] || hs[i]->done.load(std::memory_order_acquire)) return i;
+        std::unique_lock<std::mutex> g(done_mu_);
+        size_t hit = n;
+        done_cv_.wait(g, [&] {
+            for (size_t i = 0; i < n; ++i)
+                if (!hs[i] || hs[i]->done.load(std::memory_order_acquire)) {
+                    hit = i;
+                    return true;
+                }
+            return false;
+        });
+        return hit;
+    }
+
     static int open_direct(const std::string& path) {
         const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
         if (fd < 0) throw std::runtime_error("open " + path + ": " + std::strerror(errno));

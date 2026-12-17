@@ -328,7 +328,8 @@ bool Engine::Impl::load_dspark(std::string& err) {
     if (!(lg.dsp_feat = lg.dalloc<float>((size_t) (lg.dsp_rows * nt * n), err)) ||
         !(lg.dsp_tmp = lg.dalloc<float>((size_t) (lg.dsp_rows * n), err)) || !(lg.dsp_g = lg.dalloc<float>((size_t) (lg.dsp_rows * n), err)) ||
         !(lg.dsp_logits = lg.dalloc<float>((size_t) kTmax * V, err)) || !(lg.dsp_bias = lg.dalloc<float>((size_t) V, err)) ||
-        !(lg.dsp_dprev = lg.dalloc<int32_t>((size_t) kTmax + 1, err)) || !(lg.dsp_dprob = lg.dalloc<float>((size_t) kTmax, err)))
+        !(lg.dsp_dprev = lg.dalloc<int32_t>((size_t) kTmax + 1, err)) || !(lg.dsp_dprob = lg.dalloc<float>((size_t) kTmax, err)) ||
+        !(lg.dsp_ap_scratch = lg.dalloc<uint8_t>(argmax_prob_scratch_bytes(1), err)))
         return false;
     reset_dev_cache();
     dsp = std::move(d);
@@ -750,7 +751,8 @@ bool Engine::Impl::load_dspark_ernie(std::string& err) {
         !(lg.dsp_cin = lg.dalloc<float>((size_t) kTmax * (n + rank), err)) ||
         !(lg.dsp_cout = lg.dalloc<float>((size_t) kTmax, err)) ||
         !(lg.dsp_dprev = lg.dalloc<int32_t>((size_t) kTmax + 1, err)) ||
-        !(lg.dsp_dprob = lg.dalloc<float>((size_t) kTmax, err)))
+        !(lg.dsp_dprob = lg.dalloc<float>((size_t) kTmax, err)) ||
+        !(lg.dsp_ap_scratch = lg.dalloc<uint8_t>(argmax_prob_scratch_bytes(1), err)))
         return false;
     {
         auto mk = [&](size_t bytes, void** hp_, void** dp_) {
@@ -817,10 +819,13 @@ bool Stage::dspark_inject(int rows, int64_t pos0, std::string& err, bool use_gra
                     for (int64_t j = 0; j < d.n; ++j) {
                         const Layer& l = L[(size_t) (d.base + j)];
                         pj(l.wkv, dsp_g, xq, dkv, rows);
-                        rms_norm(dkv, l.kv_a_norm.f(), dkv, rows, D, hp.rms_eps, s);
-                        dsv4_rope(dkv, dkv, rows, 1, D, D - (int) hp.n_rot, rp, false, 0, s, gpos);
-                        if (hp.v41) dsv41_fq_fp8(dkv, rows, D, s);
-                        dsv4_raw_store(dkv, l.raw, (int) l.raw_rows, 0, rows, s, gpos);
+                        if (!dsv4_norm_rope(dkv, l.kv_a_norm.f(), rows, 1, D, hp.rms_eps, D - (int) hp.n_rot, rp, 0, s, gpos,
+                                            l.raw, (int) l.raw_rows, hp.v41)) {
+                            rms_norm(dkv, l.kv_a_norm.f(), dkv, rows, D, hp.rms_eps, s);
+                            dsv4_rope(dkv, dkv, rows, 1, D, D - (int) hp.n_rot, rp, false, 0, s, gpos);
+                            if (hp.v41) dsv41_fq_fp8(dkv, rows, D, s);
+                            dsv4_raw_store(dkv, l.raw, (int) l.raw_rows, 0, rows, s, gpos);
+                        }
                     }
                 } catch (const std::exception& e) {
                     why = e.what();
@@ -863,10 +868,13 @@ bool Stage::dspark_inject(int rows, int64_t pos0, std::string& err, bool use_gra
             for (int64_t j = 0; j < d.n; ++j) {
                 const Layer& l = L[(size_t) (d.base + j)];
                 pj(l.wkv, g, xq, dkv, tn);
-                rms_norm(dkv, l.kv_a_norm.f(), dkv, tn, D, hp.rms_eps, s);
-                dsv4_rope(dkv, dkv, tn, 1, D, D - (int) hp.n_rot, rp, false, pos0 + r0, s);
-                if (hp.v41) dsv41_fq_fp8(dkv, tn, D, s);   // DeepSeek-V4.1: main_kv rounded to FP8 (model.py act_quant)
-                dsv4_raw_store(dkv, l.raw, (int) l.raw_rows, pos0 + r0, tn, s);
+                if (!dsv4_norm_rope(dkv, l.kv_a_norm.f(), tn, 1, D, hp.rms_eps, D - (int) hp.n_rot, rp, pos0 + r0, s, nullptr,
+                                    l.raw, (int) l.raw_rows, hp.v41)) {
+                    rms_norm(dkv, l.kv_a_norm.f(), dkv, tn, D, hp.rms_eps, s);
+                    dsv4_rope(dkv, dkv, tn, 1, D, D - (int) hp.n_rot, rp, false, pos0 + r0, s);
+                    if (hp.v41) dsv41_fq_fp8(dkv, tn, D, s);   // DeepSeek-V4.1: main_kv rounded to FP8 (model.py act_quant)
+                    dsv4_raw_store(dkv, l.raw, (int) l.raw_rows, pos0 + r0, tn, s);
+                }
             }
         }
     } catch (const std::exception& e) {
@@ -928,8 +936,9 @@ bool Stage::dspark_vram_promote(std::string& err) {
             changed = true;
         }
         const size_t bytes = L[(size_t) (d.base + best / E)].fmt.bytes;
+        const cudaStream_t cp_s = (cs && dsp_prom_ev) ? cs : s;
         if (cudaMemcpyAsync(v.base + (size_t) slot * d.blob, d.arena->data() + (uint64_t) best * d.blob, bytes, cudaMemcpyHostToDevice,
-                            s) != cudaSuccess) {
+                            cp_s) != cudaSuccess) {
             upload_failed = true;   // (the table below still goes up: the host's and the device's agree on what is resident)
             break;
         }
@@ -939,8 +948,15 @@ bool Stage::dspark_vram_promote(std::string& err) {
         changed = true;
     }
     // (a pageable source of a few KB: cudaMemcpyAsync stages it before it returns, so the host's table may change again)
-    if (changed && cudaMemcpyAsync(v.d_res, v.res.data(), v.res.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess)
-        return m.fail(err, "DSpark: the residency table's upload failed");
+    const cudaStream_t cp_s = (cs && dsp_prom_ev) ? cs : s;
+    if (changed) {
+        if (cudaMemcpyAsync(v.d_res, v.res.data(), v.res.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cp_s) != cudaSuccess)
+            return m.fail(err, "DSpark: the residency table's upload failed");
+        if (cp_s == cs) {
+            cudaEventRecord(dsp_prom_ev, cs);
+            dsp_prom_pending = true;
+        }
+    }
     if (upload_failed) return m.fail(err, "DSpark: an expert's upload to the GPU failed");
     return true;
 }
@@ -977,6 +993,10 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
     }
     if (use_dsp_graph) {
         m.set_dev(dev);
+        if (dsp_prom_pending && dsp_prom_ev) {
+            cudaStreamWaitEvent(s, dsp_prom_ev, 0);
+            dsp_prom_pending = false;
+        }
         if (dsp_mask_cached < T) {
             if (!embd_rows(toks, T, dsp_emb_h, -1)) return m.fail(err, "DSpark: a token out of the vocabulary");
             dsp_mask_cached = T;
@@ -987,8 +1007,10 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
         *(volatile int32_t*) dsp_tok_h = anchor;
         if (cd_on)
             for (int i = 0; i < T; ++i) *(volatile int32_t*) (dsp_cell_h + i) = (int32_t) (pos + i - 1);
+        const bool unsplit_head_in_gx2 = m.draft_q4_on && !m.draft_q4_lo.d;
         const int key2 = T * 2 + (cd_on ? 1 : 0);
         auto emit_markov_ops = [&] {
+            if (unsplit_head_in_gx2) lm_head_draft(h, dsp_logits, T);
             copy_f32(reinterpret_cast<const float*>(dsp_tok_d), reinterpret_cast<float*>(dsp_dprev), 1, s);
             for (int i = 0; i < T; ++i) {
                 float* li = dsp_logits + (size_t) i * V;
@@ -999,7 +1021,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                     strata::kernels::coupled_draft_sample(li, V, nullptr, nullptr, V, cd_params, cd_ring, kCdCap, i,
                                                           dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i, s);
                 else
-                    argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s);
+                    argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s, dsp_ap_scratch);
             }
             if (d.has_conf) {
                 if (d.w1_bf16) dspark_conf_gather_bf16(out, d.w1_bf16, dsp_dprev, dsp_cin, n, (int) d.rank, T, s);
@@ -1079,29 +1101,61 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                             mix_out(il, T, out, R, coef, false, f_ernie ? shared : nullptr, f_next);
                             flat_ok = f_next;
                         } else {
-                            gemv_f32_w(l.gate_inp.f(), cur, router, n, E, T, s);
+                            gemv_dt(l.gate_inp, cur, router, n, E, T);
                             if (!route_publish(il, T, nullptr, nullptr)) {
                                 route(il, T, nullptr);
                                 doorbell_publish(ids, T * k, cur, T * n, dd_ids, dd_x, dd_seq, d_pub_cnt, s);
                             }
                             swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared);   // leaves cur's Q8_1 in xq
+                            static const bool dsp_pre = [] {
+                                const char* e = std::getenv("STRATA_DSV41_PRELOAD");
+                                return e && e[0] == '1';
+                            }();
+                            bool did_dsp_post = false;
                             if (dv_on) {   // (STRATA_DSV41_DSPARK_VRAM_MIB) the resident pairs here, beside the CPU's: a decode layer's hits
                                 const kc::NativeFmt& f = l.fmt;
                                 const int nf = (int) hp.n_ff_exp;
                                 hit_slots(ids, dv.d_res + (size_t) j * E, d_hslot, T * k, s);
-                                kn::native_mmvq_grouped(f.gu_type, dv.base, (size_t) d.blob, 0, f.up_off, d_hslot, xq, k, hit_g, (size_t) nf,
-                                                        hit_u, (size_t) nf, n, nf, T * k, s);
-                                swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
-                                quant(hit_g, hit_xq, T * k * nf, 1);
-                                kn::native_mmvq_grouped(f.d_type, dv.base, (size_t) d.blob, f.down_off, 0, d_hslot, hit_xq, 1, hit_parts,
-                                                        (size_t) n, nullptr, 0, nf, n, T * k, s);
+                                const bool use_coal = T >= 2 && T * k <= 128 && d_cslot && d_ccnt && d_cpairs;
+                                const bool fuse_aq = use_coal && (nf & 31) == 0;
+                                if (use_coal) {
+                                    kn::native_mmvq_coalesce_slots(d_hslot, T * k, d_cslot, d_ccnt, d_cpairs, s);
+                                    kn::native_mmvq_grouped_coalesced(f.gu_type, dv.base, (size_t) d.blob, 0, f.up_off, d_cslot, d_ccnt,
+                                                                      d_cpairs, xq, k, hit_g, (size_t) nf, hit_u, (size_t) nf, n, nf,
+                                                                      T * k, s);
+                                    if (fuse_aq) {
+                                        swiglu_clamp_quant_masked(hit_g, hit_u, hit_xq, d_hslot, T * k, nf, f.swiglu_limit, f.post_silu_clamp, s);
+                                    } else {
+                                        swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
+                                        quant(hit_g, hit_xq, T * k * nf, 1);
+                                    }
+                                    kn::native_mmvq_grouped_coalesced(f.d_type, dv.base, (size_t) d.blob, f.down_off, 0, d_cslot, d_ccnt,
+                                                                      d_cpairs, hit_xq, 1, hit_parts, (size_t) n, nullptr, 0, nf, n,
+                                                                      T * k, s);
+                                } else {
+                                    kn::native_mmvq_grouped(f.gu_type, dv.base, (size_t) d.blob, 0, f.up_off, d_hslot, xq, k, hit_g, (size_t) nf,
+                                                            hit_u, (size_t) nf, n, nf, T * k, s);
+                                    swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
+                                    quant(hit_g, hit_xq, T * k * nf, 1);
+                                    kn::native_mmvq_grouped(f.d_type, dv.base, (size_t) d.blob, f.down_off, 0, d_hslot, hit_xq, 1, hit_parts,
+                                                            (size_t) n, nullptr, 0, nf, n, T * k, s);
+                                }
                                 doorbell_wait(dd_flag, dd_abort, d_wait_cnt, s);
-                                moe_combine_pairs(hit_parts, dd_rows, dd_mask, wts, shared, out, n, k, T, s);
+                                if (dsp_pre && hp.hc == 4 && k <= 16) {
+                                    if (mix_wait) {
+                                        cudaStreamWaitEvent(s, mix_join, 0);
+                                        mix_wait = false;
+                                    }
+                                    combine_pairs_mhc_post(hit_parts, dd_rows, dd_mask, wts, shared, R, coef, n, k, T, s);
+                                    did_dsp_post = true;
+                                } else {
+                                    moe_combine_pairs(hit_parts, dd_rows, dd_mask, wts, shared, out, n, k, T, s);
+                                }
                             } else {
                                 doorbell_wait(dd_flag, dd_abort, d_wait_cnt, s);
                                 moe_combine_w(dd_rows, wts, shared, out, n, k, T, s);
                             }
-                            mix_out(il, T, out, R, coef, false);
+                            if (!did_dsp_post) mix_out(il, T, out, R, coef, false);
                         }
                     }
                     if (d.ernie) {
@@ -1184,7 +1238,9 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                         int e, nt;
                         int t[kc::MAXT], j[kc::MAXT];
                     };
-                    std::vector<Job> jobs_e;
+                    Job jobs_e[128];
+                    int n_jobs = 0;
+                    uint8_t tok_need[kTmax] = {};
                     for (int t = 0; t < T; ++t)
                         for (int q = 0; q < k; ++q) {
                             const int e = db_ids[t * k + q];
@@ -1203,25 +1259,29 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                                 db_mask[t * k + q] = 1;
                                 ++dv.miss_pairs;
                             }
-                            auto it = std::find_if(jobs_e.begin(), jobs_e.end(), [&](const Job& x) { return x.e == e && x.nt < kc::MAXT; });
-                            if (it == jobs_e.end()) {
-                                jobs_e.push_back(Job{e, 0, {}, {}});
-                                it = jobs_e.end() - 1;
+                            tok_need[t] = 1u;
+                            int found = -1;
+                            for (int ji = 0; ji < n_jobs; ++ji)
+                                if (jobs_e[ji].e == e && jobs_e[ji].nt < kc::MAXT) { found = ji; break; }
+                            if (found < 0) {
+                                found = n_jobs++;
+                                jobs_e[found] = Job{e, 0, {}, {}};
                             }
-                            it->t[it->nt] = t;
-                            it->j[it->nt] = q;
-                            it->nt++;
+                            jobs_e[found].t[jobs_e[found].nt] = t;
+                            jobs_e[found].j[jobs_e[found].nt] = q;
+                            jobs_e[found].nt++;
                         }
                     if (dv_on) {
                         ++dv.blocks;
-                        if (jobs_e.empty()) ++dv.blocks_gpu;
+                        if (n_jobs == 0) ++dv.blocks_gpu;
                     }
-                    if (!jobs_e.empty())
+                    if (n_jobs > 0)
                         for (int t = 0; t < T; ++t)
-                            kc::native_quant_act(l.fmt, db_x + (size_t) t * nx, m.act_q.data() + (size_t) t * kc::kNativeActBytes);
+                            if (tok_need[t])
+                                kc::native_quant_act(l.fmt, db_x + (size_t) t * nx, m.act_q.data() + (size_t) t * kc::kNativeActBytes);
                     const uint8_t* gbase = d.arena->data() + (uint64_t) (j * E) * d.blob;
-                    std::vector<kc::ExpertJobMulti> jobs(jobs_e.size());
-                    for (size_t i = 0; i < jobs_e.size(); ++i) {
+                    kc::ExpertJobMulti jobs[128];
+                    for (int i = 0; i < n_jobs; ++i) {
                         kc::ExpertJobMulti& jb = jobs[i];
                         jb.blob = gbase + (uint64_t) jobs_e[i].e * d.blob;
                         jb.up = nullptr;
@@ -1233,21 +1293,23 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                         }
                     }
                     const auto t1 = clk::now();
-                    if (!jobs.empty()) {   // (a block whose pairs are all the GPU's has none)
+                    if (n_jobs > 0) {   // (a block whose pairs are all the GPU's has none)
                         std::lock_guard<std::mutex> lk(m.pool_mu);
-                        m.pool->run_split_multi_native(l.fmt, jobs.data(), (int) jobs.size());
+                        m.pool->run_split_multi_native(l.fmt, jobs, n_jobs);
                     }
                     st.ms_pool += ms_since(t1);
                     std::atomic_thread_fence(std::memory_order_release);
                     *db_flag = ++host_flag;
                 }
-                if (m.draft_q4_on || m.head_lo > 0) {
-                    lm_head_draft(h, dsp_logits, T);
-                } else if (m.output.type == GGML_TYPE_BF16) {
-                    gemv_dt(m.output, h, dsp_logits, (int) n, (int) hp.n_vocab, T);
-                } else {
-                    quant(h, xq, n, T);
-                    mm_t(m.output, xq, dsp_logits, T);
+                if (!unsplit_head_in_gx2) {
+                    if (m.draft_q4_on || m.head_lo > 0) {
+                        lm_head_draft(h, dsp_logits, T);
+                    } else if (m.output.type == GGML_TYPE_BF16) {
+                        gemv_dt(m.output, h, dsp_logits, (int) n, (int) hp.n_vocab, T);
+                    } else {
+                        quant(h, xq, n, T);
+                        mm_t(m.output, xq, dsp_logits, T);
+                    }
                 }
                 const auto t_mk = clk::now();
                 if (dsp_gx2.count(key2)) {
@@ -1354,7 +1416,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                     strata::kernels::coupled_draft_sample(li, V, nullptr, nullptr, V, cd_params, cd_ring, kCdCap, i,
                                                           dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i, s);
                 else
-                    argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s);
+                    argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s, dsp_ap_scratch);
             }
             if (d.has_conf) {
                 if (d.w1_bf16) dspark_conf_gather_bf16(out, d.w1_bf16, dsp_dprev, dsp_cin, n, (int) d.rank, T, s);
@@ -1378,7 +1440,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                 if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
                 else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
                 if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);
-                argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s);
+                argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s, dsp_ap_scratch);
             }
             cudaMemcpyAsync(dsp_tok, dsp_dprev + 1, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(dsp_prob, dsp_dprob, (size_t) T * sizeof(float), cudaMemcpyDeviceToHost, s);

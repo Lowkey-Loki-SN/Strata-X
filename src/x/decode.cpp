@@ -40,6 +40,20 @@ bool fast_grouped_on() {
     }();
     return on;
 }
+bool graph_fork_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DSV41_GRAPH_FORK");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+bool preload_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DSV41_PRELOAD");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
 }  // namespace
 
 bool Stage::alloc_decode(std::string& err) {
@@ -201,6 +215,7 @@ void Stage::layer_graph_body(int il, int T, bool keep, bool& flat_ok) {
     }
     mix_in(il, T, R, cur, coef, false, flat_ok);
     flat_ok = false;
+    bool did_ffn_post = false;
     if (!hp.is_moe(il)) {
         swiglu_ffn(il, T, l.ffn_gate, l.ffn_up, l.ffn_down, hp.clamp_sh[(size_t) il], cur, out, /*keep_xq=*/false);
         if (l.ffn_post_norm) rms_norm(out, l.ffn_post_norm.f(), out, T, n, hp.rms_eps, s);   // Hy4-flash's sandwich norm
@@ -213,16 +228,27 @@ void Stage::layer_graph_body(int il, int T, bool keep, bool& flat_ok) {
         const bool rd_pair = hp.arch == Arch::ernie && lat && l.gate_inp.type == GGML_TYPE_BF16 && l.r_down.type == kDtFP8 &&
                              gemv_pair_w(l.gate_inp.d, nullptr, false, router, (int) l.gate_inp.n_out(), l.r_down.d,
                                          static_cast<const uint8_t*>(l.r_down.s), true, hxl, nx, cur, n, T, s);
+        // Overlap PCIe copy of cur -> dd_x on s2 with the router GEMV on s when GRAPH_FORK is active (bit-exact).
+        const bool pre_x = !lat && !rd_pair && s2 && fork_ev && join_ev && hp.arch == Arch::dsv4 && hp.v41 &&
+                           !image_batch && !img_mix && T <= 16 && graph_fork_on();
+        if (pre_x) {
+            cudaEventRecord(fork_ev, s);
+            cudaStreamWaitEvent(s2, fork_ev, 0);
+            store_mapped(cur, dd_x, (size_t) T * n, s2);
+            cudaEventRecord(join_ev, s2);
+        }
         if (!rd_pair) {
             gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: 2 E logits)
             if (lat) hy4_moe_in(il, T);
         }
+        if (pre_x) cudaStreamWaitEvent(s, join_ev, 0);
         const float* win_pen = m.route_pen_win(il);
-        const bool rp_ok = route_publish(il, T, in_tok_d, win_pen);
+        const bool rp_ok = route_publish(il, T, in_tok_d, win_pen, pre_x);
         strong_pub_ok[(size_t) il] = (rp_ok && m.strong_cache_on() && !l.tid2eid.d && win_pen != nullptr && dd_strong != nullptr) ? 1 : 0;
         if (!rp_ok) {   // (moex, #112: one launch, STRATA_DSV41_ROUTE_PUBLISH)
             route(il, T, in_tok_d, win_pen);   // DeepSeek-V4's hash layers read the window's tokens from mapped memory (the first stage's)
-            doorbell_publish(ids, T * k, lat ? hxl : cur, T * nx, dd_ids, dd_x, dd_seq, d_pub_cnt, s);
+            doorbell_publish(ids, T * k, pre_x ? nullptr : (lat ? hxl : cur), pre_x ? 0 : T * nx,
+                             dd_ids, pre_x ? nullptr : dd_x, dd_seq, d_pub_cnt, s);
         }
         if (m.ahead_from(il)) {   // DeepSeek-V4.1: the experts d layers on guessed after the doorbell (moex, §32), published so
             ahead_compute(il, T);  // (the ids, then their own count)
@@ -240,7 +266,8 @@ void Stage::layer_graph_body(int il, int T, bool keep, bool& flat_ok) {
             hit_slots(ids, d_res + (size_t) il * E, d_hslot, T * k, s);
             // (moex, §24: with sized slots the residency table holds the slots' offsets in kSlotUnit units)
             const size_t sstride = m.slot_sized ? Engine::Impl::kSlotUnit : m.slot_bytes;
-            if (fast_grouped_on() && T >= 4 && T * k <= 128 && d_cslot && d_ccnt && d_cpairs) {
+            const bool fuse_act_q = fast_grouped_on() && (nf & 31) == 0;
+            if (fast_grouped_on() && T >= 2 && T * k <= 128 && d_cslot && d_ccnt && d_cpairs) {
                 kn::native_mmvq_coalesce_slots(d_hslot, T * k, d_cslot, d_ccnt, d_cpairs, s);
                 if (f.mixed_gu()) {
                     kn::native_mmvq_grouped_coalesced(f.gu_type, slots, sstride, 0, 0, d_cslot, d_ccnt, d_cpairs,
@@ -251,11 +278,15 @@ void Stage::layer_graph_body(int il, int T, bool keep, bool& flat_ok) {
                     kn::native_mmvq_grouped_coalesced(f.gu_type, slots, sstride, 0, f.up_off, d_cslot, d_ccnt, d_cpairs,
                                                       xq, k, hit_g, (size_t) nf, hit_u, (size_t) nf, nx, nf, T * k, s);
                 }
-                if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
-                    bailingmoe3_swiglu_clamp(hit_g, hit_u, hit_g, (int64_t) T * k * nf, f.swiglu_limit, s);
-                else
-                    swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
-                quant(hit_g, hit_xq, T * k * nf, 1);
+                if (fuse_act_q) {
+                    swiglu_clamp_quant_masked(hit_g, hit_u, hit_xq, d_hslot, T * k, nf, f.swiglu_limit, f.post_silu_clamp, s);
+                } else {
+                    if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
+                        bailingmoe3_swiglu_clamp(hit_g, hit_u, hit_g, (int64_t) T * k * nf, f.swiglu_limit, s);
+                    else
+                        swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
+                    quant(hit_g, hit_xq, T * k * nf, 1);
+                }
                 kn::native_mmvq_grouped_coalesced(f.d_type, slots, sstride, f.down_off, 0, d_cslot, d_ccnt, d_cpairs,
                                                   hit_xq, 1, hit_parts, (size_t) nx, nullptr, 0, nf, nx, T * k, s);
             } else {
@@ -268,11 +299,15 @@ void Stage::layer_graph_body(int il, int T, bool keep, bool& flat_ok) {
                     kn::native_mmvq_grouped(f.gu_type, slots, sstride, 0, f.up_off, d_hslot, xq, k, hit_g, (size_t) nf, hit_u,
                                             (size_t) nf, nx, nf, T * k, s);
                 }
-                if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
-                    bailingmoe3_swiglu_clamp(hit_g, hit_u, hit_g, (int64_t) T * k * nf, f.swiglu_limit, s);
-                else
-                    swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
-                quant(hit_g, hit_xq, T * k * nf, 1);
+                if (fuse_act_q) {
+                    swiglu_clamp_quant_masked(hit_g, hit_u, hit_xq, d_hslot, T * k, nf, f.swiglu_limit, f.post_silu_clamp, s);
+                } else {
+                    if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
+                        bailingmoe3_swiglu_clamp(hit_g, hit_u, hit_g, (int64_t) T * k * nf, f.swiglu_limit, s);
+                    else
+                        swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
+                    quant(hit_g, hit_xq, T * k * nf, 1);
+                }
                 kn::native_mmvq_grouped(f.d_type, slots, sstride, f.down_off, 0, d_hslot, hit_xq, 1, hit_parts, (size_t) nx,
                                         nullptr, 0, nf, nx, T * k, s);
             }
@@ -290,16 +325,25 @@ void Stage::layer_graph_body(int il, int T, bool keep, bool& flat_ok) {
         if (lat) {   // the sum in the latent, routed_up, the shared expert, the post-norm (hy4.cpp)
             moe_combine_pairs(hit_parts, dd_rows, dd_mask, wts, nullptr, hml, nx, k, T, s);
             hy4_moe_out(il, T, out);
+        } else if (preload_on() && hp.hc == 4 && hp.arch != Arch::inkling2 && !f_ernie && k <= 16) {
+            if (mix_wait) {
+                cudaStreamWaitEvent(s, mix_join, 0);
+                mix_wait = false;
+            }
+            combine_pairs_mhc_post(hit_parts, dd_rows, dd_mask, wts, hp.shexp ? shared : nullptr, R, coef, n, k, T, s);
+            did_ffn_post = true;
         } else {
             moe_combine_pairs(hit_parts, dd_rows, dd_mask, wts, hp.shexp ? shared : nullptr, out, n, k, T, s);
         }
     }
-    if (hp.arch == Arch::inkling2) {
-        inkling2_post_ffn_mix_out(il, T, out, R, keep);
-    } else {
-        const bool f_next = f_ernie && (il + 1 < le);
-        mix_out(il, T, out, R, coef, false, nullptr, f_next);
-        if (f_next) flat_ok = true;
+    if (!did_ffn_post) {
+        if (hp.arch == Arch::inkling2) {
+            inkling2_post_ffn_mix_out(il, T, out, R, keep);
+        } else {
+            const bool f_next = f_ernie && (il + 1 < le);
+            mix_out(il, T, out, R, coef, false, nullptr, f_next);
+            if (f_next) flat_ok = true;
+        }
     }
 }
 
@@ -415,7 +459,10 @@ bool Stage::service_moe(int il, int T, std::string& err, std::atomic<bool>* noti
         uint8_t strong;
         int t[kc::MAXT], j[kc::MAXT];
     };
-    std::vector<Miss> misses;
+    Miss misses_arr[128];
+    int n_misses = 0;
+    std::vector<Miss> misses_ovf;
+    uint8_t tok_need[kTmax] = {};
     const bool strong_on = m.strong_cache_on() && db_strong != nullptr && strong_pub_ok[(size_t) il] != 0;
     const bool hits_on = hit_ok[(size_t) il] != 0;
     const bool pipe = m.pipe_active;
@@ -428,7 +475,7 @@ bool Stage::service_moe(int il, int T, std::string& err, std::atomic<bool>* noti
     }
     // DeepSeek-V4.1's read-ahead: the next layer's guessed experts (published with this layer's routing) - their reads queue
     // behind this layer's demand reads, which run_cpu_jobs submits below
-    std::vector<int32_t> pred;
+    sm_pred.clear();
     const bool want_pred = m.ahead_from(il) && db_pred && db_pred_seq;
     if (want_pred) ++pred_expect;
     // (moex, §32) the guess comes after the doorbell: waited for where it is read, at most 2 ms (a late one reads none ahead)
@@ -438,7 +485,30 @@ bool Stage::service_moe(int il, int T, std::string& err, std::atomic<bool>* noti
         while ((int32_t) (*db_pred_seq - pred_expect) < 0)
             if (ms_since(tq) > 2.0) return;
         std::atomic_thread_fence(std::memory_order_acquire);
-        pred.assign(db_pred, db_pred + T * (int) hp.k_of(il + m.ahead_d));
+        sm_pred.assign(db_pred, db_pred + T * (int) hp.k_of(il + m.ahead_d));
+    };
+    auto add_miss = [&](int e, int t, int j, uint8_t is_str) {
+        tok_need[t] = 1u;
+        Miss* found = nullptr;
+        for (int mi = 0; mi < n_misses; ++mi)
+            if (misses_arr[mi].e == e && misses_arr[mi].nt < kc::MAXT) { found = &misses_arr[mi]; break; }
+        if (!found && !misses_ovf.empty()) {
+            for (auto& x : misses_ovf)
+                if (x.e == e && x.nt < kc::MAXT) { found = &x; break; }
+        }
+        if (!found) {
+            if (n_misses < 128) {
+                misses_arr[n_misses] = Miss{e, 0, 0, {}, {}};
+                found = &misses_arr[n_misses++];
+            } else {
+                misses_ovf.push_back(Miss{e, 0, 0, {}, {}});
+                found = &misses_ovf.back();
+            }
+        }
+        if (is_str) found->strong = 1;
+        found->t[found->nt] = t;
+        found->j[found->nt] = j;
+        found->nt++;
     };
     for (int t = 0; t < T; ++t)
         for (int j = 0; j < k; ++j) {
@@ -474,15 +544,7 @@ bool Stage::service_moe(int il, int T, std::string& err, std::atomic<bool>* noti
                 if (pipe) local_picks.push_back(pk);
                 else m.spec_picks.push_back(pk);
             }
-            auto it = std::find_if(misses.begin(), misses.end(), [&](const Miss& x) { return x.e == e && x.nt < kc::MAXT; });
-            if (it == misses.end()) {
-                misses.push_back(Miss{e, 0, 0, {}, {}});
-                it = misses.end() - 1;
-            }
-            if (is_str) it->strong = 1;
-            it->t[it->nt] = t;
-            it->j[it->nt] = j;
-            it->nt++;
+            add_miss(e, t, j, is_str);
         }
     if (pipe && (!local_picks.empty() || !local_misses.empty())) {
         std::lock_guard<std::mutex> lk(m.pipe_spec_mu);
@@ -490,7 +552,8 @@ bool Stage::service_moe(int il, int T, std::string& err, std::atomic<bool>* noti
         if (!local_misses.empty()) m.token_misses.insert(m.token_misses.end(), local_misses.begin(), local_misses.end());
     }
     const auto t1 = clk::now();
-    if (!misses.empty()) {
+    const size_t total_misses = (size_t) n_misses + misses_ovf.size();
+    if (total_misses > 0) {
         uint8_t* act_buf = m.act_q.data();
         if (pipe) {
             if (stage_act_q.size() < (size_t) kTmax * kc::kNativeActBytes)
@@ -498,16 +561,16 @@ bool Stage::service_moe(int il, int T, std::string& err, std::atomic<bool>* noti
             act_buf = stage_act_q.data();
         }
         for (int t = 0; t < T; ++t)
-            kc::native_quant_act(l.fmt, db_x + (size_t) t * n, act_buf + (size_t) t * kc::kNativeActBytes);
-        std::vector<kc::ExpertJobMulti> jobs(misses.size());
-        std::vector<int64_t> keys(misses.size());
-        std::vector<uint8_t> strong_flags;
-        if (strong_on) strong_flags.resize(misses.size());
-        for (size_t mi = 0; mi < misses.size(); ++mi) {
-            kc::ExpertJobMulti& jb = jobs[mi];
-            const int e = misses[mi].e;
-            keys[mi] = (int64_t) il * E + e;
-            if (strong_on) strong_flags[mi] = misses[mi].strong;
+            if (tok_need[t]) kc::native_quant_act(l.fmt, db_x + (size_t) t * n, act_buf + (size_t) t * kc::kNativeActBytes);
+        sm_jobs.resize(total_misses);
+        sm_keys.resize(total_misses);
+        if (strong_on) sm_strong.resize(total_misses);
+        for (size_t mi = 0; mi < total_misses; ++mi) {
+            const Miss& ms = mi < (size_t) n_misses ? misses_arr[mi] : misses_ovf[mi - (size_t) n_misses];
+            kc::ExpertJobMulti& jb = sm_jobs[mi];
+            const int e = ms.e;
+            sm_keys[mi] = (int64_t) il * E + e;
+            if (strong_on) sm_strong[mi] = ms.strong;
             const Engine::Impl::Src sr = m.src((int64_t) il * E + e);
             jb.blob = sr.g;
             // one [g | u | d] blob (the RAM arena's): the pool's blob form, whose multi-token kernels decode each row once
@@ -515,22 +578,22 @@ bool Stage::service_moe(int il, int T, std::string& err, std::atomic<bool>* noti
             const bool one_blob = sr.u == sr.g + l.fmt.up_off && sr.d == sr.g + l.fmt.down_off;
             jb.up = one_blob ? nullptr : sr.u;
             jb.down = one_blob ? nullptr : sr.d;
-            jb.nt = misses[mi].nt;
+            jb.nt = ms.nt;
             for (int i = 0; i < jb.nt; ++i) {
-                jb.nact[i] = act_buf + (size_t) misses[mi].t[i] * kc::kNativeActBytes;
-                jb.out[i] = db_rows + ((size_t) misses[mi].t[i] * k + misses[mi].j[i]) * n;
+                jb.nact[i] = act_buf + (size_t) ms.t[i] * kc::kNativeActBytes;
+                jb.out[i] = db_rows + ((size_t) ms.t[i] * k + ms.j[i]) * n;
             }
         }
         // this layer's demand reads first, then the next layer's guesses queued behind them (run_cpu_jobs)
         take_pred();
-        if (!m.run_cpu_jobs(il, jobs, keys, err, pred.empty() ? nullptr : &pred, il + m.ahead_d,
-                            strong_on ? &strong_flags : nullptr))
+        if (!m.run_cpu_jobs(il, sm_jobs, sm_keys, err, sm_pred.empty() ? nullptr : &sm_pred, il + m.ahead_d,
+                            strong_on ? &sm_strong : nullptr))
             return false;
-        pred.clear();
+        sm_pred.clear();
     } else {
         take_pred();
     }
-    if (!pred.empty()) m.ssd_ahead(il + m.ahead_d, pred.data(), (int) pred.size());   // no CPU experts here: the guesses at once
+    if (!sm_pred.empty()) m.ssd_ahead(il + m.ahead_d, sm_pred.data(), (int) sm_pred.size());   // no CPU experts here: the guesses at once
     st.ms_pool += ms_since(t1);
     if (wait_before_release) {
         const auto tw_rel = clk::now();

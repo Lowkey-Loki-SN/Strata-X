@@ -372,6 +372,45 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
     else                    row_dot<TY, NT>(row, nblocks, y, res);
 }
 
+#if STRATA_ROWS_ZMM
+#if defined(__GNUC__) || defined(__clang__)
+#define STRATA_IQ_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define STRATA_IQ_NOINLINE __declspec(noinline)
+#else
+#define STRATA_IQ_NOINLINE
+#endif
+template <int NT>
+STRATA_IQ_NOINLINE void iq_apply_glu_chunk(const float (*gbuf)[NT], const float (*ubuf)[NT], float* const* ff,
+                                           int r0c, int nr, float lim) {
+    if (lim < 0.0f) {
+        for (int t = 0; t < NT; ++t) {
+            float* dst = ff[t] + r0c;
+            for (int k = 0; k < nr; ++k) dst[k] = strata::kernels::situ_glu(gbuf[k][t], ubuf[k][t]);
+        }
+    } else if (lim > 0.0f) {
+        const float nlim = -lim;
+        for (int t = 0; t < NT; ++t) {
+            float* dst = ff[t] + r0c;
+            for (int k = 0; k < nr; ++k) {
+                const float gv = std::min(gbuf[k][t], lim);
+                const float uv = std::max(nlim, std::min(ubuf[k][t], lim));
+                dst[k] = (gv / (1.f + std::exp(-gv))) * uv;
+            }
+        }
+    } else {
+        for (int t = 0; t < NT; ++t) {
+            float* dst = ff[t] + r0c;
+            for (int k = 0; k < nr; ++k) {
+                const float gv = gbuf[k][t];
+                dst[k] = (gv / (1.f + std::exp(-gv))) * ubuf[k][t];
+            }
+        }
+    }
+}
+#undef STRATA_IQ_NOINLINE
+#endif
+
 template <int TY, int NT> STRATA_ROWS_FN
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff,
              int r0, int r1, float lim) {
@@ -400,23 +439,7 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
                     row_dot64_zmm<TY % 100, NT>(ru, nb, y, ubuf[k], pf);
                 }
             }
-            if (lim < 0.0f) {
-                for (int k = 0; k < nr; ++k)
-                    for (int t = 0; t < NT; ++t) ff[t][r0c + k] = strata::kernels::situ_glu(gbuf[k][t], ubuf[k][t]);
-            } else if (lim > 0.0f) {
-                for (int k = 0; k < nr; ++k)
-                    for (int t = 0; t < NT; ++t) {
-                        const float gv = std::min(gbuf[k][t], lim);
-                        const float uv = std::max(-lim, std::min(ubuf[k][t], lim));
-                        ff[t][r0c + k] = (gv / (1.f + std::exp(-gv))) * uv;
-                    }
-            } else {
-                for (int k = 0; k < nr; ++k)
-                    for (int t = 0; t < NT; ++t) {
-                        const float gv = gbuf[k][t];
-                        ff[t][r0c + k] = (gv / (1.f + std::exp(-gv))) * ubuf[k][t];
-                    }
-            }
+            iq_apply_glu_chunk<NT>(gbuf, ubuf, ff, r0c, nr, lim);
         }
         return;
     }

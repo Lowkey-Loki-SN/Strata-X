@@ -282,10 +282,17 @@ def convert_shard(name: str, size: int, sha256: str, url_base: str, fast: pathli
                 outs[key] = Out(engram_path(fast, k), None, resume_at=r0 if k in seeded else None)
                 engram_files[part] = dict(path=str(outs[key].final), bytes=n, dtype=t["dtype"], shape=t["shape"])
                 at = r0
+                last_log = time.time()
                 while at < n:
                     chunk = s.read(min(COPY_CHUNK - at % COPY_CHUNK, n - at))
                     outs[key].pwrite(chunk, at)
                     at += len(chunk)
+                    now = time.time()
+                    if now - last_log >= 120:
+                        last_log = now
+                        el = max(1e-6, now - t0)
+                        rate = (at - r0) / el / 1e6
+                        log(f"  {name} ({part}): {at / 1e9:.1f}/{n / 1e9:.1f} GB ({rate:.1f} MB/s)")
             else:
                 dense_tensors[k] = (t, s.read(n))
         rest = size - s.pos
@@ -364,6 +371,7 @@ def main() -> int:
     ap.add_argument("--url-base", default=None, help="where the shards are served (default: the repo on HF)")
     ap.add_argument("--shards", default="", help="comma list of shard numbers (default: all)")
     ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--largest-first", action="store_true", help="start largest shards (e.g. engram) first")
     a = ap.parse_args()
     url_base = a.url_base or f"https://huggingface.co/{a.repo}/resolve/main/"
 
@@ -377,6 +385,8 @@ def main() -> int:
     man_path = a.fast / "manifest.json"
     manifest = json.loads(man_path.read_text()) if man_path.exists() else dict(repo=a.repo, shards={})
     todo = [n for n in names if n not in manifest["shards"]]
+    if a.largest_first:
+        todo.sort(key=lambda n: (-files[n]["size"], n))
     total = sum(files[n]["size"] for n in todo)
     print(f"{len(todo)} shards to convert ({total / 1e9:.1f} GB), {len(names) - len(todo)} already done", flush=True)
 

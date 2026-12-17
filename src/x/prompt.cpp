@@ -138,6 +138,30 @@ struct Stream {
     std::vector<size_t> start;   ///< [il]: the first entry of layer il (start[il + 1]: its end)
     std::atomic<size_t> issued{0}, consumed{0};
     std::atomic<bool> stop{false};
+    std::atomic<int> issued_waiters{0};
+    std::mutex issued_mu;
+    std::condition_variable issued_cv;
+    void set_issued(size_t n) {
+        issued.store(n, std::memory_order_seq_cst);
+        if (issued_waiters.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(issued_mu);
+            issued_cv.notify_all();
+        }
+    }
+    void wait_issued(size_t want, bool check_stop = false) {
+        auto ready = [&] {
+            return issued.load(std::memory_order_acquire) >= want || (check_stop && stop.load(std::memory_order_acquire));
+        };
+        if (ready()) return;
+        for (int spin = 0; spin < 64; ++spin) {
+            if (ready()) return;
+            std::this_thread::yield();
+        }
+        issued_waiters.fetch_add(1, std::memory_order_seq_cst);
+        std::unique_lock<std::mutex> lk(issued_mu);
+        issued_cv.wait(lk, ready);
+        issued_waiters.fetch_sub(1, std::memory_order_seq_cst);
+    }
     std::thread issuer;
     size_t k = 0;                ///< the consumer's next entry
     /// DeepSeek-V4.1's SSD tier, a short chunk (Engine::Impl::stream_gate): the issuer reads only the routed experts - each
@@ -669,7 +693,9 @@ void Stage::refill_issue() {
 }
 
 /// give_back_slots' second half: the copies waited for, verified, the window buffers back in use.
-void Stage::refill_finish() {
+/// When verify == false, the caller runs a single combined verify_slots() across all stages (parallel across GPUs)
+/// and clears `refilled` itself.
+void Stage::refill_finish(bool verify) {
     if (lent == 0) {
         use(win);
         return;
@@ -680,8 +706,10 @@ void Stage::refill_finish() {
     cudaStreamSynchronize(s);
     for (const int cs : refill_held) m.ssd_release(cs);   // (moex, §45: the copies from them have landed)
     refill_held.clear();
-    if (!m.verify_slots(refilled, false, err)) fprintf(stderr, "strata-x: the refilled slots' check: %s\n", err.c_str());
-    refilled.clear();
+    if (verify) {
+        if (!m.verify_slots(refilled, false, err)) fprintf(stderr, "strata-x: the refilled slots' check: %s\n", err.c_str());
+        refilled.clear();
+    }
     lent = 0;
     lent_keys.clear();
     use(win);
@@ -1703,7 +1731,7 @@ void start_issuer(Stage& g, Stream& str) {
                 idle_turn(g, pf, &Engine::Impl::RecordIo::us_ring, [] { std::this_thread::yield(); });
             }
             if (str.have && (*str.have)[idx]) {   // moex (§33): in the ring from an earlier chunk of the call
-                str.issued.store(idx + 1, std::memory_order_release);
+                str.set_issued(idx + 1);
                 g.hb_issued.store(idx + 1, std::memory_order_relaxed);
                 continue;
             }
@@ -1732,8 +1760,8 @@ void start_issuer(Stage& g, Stream& str) {
                             if (str.routed_upto.load(std::memory_order_acquire) >= en.l || str.stop.load(std::memory_order_acquire)) break;
                             const int sl2 = (int) (pre_k % (size_t) g.ring_n);
                             if (pre_idx[sl2] != (int64_t) pre_k) {
-                                str.ram_pre_k.store(pre_k + 1, std::memory_order_release);
                                 if (issue_ram_only(g, str.seq[pre_k], sl2)) {
+                                    str.ram_pre_k.store(pre_k + 1, std::memory_order_release);
                                     pre_idx[sl2] = (int64_t) pre_k;
                                     copied_any = true;
                                 }
@@ -1773,7 +1801,7 @@ void start_issuer(Stage& g, Stream& str) {
                         pf.inc_io.erase(it);
                     }
                     drop_before(g, pf, idx + 1);   // ... and a read of it before the routing leaves the queue
-                    str.issued.store(idx + 1, std::memory_order_release);
+                    str.set_issued(idx + 1);
                     if (str.lm_gate) g.hb_issued.store(idx + 1, std::memory_order_relaxed);   // (moex: a gated window's
                                                                                                   // heartbeat counts it too)
                     continue;
@@ -1783,7 +1811,7 @@ void start_issuer(Stage& g, Stream& str) {
                 pre_idx[sl] = -1;
                 drop_before(g, pf, idx + 1);
                 read_ahead(g, str, pf, idx + 1, true);
-                str.issued.store(idx + 1, std::memory_order_release);
+                str.set_issued(idx + 1);
                 g.hb_issued.store(idx + 1, std::memory_order_relaxed);
                 g.hb_ahead.store((int) pf.q.size(), std::memory_order_relaxed);
                 continue;
@@ -1793,7 +1821,7 @@ void start_issuer(Stage& g, Stream& str) {
                 drop_before(g, pf, idx + 1);
                 read_ahead(g, str, pf, idx + 1, true);
                 if (str.have) (*str.have)[idx] = 1;
-                str.issued.store(idx + 1, std::memory_order_release);
+                str.set_issued(idx + 1);
                 g.hb_issued.store(idx + 1, std::memory_order_relaxed);
                 g.hb_ahead.store((int) pf.q.size(), std::memory_order_relaxed);
                 continue;
@@ -1807,7 +1835,7 @@ void start_issuer(Stage& g, Stream& str) {
                     drop_before(g, pf, idx + 1);
                     read_ahead(g, str, pf, idx + 1, true);
                     if (str.have) (*str.have)[idx] = 1;
-                    str.issued.store(idx + 1, std::memory_order_release);
+                    str.set_issued(idx + 1);
                     g.hb_issued.store(idx + 1, std::memory_order_relaxed);
                     g.hb_ahead.store((int) pf.q.size(), std::memory_order_relaxed);
                     continue;
@@ -1832,7 +1860,7 @@ void start_issuer(Stage& g, Stream& str) {
             read_ahead(g, str, pf, idx, true);
             issue_entry(g, en, sl, idx, pf);
             if (str.have) (*str.have)[idx] = 1;
-            str.issued.store(idx + 1, std::memory_order_release);
+            str.set_issued(idx + 1);
             g.hb_issued.store(idx + 1, std::memory_order_relaxed);   // moex (#81): the heartbeat's view
             g.hb_ahead.store((int) pf.q.size(), std::memory_order_relaxed);
         }
@@ -1848,7 +1876,11 @@ void start_issuer(Stage& g, Stream& str) {
 
 void stop_issuer(Stream& str) {
     if (!str.issuer.joinable()) return;
-    str.stop.store(true, std::memory_order_release);
+    str.stop.store(true, std::memory_order_seq_cst);
+    if (str.issued_waiters.load(std::memory_order_seq_cst) > 0) {
+        std::lock_guard<std::mutex> lk(str.issued_mu);
+        str.issued_cv.notify_all();
+    }
     str.issuer.join();
 }
 }  // namespace
@@ -2506,7 +2538,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
         const uint8_t* blob;
         if (str.k < kend && str.seq[str.k].e == e) {
             const int sl = (int) (str.k % (size_t) ring_n);
-            while (str.issued.load(std::memory_order_acquire) <= str.k) std::this_thread::yield();
+            str.wait_issued(str.k + 1);
             blob = ring + (size_t) sl * ring_stride;
             gslots[gn++] = sl;
             ++str.k;
@@ -2529,8 +2561,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     release_to(E);
     give_back();
     if (time_ssd_copies && n_gpu_streamed >= 8) {
-        while (str.issued.load(std::memory_order_acquire) < kend && !str.stop.load(std::memory_order_acquire))
-            std::this_thread::yield();
+        str.wait_issued(kend, true);
         if (!str.stop.load(std::memory_order_acquire)) {
             cudaEventRecord(ssd_sh_ev[1], cs);
             ssd_sh_pend_bytes = (double) n_gpu_streamed * (double) f.bytes;
@@ -3055,7 +3086,7 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
             const uint8_t* blob;
             if (j >= nres) {
                 const int sl = (int) (str.k % (size_t) ring_n);
-                while (str.issued.load(std::memory_order_acquire) <= str.k) std::this_thread::yield();
+                str.wait_issued(str.k + 1);
                 blob = ring + (size_t) sl * ring_stride;
                 gslots[gn++] = sl;
                 ++str.k;
@@ -5822,6 +5853,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     // moex (DSV41_PLAN §30): the last stage's deferred tails, then its checkpoints at the call's cuts (their state copies, the
     // replayed layers completed by the tails' run); a call stopped before or inside them keeps none of its cuts (a checkpoint
     // without every stage is not kept) and no exact state
+    std::vector<uint8_t> early_refilled(stages.size(), 0);
     if (!stages.empty()) {
         Stage& gl = *stages.back();
         const int sl = (int) stages.size() - 1;
@@ -5838,12 +5870,25 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                 rio->prefer_ge = -1;
             }
             if (route_bias_prompt && route_bias_refresh()) route_pen_update_range(replay_layer, gl.le);   // opt-in STRATA_DSV41_ROUTE_BIAS_REFRESH=1
+            // Overlap earlier stages' (e.g. GPU 0) lent-slot refill H2D copies behind the last stage's deferred tails:
+            // earlier stages already finished all chunks and own disjoint layers, VRAM slots, and streams.
+            std::vector<std::future<void>> early_refill;
+            if (!was_stopped && stages.size() >= 2) {
+                early_refill.reserve(stages.size() - 1);
+                for (size_t si = 0; si + 1 < stages.size(); ++si) {
+                    if (stages[si]->lent > 0) {
+                        early_refilled[si] = 1;
+                        early_refill.push_back(std::async(std::launch::async, [p = stages[si].get()] { p->refill_issue(); }));
+                    }
+                }
+            }
             set_dev(gl.dev);
             const auto t_tails = clk::now();
             bool ran = false;
             if (!gl.prompt_tails(errs[(size_t) sl], was_stopped)) ok = false;
             else ran = !gl.chunk_stopped;
             if (cudaStreamSynchronize(gl.s) != cudaSuccess) ok = false;
+            for (auto& rf : early_refill) rf.get();
             fprintf(stderr, "strata-x: the deferred tails: %zu pieces through layers %lld-%lld in %.1f s (STRATA_DSV41_TAIL_BATCH)%s\n",
                     gl.tails.size(), (long long) replay_layer, (long long) gl.le - 1, ms_since(t_tails) / 1000.0,
                     was_stopped ? ", the call stopped: its cuts' checkpoints first" : "");
@@ -5890,17 +5935,30 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     // window stopped or failed never reached the tails' run, which stops it (the audit of 2026-10-24); a no-op when not running
     tail_ahead_stop();
     const auto t_refill = clk::now();
-    if (lend_persist_on() && stages.size() >= 2) {
+    std::vector<size_t> rem_refill;
+    for (size_t si = 0; si < stages.size(); ++si)
+        if (!early_refilled[si]) rem_refill.push_back(si);
+    if (lend_persist_on() && rem_refill.size() >= 2) {
         std::vector<std::future<void>> rfuts;
-        rfuts.reserve(stages.size());
-        for (auto& gp : stages)
-            rfuts.push_back(std::async(std::launch::async, [p = gp.get()] { p->refill_issue(); }));
+        rfuts.reserve(rem_refill.size());
+        for (size_t si : rem_refill)
+            rfuts.push_back(std::async(std::launch::async, [p = stages[si].get()] { p->refill_issue(); }));
         for (auto& f : rfuts) f.get();
         reset_dev_cache();
     } else {
-        for (auto& gp : stages) gp->refill_issue();   // every stage's copies queued, then waited for
+        for (size_t si : rem_refill) stages[si]->refill_issue();   // every remaining stage's copies queued, then waited for
     }
-    for (auto& gp : stages) gp->refill_finish();
+    // Wait for every stage's refill copies, release held SSD cache slots, then run one combined verify_slots() across all stages.
+    std::vector<std::pair<int32_t, int32_t>> all_refilled;
+    for (auto& gp : stages) {
+        gp->refill_finish(false);
+        all_refilled.insert(all_refilled.end(), gp->refilled.begin(), gp->refilled.end());
+        gp->refilled.clear();
+    }
+    if (!all_refilled.empty()) {
+        std::string verr;
+        if (!verify_slots(all_refilled, false, verr)) fprintf(stderr, "strata-x: the refilled slots' check: %s\n", verr.c_str());
+    }
     for (auto& gp : stages) {   // moex (#76): the window's buffers were the loan's
         gp->lm_k = 0;
         gp->lm_win = 0;

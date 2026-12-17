@@ -46,6 +46,12 @@ __device__ __forceinline__ float round_e2m1(float v) {
     return copysignf(r, v);
 }
 
+/// Exact power-of-2 divide: when s is a normal power of two (e in 1..253), v / s == v * 2^(-k) bit for bit.
+__device__ __forceinline__ float div_pow2_exact(float v, float s) {
+    const uint32_t e = (__float_as_uint(s) >> 23) & 0xFFu;
+    return (e >= 1u && e <= 253u) ? (v * __uint_as_float((254u - e) << 23)) : (v / s);
+}
+
 /// One thread per value; the 32 lanes of a warp are one block of 32 values (rows contiguous, width % 32 == 0).
 __global__ void fq_fp8_kernel(float* __restrict__ x, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -56,7 +62,7 @@ __global__ void fq_fp8_kernel(float* __restrict__ x, int64_t n) {
     if (i >= n) return;
     a = fmaxf(a, 1e-4f);
     const float s = pow2_ceil_log2(a * (1.0f / 448.0f));
-    const float q = fminf(fmaxf(v / s, -448.0f), 448.0f);
+    const float q = fminf(fmaxf(div_pow2_exact(v, s), -448.0f), 448.0f);
     const __nv_fp8_e4m3 f(q);   // round to nearest even (the value is in range)
     x[i] = (float) f * s;
 }
@@ -70,15 +76,17 @@ __global__ void fq_fp4_kernel(float* __restrict__ x, int64_t n, bool e4m3_scale)
 #pragma unroll
     for (int o = BLOCK / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
     if (i >= n) return;
-    float s;
+    float s, qv;
     if (e4m3_scale) {
         a = fmaxf(a, 6.0f * 0.001953125f);   // 6 * 2^-9: a zero group keeps a nonzero scale (training's compressed KV)
         s = (float) __nv_fp8_e4m3(a / 6.0f);
+        qv = v / s;
     } else {
         a = fmaxf(a, 6.0f * 1.1754943508222875e-38f);   // 6 * 2^-126
         s = pow2_ceil_log2(a * (1.0f / 6.0f));
+        qv = div_pow2_exact(v, s);
     }
-    x[i] = round_e2m1(fminf(fmaxf(v / s, -6.0f), 6.0f)) * s;
+    x[i] = round_e2m1(fminf(fmaxf(qv, -6.0f), 6.0f)) * s;
 }
 
 /// moex (DSV41_BACKLOG #104): the E2M1 code of a value round_e2m1 returned - magnitudes 0 .5 1 1.5 2 3 4 6 as 0 .. 7, bit 3
@@ -100,19 +108,21 @@ __global__ void fq_fp4_pack_kernel(float* __restrict__ x, int64_t n, int width, 
     float a = fabsf(v);
 #pragma unroll
     for (int o = BLOCK / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    float s;
+    float s, qv;
     uint32_t sbyte;
     if (e4m3_scale) {
         a = fmaxf(a, 6.0f * 0.001953125f);
         const __nv_fp8_e4m3 f8(a / 6.0f);
         s = (float) f8;
         sbyte = (uint32_t) f8.__x;
+        qv = v / s;
     } else {
         a = fmaxf(a, 6.0f * 1.1754943508222875e-38f);
         s = pow2_ceil_log2(a * (1.0f / 6.0f));
         sbyte = (__float_as_uint(s) >> 23) & 0xFFu;
+        qv = div_pow2_exact(v, s);
     }
-    const float r = round_e2m1(fminf(fmaxf(v / s, -6.0f), 6.0f));
+    const float r = round_e2m1(fminf(fmaxf(qv, -6.0f), 6.0f));
     const uint32_t code = e2m1_code(r), odd = __shfl_xor_sync(0xffffffffu, code, 1);
     if (i >= n) return;
     x[i] = r * s;
@@ -333,24 +343,23 @@ __global__ void __launch_bounds__(kCandKeyThreads) cand_keys_kernel(const float*
     }
 }
 
-/// Block t: candidates_kernel's selection over token t's keys from cand_keys_kernel - the same threshold (the keep-th largest
-/// key), the same blocks above it, the same ties (the lower blocks first).  The threshold by its digits, four bits a pass from
-/// the top: each thread counts its keys that share the digits found so far by their next digit, and the digit at which the
-/// count from the top reaches the rank is the threshold's - eight passes over the keys where the binary search takes 32.  A
-/// thread's blocks are a run of whole bytes of the row of bits, so its keys are read in order and no two threads write one byte.
+/// Block t: candidates_kernel's selection over token t's keys from cand_keys_kernel - bit-exact threshold, bitmask, and ties.
+/// Coalesced 8-bit radix select (4 passes instead of 8, 100% coalesced key loads) + warp-ballot bitmask output.
 __global__ void __launch_bounds__(kCandPickThreads) cand_pick_kernel(const uint32_t* __restrict__ keys, int key_stride, int max_rows,
                                                                     int ratio, int keep, int bsize, uint8_t* __restrict__ cand,
                                                                     int cand_bytes, int64_t pos0_arg,
                                                                     const int64_t* __restrict__ pos_ptr) {
-    __shared__ uint32_t s_hist[8 * 16];   // a pass's counts by digit, a row a pass
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_digit;
+    __shared__ uint32_t s_acc;
     __shared__ int s_low;
-    const int t = blockIdx.x;
+    const int t = (int) blockIdx.x;
     const int64_t p = pos_of(pos_ptr, pos0_arg) + t;
     const int n_vis = (int) min((p + 1) / ratio, (int64_t) max_rows);
     const int nblk = (n_vis + bsize - 1) / bsize;
     uint8_t* c = cand + (size_t) t * cand_bytes;
     if (nblk <= keep) {   // (candidates_kernel's fast path)
-        for (int i = threadIdx.x; i < cand_bytes; i += blockDim.x) {
+        for (int i = (int) threadIdx.x; i < cand_bytes; i += (int) blockDim.x) {
             const int lo = i * 8;
             c[i] = lo + 8 <= nblk ? 0xFF : lo >= nblk ? 0 : (uint8_t) ((1u << (nblk - lo)) - 1u);
         }
@@ -358,67 +367,58 @@ __global__ void __launch_bounds__(kCandPickThreads) cand_pick_kernel(const uint3
     }
     const uint32_t* k = keys + (size_t) t * key_stride;
     const int nbytes = min((nblk + 7) / 8, cand_bytes);
-    const int per = (nbytes + (int) blockDim.x - 1) / (int) blockDim.x;
-    const int y0 = min(nbytes, (int) threadIdx.x * per), y1 = min(nbytes, y0 + per);
-    const int b0 = y0 * 8, b1 = min(nblk, y1 * 8);
-    if (threadIdx.x < 8 * 16) s_hist[threadIdx.x] = 0;
     if (threadIdx.x == 0) s_low = INT_MAX;
-    __syncthreads();
-    uint32_t prefix = 0;                // the threshold's digits so far
-    uint32_t want = (uint32_t) keep;    // its rank, from the top, among the keys that share them (>= 1: nblk > keep)
-    for (int pass = 0; pass < 8; ++pass) {
-        const int shift = 28 - 4 * pass;
-        const uint32_t hi_mask = pass == 0 ? 0u : 0xFFFFFFFFu << (shift + 4);
-        uint32_t* hist = s_hist + pass * 16;
-        for (int bb = b0; bb < b1; bb += 32768) {   // 16 counts of 16 bits in four words: added up before any can overflow
-            uint64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-            const int be = min(b1, bb + 32768);
-            for (int b = bb; b < be; ++b) {
-                const uint32_t key = k[b];
-                if ((key & hi_mask) != prefix) continue;
-                const uint32_t d = (key >> shift) & 15u;
-                const uint64_t inc = 1ull << ((d & 3u) * 16);
-                const uint32_t w = d >> 2;
-                c0 += w == 0 ? inc : 0ull;
-                c1 += w == 1 ? inc : 0ull;
-                c2 += w == 2 ? inc : 0ull;
-                c3 += w == 3 ? inc : 0ull;
-            }
-            for (int d = 0; d < 16; ++d) {
-                const uint64_t word = (d >> 2) == 0 ? c0 : (d >> 2) == 1 ? c1 : (d >> 2) == 2 ? c2 : c3;
-                const uint32_t v = (uint32_t) ((word >> ((d & 3) * 16)) & 0xFFFFull);
-                if (v) atomicAdd(&hist[d], v);
-            }
+    uint32_t prefix = 0u;                // the threshold's bytes found so far
+    uint32_t want = (uint32_t) keep;     // its rank from the top among keys sharing `prefix`
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        const uint32_t hi_mask = pass == 0 ? 0u : (0xFFFFFFFFu << (shift + 8));
+        if (threadIdx.x < 256) s_hist[threadIdx.x] = 0u;
+        __syncthreads();
+        for (int b = (int) threadIdx.x; b < nblk; b += (int) blockDim.x) {
+            const uint32_t key = k[b];
+            if (pass == 0 || (key & hi_mask) == prefix) atomicAdd(&s_hist[(key >> shift) & 255u], 1u);
         }
         __syncthreads();
-        uint32_t acc = 0;   // the keys above the threshold's digit: every thread reads the same counts
-        int digit = 0;
-        for (int d = 15; d > 0; --d) {
-            const uint32_t h = hist[d];
-            if (acc + h >= want) {
-                digit = d;
-                break;
+        if (threadIdx.x == 0) {
+            uint32_t acc = 0u;
+            uint32_t digit = 0u;
+            for (int d = 255; d > 0; --d) {
+                const uint32_t h = s_hist[d];
+                if (acc + h >= want) {
+                    digit = (uint32_t) d;
+                    break;
+                }
+                acc += h;
             }
-            acc += h;
+            s_digit = digit;
+            s_acc = acc;
         }
-        want -= acc;
-        prefix |= (uint32_t) digit << shift;
+        __syncthreads();
+        want -= s_acc;
+        prefix |= s_digit << shift;
+        __syncthreads();
     }
     const uint32_t thr = prefix;
-    const int need = (int) want;   // >= 1: the ties at the threshold that are kept, lower blocks first
-    int first_tie = INT_MAX;       // this thread's lowest block at the threshold
-    for (int i = y0; i < y1; ++i) {
-        uint32_t byte = 0;
-        for (int q = 0; q < 8; ++q) {
-            const int b = i * 8 + q;
-            if (b >= nblk) break;
-            const uint32_t key = k[b];
-            if (key > thr) byte |= 1u << q;
-            else if (key == thr && first_tie == INT_MAX) first_tie = b;
+    const int need = (int) want;
+    const int lane = (int) (threadIdx.x & 31);
+    int first_tie = INT_MAX;
+    for (int base = (int) (threadIdx.x & ~31); base < nblk; base += (int) blockDim.x) {
+        const int b = base + lane;
+        const bool valid = b < nblk;
+        const uint32_t key = valid ? k[b] : 0u;
+        const uint32_t gt_mask = __ballot_sync(0xffffffffu, valid && key > thr);
+        const uint32_t eq_mask = __ballot_sync(0xffffffffu, valid && key == thr);
+        if (lane < 4) {
+            const int bi = (base >> 3) + lane;
+            if (bi < nbytes) c[bi] = (uint8_t) ((gt_mask >> (lane * 8)) & 0xFFu);
         }
-        c[i] = (uint8_t) byte;
+        if (lane == 0 && eq_mask != 0u) {
+            const int ft = base + (__ffs((int) eq_mask) - 1);
+            if (ft < first_tie) first_tie = ft;
+        }
     }
-    for (int i = nbytes + (int) threadIdx.x; i < cand_bytes; i += blockDim.x) c[i] = 0;   // past the visible blocks
+    for (int i = nbytes + (int) threadIdx.x; i < cand_bytes; i += (int) blockDim.x) c[i] = 0;   // past the visible blocks
     if (first_tie != INT_MAX) atomicMin(&s_low, first_tie);
     __syncthreads();
     if (threadIdx.x != 0 || s_low == INT_MAX) return;
@@ -446,44 +446,64 @@ __global__ void cand_mask_kernel(float* __restrict__ score, int max_rows, int ra
     }
 }
 
-/// moex (DSV41_PLAN §56 C): block t - token t's kept visible blocks in ascending order: each thread a run of bytes, their bits
-/// counted, an exclusive scan over the threads, then each thread writes its blocks from its offset.
+/// moex (DSV41_PLAN §56 C): block t - token t's kept visible blocks in strictly ascending order (bit-exact):
+/// coalesced 256-byte tile reads + warp-shuffle prefix scans (replaces strided reads and 16-barrier Hillis-Steele).
 constexpr int kCandListThreads = 256;
 __global__ void __launch_bounds__(kCandListThreads) cand_list_kernel(const uint8_t* __restrict__ cand, int cand_bytes, int max_rows,
                                                                      int ratio, int bsize, int32_t* __restrict__ list,
                                                                      int32_t* __restrict__ count, int cap, int64_t pos0_arg,
                                                                      const int64_t* __restrict__ pos_ptr) {
-    __shared__ int s_scan[kCandListThreads];
-    const int t = blockIdx.x;
+    __shared__ int s_warp[kCandListThreads / 32];
+    const int t = (int) blockIdx.x;
     const int64_t p = pos_of(pos_ptr, pos0_arg) + t;
     const int n_vis = (int) min((p + 1) / ratio, (int64_t) max_rows);
     const int nblk = n_vis > 0 ? (n_vis + bsize - 1) / bsize : 0;
     const int nbytes = min((nblk + 7) / 8, cand_bytes);
     const uint8_t* c = cand + (size_t) t * cand_bytes;
-    const int per = (nbytes + kCandListThreads - 1) / kCandListThreads;
-    const int b0 = min(nbytes, (int) threadIdx.x * per), b1 = min(nbytes, b0 + per);
-    auto byte_at = [&](int i) -> uint32_t {   // the bits of visible blocks only
-        uint32_t v = c[i];
-        const int lo = i * 8;
-        if (lo + 8 > nblk) v &= (1u << (nblk - lo)) - 1u;
-        return v;
-    };
-    int mine = 0;
-    for (int i = b0; i < b1; ++i) mine += __popc(byte_at(i));
-    s_scan[threadIdx.x] = mine;
-    __syncthreads();
-    for (int off = 1; off < kCandListThreads; off <<= 1) {   // inclusive scan
-        const int v = (int) threadIdx.x >= off ? s_scan[threadIdx.x - off] : 0;
+    int32_t* out = list + (size_t) t * cap;
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    int tile_off = 0;
+    for (int base = 0; base < nbytes; base += kCandListThreads) {
+        const int bi = base + (int) threadIdx.x;
+        uint32_t v = 0u;
+        if (bi < nbytes) {
+            v = c[bi];
+            const int lo = bi * 8;
+            if (lo + 8 > nblk) v &= (1u << (nblk - lo)) - 1u;
+        }
+        const int mine = __popc(v);
+        int w_inc = mine;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int x = __shfl_up_sync(0xffffffffu, w_inc, off);
+            if (lane >= off) w_inc += x;
+        }
+        if (lane == 31) s_warp[warp] = w_inc;
         __syncthreads();
-        s_scan[threadIdx.x] += v;
+        if (warp == 0) {
+            int wt = lane < (kCandListThreads / 32) ? s_warp[lane] : 0;
+#pragma unroll
+            for (int off = 1; off < (kCandListThreads / 32); off <<= 1) {
+                const int x = __shfl_up_sync(0xffffffffu, wt, off);
+                if (lane >= off) wt += x;
+            }
+            if (lane < (kCandListThreads / 32)) s_warp[lane] = wt;
+        }
+        __syncthreads();
+        const int warp_base = warp > 0 ? s_warp[warp - 1] : 0;
+        int at = tile_off + warp_base + (w_inc - mine);
+        for (uint32_t m = v; m != 0u; m &= m - 1u, ++at)
+            if (at < cap) out[at] = bi * 8 + (__ffs((int) m) - 1);
+        tile_off += s_warp[(kCandListThreads / 32) - 1];
         __syncthreads();
     }
-    int at = s_scan[threadIdx.x] - mine;
-    int32_t* out = list + (size_t) t * cap;
-    for (int i = b0; i < b1; ++i)
-        for (uint32_t v = byte_at(i); v != 0; v &= v - 1u, ++at)
-            if (at < cap) out[at] = i * 8 + (__ffs((int) v) - 1);
-    if (threadIdx.x == 0) count[t] = s_scan[kCandListThreads - 1];
+    if (threadIdx.x == 0) count[t] = tile_off;
+}
+
+__device__ __forceinline__ float e8m0_scale_exact(uint32_t sb) {
+    if (sb == 255u) return __int_as_float(0x7fc00000);
+    if (sb == 0u) return __uint_as_float(0x00400000u);   // ldexpf(1.0f, -127) subnormal
+    return __uint_as_float(sb << 23);
 }
 
 __global__ void engram_dequant_kernel(const uint8_t* __restrict__ rows, const uint8_t* __restrict__ scales, float* __restrict__ out,
@@ -493,9 +513,24 @@ __global__ void engram_dequant_kernel(const uint8_t* __restrict__ rows, const ui
     const int64_t r = i / dim, d = i % dim;
     __nv_fp8_e4m3 f;
     f.__x = rows[i];
-    const int sb = scales[r * (dim / 32) + d / 32];
-    const float sc = sb == 255 ? __int_as_float(0x7fc00000) : ldexpf(1.0f, sb - 127);   // E8M0: 0xFF is NaN
+    const float sc = e8m0_scale_exact(scales[r * (dim >> 5) + (d >> 5)]);
     out[i] = (float) f * sc;
+}
+
+/// 2D vectorized 4-element-per-thread FP8 Engram dequant (no 64-bit div/mod, 1 scale load per 4 elems, float4 stores, bit-exact).
+__global__ void engram_dequant_vec4_kernel(const uint32_t* __restrict__ rows, const uint8_t* __restrict__ scales,
+                                           float4* __restrict__ out, int dim4) {
+    const int d4 = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (d4 >= dim4) return;
+    const size_t r = (size_t) blockIdx.y;
+    const uint32_t q = rows[r * (size_t) dim4 + d4];
+    const float sc = e8m0_scale_exact(scales[r * (size_t) (dim4 >> 3) + (d4 >> 3)]);
+    __nv_fp8_e4m3 f0, f1, f2, f3;
+    f0.__x = (uint8_t) (q & 0xFFu);
+    f1.__x = (uint8_t) ((q >> 8) & 0xFFu);
+    f2.__x = (uint8_t) ((q >> 16) & 0xFFu);
+    f3.__x = (uint8_t) (q >> 24);
+    out[r * (size_t) dim4 + d4] = make_float4((float) f0 * sc, (float) f1 * sc, (float) f2 * sc, (float) f3 * sc);
 }
 
 // moex: an IQ4_NL engram table's rows (unsloth's UD-IQ1_M / UD-IQ1_S): row r at rows + r * stride, dim / 32 blocks of
@@ -684,6 +719,13 @@ void dsv41_engram_dequant(const uint8_t* rows, const uint8_t* scales, float* out
     if (dim % 32) throw std::runtime_error("dsv41_engram_dequant: dim must be a multiple of 32");
     const int64_t n = n_rows * dim;
     if (n <= 0) return;
+    if (n_rows <= 65535 && (reinterpret_cast<uintptr_t>(rows) & 3u) == 0 && (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
+        const int dim4 = dim >> 2;
+        engram_dequant_vec4_kernel<<<dim3((unsigned) blocks_of(dim4, 256), (unsigned) n_rows), 256, 0, st(stream)>>>(
+            reinterpret_cast<const uint32_t*>(rows), scales, reinterpret_cast<float4*>(out), dim4);
+        check_launch("dsv41_engram_dequant (vec4)");
+        return;
+    }
     engram_dequant_kernel<<<blocks_of(n, 256), 256, 0, st(stream)>>>(rows, scales, out, n, dim);
     check_launch("dsv41_engram_dequant");
 }

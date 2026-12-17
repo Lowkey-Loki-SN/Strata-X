@@ -742,10 +742,17 @@ bool Engine::Impl::rec_io_init(std::string& err) {
         Stage& g = *stages[si];                         // on its own thread)
         set_dev(g.dev);
         const int nb = std::clamp(bounce_slots(si), 4, 512);
+        // Size each stage's bounce slots to that stage's max layer record stride (saves pinned RAM on stages holding smaller quants).
+        uint64_t stage_slot = 0;
+        const int64_t le_hi = g.last ? n_xl : g.le;
+        for (int64_t il = g.lb; il < le_hi; ++il)
+            if (L[(size_t) il].rec_stride) stage_slot = std::max<uint64_t>(stage_slot, L[(size_t) il].rec_stride);
+        if (stage_slot == 0) stage_slot = r->slot;
+        g.rbounce_stride = stage_slot;
         g.rbounce.assign((size_t) nb, nullptr);
         g.rbounce_ev.assign((size_t) nb, nullptr);
         std::vector<uint64_t> breg;   // a block each (never freed, as before: the process's end frees them)
-        if (!pin_blocks(std::vector<uint64_t>((size_t) nb, r->slot), g.rbounce, breg))
+        if (!pin_blocks(std::vector<uint64_t>((size_t) nb, stage_slot), g.rbounce, breg))
             return fail(err, "the SSD tier's bounce slots on GPU " + std::to_string(g.dev));
         for (int i = 0; i < nb; ++i)
             if (cudaEventCreateWithFlags(&g.rbounce_ev[i], cudaEventDisableTiming) != cudaSuccess)
@@ -771,53 +778,74 @@ bool Engine::Impl::rec_io_init(std::string& err) {
     }
     static const bool bounce_cache = ssd_env_flag("BOUNCE_CACHE", false);
     if (bounce_cache && !r->pool_slots.empty()) {
-        // Borrow prompt rbounce pinned buffers as extra Tier-2a decode cache slots, distributed across pools by size.
+        // Borrow prompt rbounce pinned buffers as extra Tier-2a decode cache slots, distributed across compatible pools
+        // (pool_stride[pi] <= brefs[idx].stride) so per-stage bounce buffers are never overrun.
         struct BRef {
             uint8_t* p;
             int stage;
             int b;
+            uint64_t stride;
         };
         std::vector<BRef> brefs;
         for (size_t st_i = 0; st_i < stages.size(); ++st_i) {
             Stage& g = *stages[st_i];
             g.rbounce_used.assign(g.rbounce.size(), 0);
-            for (size_t bi = 0; bi < g.rbounce.size(); ++bi) brefs.push_back({g.rbounce[bi], (int) st_i, (int) bi});
+            const uint64_t bst = g.rbounce_stride ? g.rbounce_stride : r->slot;
+            for (size_t bi = 0; bi < g.rbounce.size(); ++bi) brefs.push_back({g.rbounce[bi], (int) st_i, (int) bi, bst});
         }
         const size_t np = r->pool_slots.size();
-        std::vector<size_t> w(np, 0);
+        std::vector<size_t> w(np, 0), target(np, 0);
         size_t wsum = 0;
         for (size_t pi = 0; pi < np; ++pi) {
             w[pi] = r->pool_slots[pi].size();
             wsum += w[pi];
         }
-        size_t idx = 0;
-        double usable_gib = 0.0;
-        for (size_t pi = 0; pi < np && idx < brefs.size(); ++pi) {
-            const size_t take = (pi + 1 == np)
-                                    ? (brefs.size() - idx)
-                                    : std::min<size_t>(brefs.size() - idx, (brefs.size() * w[pi] + wsum / 2) / std::max<size_t>(1, wsum));
-            for (size_t k = 0; k < take; ++k, ++idx) {
-                RecordIo::Slot c;
-                c.p = brefs[idx].p;
-                c.pool = (int) pi;
-                c.bounce = true;
-                const int si = (int) r->cs.size();
-                r->pool_slots[pi].push_back(si);
-                r->cs.push_back(std::move(c));
-                r->slot_block.push_back(-1);
-                r->ppin.push_back(0);
-                r->hold.push_back(0);
-                r->lent.push_back(0);
-                r->dpin.push_back(0);
-                r->bounce_cache_slots.push_back({si, brefs[idx].stage, brefs[idx].b, -1, 0, 0});
-                usable_gib += (double) r->pool_stride[pi] / 1073741824.0;
+        for (size_t pi = 0; pi < np; ++pi)
+            target[pi] = (brefs.size() * w[pi] + wsum / 2) / std::max<size_t>(1, wsum);
+        // Assign largest-stride pools first from bounce buffers big enough to hold them, then spill leftovers into
+        // the largest compatible pool with remaining deficit (or largest compatible pool overall).
+        std::vector<size_t> pool_order(np);
+        for (size_t pi = 0; pi < np; ++pi) pool_order[pi] = pi;
+        std::sort(pool_order.begin(), pool_order.end(), [&](size_t a, size_t b) { return r->pool_stride[a] > r->pool_stride[b]; });
+        std::vector<uint8_t> used(brefs.size(), 0);
+        std::vector<size_t> got(np, 0);
+        double usable_gib = 0.0, raw_gib = 0.0;
+        auto attach = [&](size_t bi, size_t pi) {
+            used[bi] = 1;
+            ++got[pi];
+            RecordIo::Slot c;
+            c.p = brefs[bi].p;
+            c.pool = (int) pi;
+            c.bounce = true;
+            const int si = (int) r->cs.size();
+            r->pool_slots[pi].push_back(si);
+            r->cs.push_back(std::move(c));
+            r->slot_block.push_back(-1);
+            r->ppin.push_back(0);
+            r->hold.push_back(0);
+            r->lent.push_back(0);
+            r->dpin.push_back(0);
+            r->bounce_cache_slots.push_back({si, brefs[bi].stage, brefs[bi].b, -1, 0, 0});
+            usable_gib += (double) r->pool_stride[pi] / 1073741824.0;
+            raw_gib += (double) brefs[bi].stride / 1073741824.0;
+        };
+        for (size_t pi : pool_order) {
+            for (size_t bi = 0; bi < brefs.size() && got[pi] < target[pi]; ++bi)
+                if (!used[bi] && brefs[bi].stride >= r->pool_stride[pi]) attach(bi, pi);
+        }
+        for (size_t bi = 0; bi < brefs.size(); ++bi) {
+            if (used[bi]) continue;
+            for (size_t pi : pool_order) {
+                if (brefs[bi].stride >= r->pool_stride[pi]) {
+                    attach(bi, pi);
+                    break;
+                }
             }
         }
         if (opt.verbose && !r->bounce_cache_slots.empty())
             fprintf(stderr, "strata-x: SSD tier: borrowed %zu prompt bounce buffers (+%.2f GiB usable pinned Tier-2a decode slots "
                             "in %.2f GiB bounce buffers; STRATA_SSD_BOUNCE_CACHE=1)\n",
-                    r->bounce_cache_slots.size(), usable_gib,
-                    r->bounce_cache_slots.size() * (double) r->slot / 1073741824.0);
+                    r->bounce_cache_slots.size(), usable_gib, raw_gib);
     }
     if (opt.verbose) {
         if (r->keep_on)
@@ -1174,22 +1202,32 @@ const uint8_t* Engine::Impl::lend_buf_ptr(int64_t key) const {
 
 bool Engine::Impl::lend_buf_copy(int64_t key, void* dst, size_t bytes) {
     if (!lend_buf_on() || !lend_nonempty.load(std::memory_order_acquire)) return false;
-    std::lock_guard<std::mutex> lk(lend_mu);
-    if (lend_reclaiming) return false;
-    const auto it = lend_where.find(key);
-    if (it == lend_where.end()) return false;
-    std::memcpy(dst, it->second, bytes);
+    const uint8_t* src_p = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(lend_mu);
+        if (lend_reclaiming) return false;
+        const auto it = lend_where.find(key);
+        if (it == lend_where.end()) return false;
+        src_p = it->second;
+        ++lend_readers;
+    }
+    std::memcpy(dst, src_p, bytes);
+    {
+        std::lock_guard<std::mutex> lk(lend_mu);
+        if (--lend_readers == 0) lend_cv.notify_all();
+    }
     return true;
 }
 
 void Engine::Impl::lend_buf_release() {
-    std::lock_guard<std::mutex> lk(lend_mu);
+    std::unique_lock<std::mutex> lk(lend_mu);
     lend_active = false;
     lend_active_bytes.store(0, std::memory_order_relaxed);
     // Keep lend_buf pages faulted across turns when elastic watchdog is active to avoid 4 KB page-fault stalls;
     // with STRATA_DSV41_LEND_PERSIST=1 also keep the immutable expert map intact (bounded at lend_buf_max_bytes() by
     // lend_buf_acquire) across turns to avoid redundant D2H copies (reclaimed first by lend_buf_reclaim_idle() if RAM is needed).
     if (lend_persist_on() && rio && rio->elastic_on) return;
+    lend_cv.wait(lk, [&] { return lend_readers == 0; });
     lend_buf_used = 0;
     lend_where.clear();
     lend_nonempty.store(false, std::memory_order_release);
@@ -1241,6 +1279,82 @@ bool Engine::Impl::elastic_cache_init(const std::vector<int32_t>& plan_slot, std
             const bool in_v = (size_t) key < plan_slot.size() && plan_slot[(size_t) key] >= 0;
             const bool in_r = !ram_off.empty() && (size_t) key < ram_off.size() && ram_off[(size_t) key] >= 0;
             if (!in_v && !in_r) r.pool_non_vram[(size_t) r.layer_pool[(size_t) il]]++;
+        }
+    }
+    if (ssd_env_flag("POOL_BALANCE", false) && np >= 2) {
+        // Opt-in STRATA_SSD_POOL_BALANCE=1: reassign surplus Tier-2a pinned blocks from pools whose pinned slot count
+        // exceeds pool_non_vram (e.g., high-precision early layers largely resident in VRAM) to pools with deficit
+        // whose record stride fits (pool_stride[src] >= pool_stride[dst]). Whole blocks move together so block_first,
+        // block_n, slot_block, and cache_lend invariants stay intact and pin_thr remains race-free.
+        size_t moved_slots = 0, moved_blocks = 0;
+        for (size_t src = np; src-- > 0;) {
+            const size_t keep = std::max<size_t>(16, r.pool_non_vram[src]);
+            size_t ded_slots = 0;
+            for (int si : r.pool_slots[src])
+                if (!r.cs[(size_t) si].bounce) ++ded_slots;
+            if (ded_slots <= keep) continue;
+            size_t surplus = ded_slots - keep;
+            auto pick_dst = [&](uint64_t cap_stride) -> int {
+                int best = -1;
+                double best_ratio = 0.0;
+                for (size_t dst = 0; dst < np; ++dst) {
+                    if (dst == src || r.pool_stride[dst] > cap_stride) continue;
+                    if (r.pool_slots[dst].size() >= r.pool_non_vram[dst]) continue;
+                    const double ratio = (double) (r.pool_non_vram[dst] - r.pool_slots[dst].size()) /
+                                         (double) std::max<size_t>(1, r.pool_non_vram[dst]);
+                    if (ratio > best_ratio || (ratio == best_ratio && best >= 0 && r.pool_stride[dst] > r.pool_stride[(size_t) best])) {
+                        best_ratio = ratio;
+                        best = (int) dst;
+                    }
+                }
+                return best;
+            };
+            std::vector<uint8_t> moved_slot(r.cs.size(), 0);
+            bool src_moved = false;
+            for (size_t bk = 0; bk < r.block_first.size() && surplus > 0; ++bk) {
+                const int bn = r.block_n[bk];
+                if (bn <= 0 || (size_t) bn > surplus) continue;
+                const int bf = r.block_first[bk];
+                if (r.cs[(size_t) bf].pool != (int) src) continue;
+                const int dst = pick_dst(r.pool_stride[src]);
+                if (dst < 0) break;
+                for (int si = bf; si < bf + bn; ++si) {
+                    r.cs[(size_t) si].pool = dst;
+                    r.pool_slots[(size_t) dst].push_back(si);
+                    moved_slot[(size_t) si] = 1;
+                }
+                surplus -= (size_t) bn;
+                moved_slots += (size_t) bn;
+                ++moved_blocks;
+                src_moved = true;
+            }
+            if (src_moved) {
+                auto& ps = r.pool_slots[src];
+                ps.erase(std::remove_if(ps.begin(), ps.end(), [&](int si) { return moved_slot[(size_t) si] != 0; }), ps.end());
+            }
+        }
+        if (moved_slots > 0) {
+            if (r.keep_on) {
+                const char* sh = ssd_env("PROMPT_KEEP_SHARE");
+                const double f = sh ? std::clamp(std::atof(sh), 0.0, 1.0) : 0.0;
+                const char* lg = ssd_env("PROMPT_KEEP_LONG");
+                const double fl = lg ? std::clamp(std::atof(lg), 0.0, 1.0) : 0.0;
+                for (size_t pi = 0; pi < np; ++pi) {
+                    r.keep_cap[pi] = (int) (f * (double) r.pool_slots[pi].size());
+                    r.keep_cap_long[pi] = (int) (fl * (double) r.pool_slots[pi].size());
+                }
+            }
+            if (opt.verbose) {
+                std::string pools;
+                for (size_t pi = 0; pi < np; ++pi) {
+                    char b[128];
+                    snprintf(b, sizeof b, "%s%zu/%zu of %.1f MiB", pi ? " + " : "", r.pool_slots[pi].size(),
+                             r.pool_non_vram[pi], r.pool_stride[pi] / 1048576.0);
+                    pools += b;
+                }
+                fprintf(stderr, "strata-x: Tier-2a pool rebalance (STRATA_SSD_POOL_BALANCE=1): moved %zu blocks (%zu slots) -> %s\n",
+                        moved_blocks, moved_slots, pools.c_str());
+            }
         }
     }
     if (lend_buf_on() && !init_ubounce(err)) return false;
@@ -2196,8 +2310,15 @@ void Engine::Impl::rio_bounce_lend() {
         br.saved_tick = ok_bytes ? c.tick : 0;
         br.saved_strong_tick = ok_bytes ? c.strong_tick : 0;
         if (c.key >= 0) {
-            if (c.kept_share && c.pool >= 0 && (size_t) c.pool < r.kept.size() && r.kept[(size_t) c.pool] > 0)
-                --r.kept[(size_t) c.pool];
+            if (c.kept_share) {
+                if (c.pool >= 0 && (size_t) c.pool < r.kept.size() && r.kept[(size_t) c.pool] > 0)
+                    --r.kept[(size_t) c.pool];
+                if (c.kept_share >= 2) {
+                    const int64_t kl = c.key / hp.n_expert;
+                    if ((size_t) kl < r.kept_layer.size() && r.kept_layer[(size_t) kl] > 0)
+                        --r.kept_layer[(size_t) kl];
+                }
+            }
             r.where.erase(c.key);
             if ((size_t) c.key < r.cached.size()) r.cached[(size_t) c.key] = 0;
             c.key = -1;
@@ -2758,6 +2879,7 @@ bool Engine::Impl::route_bias_init(std::string& err) {
                 return fail(err, "the route bias table's copy on GPU " + std::to_string(stages[si]->dev));
         }
     }
+    route_pen_shadow.assign(n, -1.0f);
     route_pen_update();
     if (opt.verbose)
         fprintf(stderr, "strata-x: ROUTE BIAS ON (STRATA_DSV41_ROUTE_BIAS=%g%s): an expert the SSD would read is chosen only when it leads "
@@ -2775,8 +2897,18 @@ void Engine::Impl::route_pen_update_range(int64_t l0, int64_t l1) {
     l1 = std::clamp<int64_t>(l1, l0, hp.n_layer);
     if (l0 >= l1) return;
     const int64_t NE = hp.n_expert;
+    const size_t total = (size_t) hp.n_layer * (size_t) NE;
+    if (route_pen_shadow.size() != total) route_pen_shadow.assign(total, -1.0f);
+    float* __restrict__ sh_base = route_pen_shadow.data();
+    float* __restrict__ rp_base = route_pen;
     if (pen_prompt && !route_bias_prompt) {   // a prompt being read: its tokens route exactly, windows or not
-        std::fill(route_pen + (size_t) l0 * NE, route_pen + (size_t) l1 * NE, 0.0f);
+        const size_t k0 = (size_t) l0 * (size_t) NE, k1 = (size_t) l1 * (size_t) NE;
+        for (size_t key = k0; key < k1; ++key) {
+            if (sh_base[key] != 0.0f) {
+                sh_base[key] = 0.0f;
+                rp_base[key] = 0.0f;
+            }
+        }
         return;
     }
     const float mg = (pen_prompt && prompt_margin > 0.0f) ? prompt_margin : route_margin;
@@ -2788,15 +2920,40 @@ void Engine::Impl::route_pen_update_range(int64_t l0, int64_t l1) {
     // With STRATA_DSV41_LEND_PERSIST=1 and route bias on, decode skips penalizing experts held in lend_buf; under memory
     // pressure, when elastic_watchdog reclaims lend_buf, routing for subsequent windows depends on reclaim timing.
     const bool use_lend = check_lend_lock && !lend_reclaiming && (lend_active || lend_persist_on()) && !lend_in_buf.empty();
+    const int32_t* const res_p = resident.data();
+    const size_t res_sz = resident.size();
+    const int64_t* const ram_p = ram_off.empty() ? nullptr : ram_off.data();
+    const uint8_t* const lend_p = use_lend ? lend_in_buf.data() : nullptr;
+    const size_t lend_sz = use_lend ? lend_in_buf.size() : 0;
+    const uint8_t* const cch_p = (rio && !rio->cached.empty()) ? rio->cached.data() : nullptr;
+    const size_t cch_sz = (rio && !rio->cached.empty()) ? rio->cached.size() : 0;
     for (int64_t il = l0; il < l1; ++il) {
+        const size_t base = (size_t) il * (size_t) NE;
+        float* __restrict__ sh = sh_base + base;
+        float* __restrict__ rp = rp_base + base;
+        if (!L[(size_t) il].rec_stride) {
+            for (int64_t e = 0; e < NE; ++e) {
+                if (sh[e] != 0.0f) {
+                    sh[e] = 0.0f;
+                    rp[e] = 0.0f;
+                }
+            }
+            continue;
+        }
+        const bool has_res = base + (size_t) NE <= res_sz;
+        const bool has_lend = lend_p && base + (size_t) NE <= lend_sz;
+        const bool has_cch = cch_p && base + (size_t) NE <= cch_sz;
         for (int64_t e = 0; e < NE; ++e) {
-            const int64_t key = il * NE + e;
-            const bool miss = !L[(size_t) il].rec_stride ? false
-                              : (key < (int64_t) resident.size() && resident[(size_t) key] >= 0) ? false
-                              : (!ram_off.empty() && ram_off[(size_t) key] >= 0) ? false
-                              : (use_lend && key < (int64_t) lend_in_buf.size() && lend_in_buf[(size_t) key]) ? false
-                              : !(key < (int64_t) rio->cached.size() && rio->cached[(size_t) key]);
-            route_pen[key] = miss ? mg : 0.0f;
+            const size_t key = base + (size_t) e;
+            const bool in_res = has_res ? (res_p[key] >= 0) : (key < res_sz && res_p[key] >= 0);
+            const bool in_ram = ram_p != nullptr && ram_p[key] >= 0;
+            const bool in_lend = has_lend ? (lend_p[key] != 0) : (lend_p != nullptr && key < lend_sz && lend_p[key] != 0);
+            const bool in_cch = has_cch ? (cch_p[key] != 0) : (cch_p != nullptr && key < cch_sz && cch_p[key] != 0);
+            const float val = (in_res || in_ram || in_lend || in_cch) ? 0.0f : mg;
+            if (sh[e] != val) {
+                sh[e] = val;
+                rp[e] = val;
+            }
         }
     }
 }
@@ -3236,19 +3393,49 @@ bool Engine::Impl::run_cpu_jobs(int64_t il, std::vector<kc::ExpertJobMulti>& job
         }
         if (!now.empty()) run_pool(now.data(), (int) now.size());   // meanwhile
         lend_guard.release();   // ram (lend_buf) jobs are done: release reader count before any SSD waits or error retries
-        const auto tw = clk::now();
-        for (size_t i : later) {
-            r.io->wait(r.cs[(size_t) slot[i]].h);
-            if (!take(i, rest)) return false;
+        static const bool wait_any_on = ssd_env_flag("WAIT_ANY", false);
+        double wait_ms = 0.0;
+        if (!wait_any_on || later.size() <= 1) {
+            const auto tw = clk::now();
+            for (size_t i : later) {
+                r.io->wait(r.cs[(size_t) slot[i]].h);
+                if (!take(i, rest)) return false;
+            }
+            wait_ms += ms_since(tw);
+            if (!rest.empty()) run_pool(rest.data(), (int) rest.size());
+        } else {
+            // Overlap AVX-512 MoE execution of completed reads with remaining in-flight NVMe reads.
+            // Each job writes disjoint output rows, so arrival-order dispatch is 100% bit-exact.
+            std::vector<dsv41::ExpertIo::Handle> hs;
+            std::vector<size_t> rem = later, still;
+            hs.reserve(rem.size());
+            still.reserve(rem.size());
+            while (!rem.empty()) {
+                hs.clear();
+                for (size_t i : rem) hs.push_back(r.cs[(size_t) slot[i]].h);
+                const auto tw = clk::now();
+                r.io->wait_any(hs.data(), hs.size());
+                wait_ms += ms_since(tw);
+                rest.clear();
+                still.clear();
+                for (size_t i : rem) {
+                    const RecordIo::Slot& c = r.cs[(size_t) slot[i]];
+                    if (!c.h || c.h->done.load(std::memory_order_acquire)) {
+                        if (!take(i, rest)) return false;
+                    } else {
+                        still.push_back(i);
+                    }
+                }
+                if (!rest.empty()) run_pool(rest.data(), (int) rest.size());
+                rem.swap(still);
+            }
         }
-        const double wait_ms = ms_since(tw);
         if (pipe) {
             std::lock_guard<std::mutex> lk(pipe_cpu_mu);
             ssd_st.ms_ssd_wait += wait_ms;
         } else {
             ssd_st.ms_ssd_wait += wait_ms;
         }
-        if (!rest.empty()) run_pool(rest.data(), (int) rest.size());
         b0 += slot.size();
     }
     return true;

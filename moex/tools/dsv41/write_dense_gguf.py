@@ -63,6 +63,7 @@ def main() -> int:
     ap.add_argument("--reference", type=pathlib.Path, default=D / "reference" / "inference")
     ap.add_argument("--layers", type=int, default=40, help="trunk layers to write (fewer: a small test file)")
     ap.add_argument("--no-dspark", action="store_true", help="leave the DSpark drafter out")
+    ap.add_argument("--name", default="DeepSeek-V4.1-Flash-1017 (dense, Q8_0)", help="GGUF general.name")
     a = ap.parse_args()
 
     import gguf
@@ -120,7 +121,7 @@ def main() -> int:
 
     # ---- metadata (the deepseek4 keys strata-x already reads, plus V4.1's) ----
     p = "deepseek41."
-    W.add_name("DeepSeek-V4.1-Flash-1017 (dense, Q8_0)")
+    W.add_name(a.name)
     for k, v in (("embedding_length", cfg["dim"]), ("block_count", n_layer), ("context_length", 1048576),
                  ("attention.head_count", cfg["n_heads"]), ("attention.key_length", cfg["head_dim"]),
                  ("attention.value_length", cfg["head_dim"]), ("rope.dimension_count", cfg["rope_head_dim"]),

@@ -26,6 +26,10 @@ void gemv_f32(const float* W, const float* x, float* y, int n_in, int n_out, voi
 /// out = silu(min(g, L)) * clamp(u, -L, L) (ggml swiglu_clamp); L == 0: silu(g) * u; L < 0 (kSituGlu, ERNIE-5.5): SiTU-GLU
 /// (strata/kernels/glu_act.hpp).  `out` may alias g or u.
 void swiglu_clamp(const float* g, const float* u, float* out, int n, float limit, void* stream);
+/// Fused exact SwiGLU/SiTU-GLU/post-SiLU clamp + Q8_1 quantization across n_pairs rows of nf floats (nf % 32 == 0),
+/// skipping entire pairs whose hslot[pair] < 0 (VRAM misses). Exact IEEE expf/divisions (zero quality loss).
+void swiglu_clamp_quant_masked(const float* g, const float* u, void* x_q8_1, const int32_t* hslot,
+                               int n_pairs, int nf, float limit, bool post_silu, void* stream);
 /// y = x * s, in place.
 void scale_f32(float* x, int n, float s, void* stream);
 /// out = a + b (out may alias either).
@@ -107,7 +111,7 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
 // single-token calls by x_kernels_parity.  T is unbounded unless noted; the 8-column limit is MMVQ's.
 
 void mhc_coef_w(const float* mixes, const float* scale3, const float* base24, float* coef, float eps, int iters, int T,
-                void* stream);
+                void* stream, float* coef_copy = nullptr);
 /// moex (the ERNIE-5.5 hill-climb): one token's mixer read with its pre coefficients computed in place (mhc_coef_w's
 /// expression) and the weighted RMS norm, one block (mhc_pre_w + rms_norm's bits); n <= 5120
 /// With `parts` (gemv_f32_w1_warps' 8 warp totals a row, 24 rows), the rows' sums first, written to mixes (the chunk kernel's).
@@ -118,6 +122,9 @@ void mhc_pre_norm_w1(float* mixes, const float* scale3, const float* base24, flo
 /// STRATA_X_F32_WARPS=0 (nothing launched)
 bool gemv_f32_w1_warps(const float* W, const float* x, float* part, int n_in, int n_out, void* stream);
 void mhc_pre_w(const float* R, const float* coef, float* out, int n, int T, void* stream);
+/// Bit-exact fused mhc_pre_w + rms_norm for T tokens (n <= 5120): identical sums, block tree, and products.
+void mhc_pre_rms_norm_w(const float* R, const float* coef, float* cur, const float* norm_w, int n, float rms_eps, int T,
+                        void* stream);
 /// moex (DSV41_PLAN §34): gemv_f32_split's reduce of S partials per mixer row, mhc_coef_w, mhc_pre_w with the carried
 /// coefficients `cpre` (then cpre = coef) and rms_norm with norm_w, for one token in one launch - bitwise those launches
 void mhc_mix_in_w1(const float* part, int S, const float* scale3, const float* base24, float* mixes, float* coef, float* cpre,
@@ -193,6 +200,10 @@ void hit_slots(const int32_t* ids, const int32_t* res_layer, int32_t* slot, int 
 /// moe_combine_w's arithmetic exactly.
 void moe_combine_pairs(const float* parts, const float* cpu_rows, const uint8_t* mask, const float* weights,
                        const float* shared, float* out, int n, int k, int T, void* stream);
+/// Bit-exact fused moe_combine_pairs + mhc_post_w (hc == 4): caches mask/weights/coef in shared memory, reads cpu_rows
+/// via float4 when aligned, and writes directly into R (eliminates intermediate out DRAM traffic and mhc_post_w launch).
+void combine_pairs_mhc_post(const float* parts, const float* cpu_rows, const uint8_t* mask, const float* weights,
+                            const float* shared, float* R, const float* coef, int n, int k, int T, void* stream);
 void moe_route_w(const float* logits, const float* bias, int E, int k, bool norm, float scale, int32_t* ids,
                  float* weights, int T, void* stream);
 /// out (T, n) = sum_j w[t][j] parts[t][j] + shared[t] (shared may be null); parts (T, k, n).
@@ -255,8 +266,9 @@ void dspark_conf_gather_bf16(const float* out, const uint16_t* w1, const int32_t
 /// Per row: the arg-max of x (T, n) into out (T).
 void argmax_w(const float* x, int n, int32_t* out, int T, void* stream);
 /// Per row: the arg-max of x (T, n) into out (T) and the probability softmax(x) gives it into out_p (T): the drafter's
-/// token and its confidence (spec-min-p).
-void argmax_prob_w(const float* x, int n, int32_t* out, float* out_p, int T, void* stream);
+/// token and its confidence (spec-min-p).  Optional `scratch` (argmax_prob_scratch_bytes(T)) splits large rows across 64 CTAs.
+size_t argmax_prob_scratch_bytes(int T);
+void argmax_prob_w(const float* x, int n, int32_t* out, float* out_p, int T, void* stream, void* scratch = nullptr);
 /// THE SLOTS' INTEGRITY CHECK (Strata's verify_slot, "a slot table that is right about indices and wrong about bytes
 /// produces a plausible token"): a weighted word sum of each byte range, on the device (one block per job; `jobs` and `out`
 /// may be mapped host memory) and the same on the host, so a slot is compared with what was read for it from the file.

@@ -8,8 +8,9 @@ templates. Each names the engine as the build makes it (`build-dsv41/strata-x`, 
 | Template | Model | Started by |
 |---|---|---|
 | `strata-dsv41.json` | DeepSeek-V4.1-Flash, dense part Q8_0, experts Unsloth UD-IQ3_XXS | `serve/server.py --config` |
-| `strata-dsv41-native.json` | DeepSeek-V4.1-Flash, mainline MXFP4 GGUF dense/Engram + `mxfp4-pack` + DSpark (see below for GGUF-only) | `launch-dsv4.1-flash.sh` |
-| `strata-dsv41-ud-q2kxl.json` | DeepSeek-V4.1-Flash, Unsloth UD-Q2_K_XL experts (`--experts-gguf`) + mainline MXFP4 dense/Engram + DSpark (see below for GGUF-only) | `launch-dsv4.1-flash-ud-q2kxl.sh` |
+| `strata-dsv41-1214-q3q2u.json` | DeepSeek-V4.1-Flash-1214, lossless FP8 dense/MXFP8 Engram + 1-extent `q3q2u` pack (`--pack`) + DSpark + Vision | `launch-dsv4.1-flash-1214.sh` |
+| `strata-dsv41-native.json` | DeepSeek-V4.1-Flash-1017, mainline MXFP4 GGUF dense/Engram + `mxfp4-pack` + DSpark (see below for GGUF-only) | `serve/server.py --config` |
+| `strata-dsv41-ud-q2kxl.json` | DeepSeek-V4.1-Flash-1017, Unsloth UD-Q2_K_XL experts (`--experts-gguf`) + mainline MXFP4 dense/Engram + DSpark (see below for GGUF-only) | `serve/server.py --config` |
 | `strata-dsv4.json` | DeepSeek-V4-Flash | `serve/server.py --config` |
 | `strata-glm.json` | GLM-5.3-Flash | `serve/server.py --config` |
 | `strata-mimo.json` | MiMo-V2.6-Flash | `serve/server.py --config` |

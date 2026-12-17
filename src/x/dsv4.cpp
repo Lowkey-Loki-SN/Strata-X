@@ -482,14 +482,15 @@ void Stage::route(int il, int T, const int32_t* tok_d, const float* pen) {
 /// moex (DSV41_BACKLOG #112), opt-in STRATA_DSV41_ROUTE_PUBLISH=1: a decode window's route() and the doorbell's publish of
 /// its ids and activations in one launch (dsv4_route_publish: the same ids and weights) - false where it does not apply, the
 /// caller then running both
-bool Stage::route_publish(int il, int T, const int32_t* tok_d, const float* pen) {
+bool Stage::route_publish(int il, int T, const int32_t* tok_d, const float* pen, bool skip_x) {
     if (hp.arch == Arch::ernie) {   // moex (the ERNIE-5.5 hill-climb): one token's routing and publish in one launch (route's
                                     // ernie_route_w and the doorbell_publish of the ids and the experts' input, the same bits)
         const Layer& l = L[(size_t) il];
         const bool lat = (bool) l.r_down;
         const int nx = lat ? (int) hp.ex() : (int) hp.n_embd;
         return ernie_route_publish_w(router, l.probs_b.f(), l.exp_scale.f(), (int) hp.E_of(il), (int) hp.k_of(il), ids, wts,
-                                     lat ? hxl : cur, T * nx, dd_ids, dd_x, dd_seq, d_pub_cnt, T, s);
+                                     skip_x ? nullptr : (lat ? hxl : cur), skip_x ? 0 : T * nx, dd_ids, skip_x ? nullptr : dd_x,
+                                     dd_seq, d_pub_cnt, T, s);
     }
     static const bool on = [] { return ssd_policy::ssd_env_flag("ROUTE_PUBLISH", false); }();
     if (hp.arch == Arch::inkling2) {
@@ -522,7 +523,8 @@ bool Stage::route_publish(int il, int T, const int32_t* tok_d, const float* pen)
     }
     const bool strong_pub = m.strong_cache_on() && !hash && pen != nullptr && dd_strong != nullptr;
     return dsv4_route_publish(router, hash ? nullptr : (l.probs_b ? l.probs_b.f() : nullptr), hash, E, k, hp.ew_scale, ids, wts, T, s,
-                              hash ? nullptr : pen, hp.v41, cur, T * (int) hp.n_embd, dd_ids, dd_x, dd_seq, d_pub_cnt,
+                              hash ? nullptr : pen, hp.v41, skip_x ? nullptr : cur, skip_x ? 0 : T * (int) hp.n_embd,
+                              dd_ids, skip_x ? nullptr : dd_x, dd_seq, d_pub_cnt,
                               strong_pub ? dd_strong : nullptr, strong_pub ? m.route_margin : 0.0f);
 }
 

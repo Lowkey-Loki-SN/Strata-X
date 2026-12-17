@@ -475,9 +475,10 @@ __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __res
         const int sc_shift_high = 2 * (isc / 4);
         const int sc_high = ((scales[8 + isc_high] >> sc_shift_high) & 3) << 4;
         const int sc = (sc_low | sc_high) - 32;
-        const int vil = (vl >> (2 * i)) & 0x03030303;
-        const int vih = ((vh >> i) << 2) & 0x04040404;
-        const int vi = __vsubss4(vil, vih);
+        // Exact signed 3-bit unpack without emulated __vsubss4: vil in [0..3], bit=1 -> | 0xFC gives [-4..-1]
+        const uint32_t vil = (static_cast<uint32_t>(vl) >> (2 * i)) & 0x03030303u;
+        const uint32_t vih = ((static_cast<uint32_t>(vh) >> i) & 0x01010101u) * 0xFCu;
+        const int vi = static_cast<int>(vil | vih);
         sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
     }
     return d3 * sumf;
@@ -539,70 +540,64 @@ __global__ void native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w,
     }
 }
 
-// The pinned nonlinear IQ4 codebook and its CUDA two-stage byte lookup. The
-// explicit alignment satisfies the four 32-bit table loads; values are unchanged.
-__device__ __align__(4) int8_t iq4nl_values[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-};
-
+// The pinned nonlinear IQ4 codebook as compile-time uint32_t immediates (zero LDG loads on CUDA/HIP).
+// {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
 __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
+    constexpr uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
 #if defined(STRATA_HIP_GFX906)
-    // AMD: llama.cpp's HIP lookup (see iq_kernels.cu get_int_from_table_16): 4 v_perm_b32 per 8 values
-    const uint32_t* v32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
     const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
-    const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
-    const uint32_t ol = __builtin_amdgcn_perm(v32[1], v32[0], q_odd & 0x07070707u);
-    const uint32_t eh = __builtin_amdgcn_perm(v32[3], v32[2], q_even & 0x07070707u);
-    const uint32_t oh = __builtin_amdgcn_perm(v32[3], v32[2], q_odd & 0x07070707u);
+    const uint32_t el = __builtin_amdgcn_perm(t1, t0, q_even & 0x07070707u);
+    const uint32_t ol = __builtin_amdgcn_perm(t1, t0, q_odd & 0x07070707u);
+    const uint32_t eh = __builtin_amdgcn_perm(t3, t2, q_even & 0x07070707u);
+    const uint32_t oh = __builtin_amdgcn_perm(t3, t2, q_odd & 0x07070707u);
     return make_int2((int) __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1)),
                      (int) __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1)));
 #else
-    const uint32_t* table32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
     uint32_t tmp[2];
-    const uint32_t low_high_selection_indices = 0x32103210 | ((q4 & 0x88888888) >> 1);
+    const uint32_t low_high_selection_indices = 0x32103210u | ((static_cast<uint32_t>(q4) & 0x88888888u) >> 1);
 #pragma unroll
     for (uint32_t i = 0; i < 2; ++i) {
         const uint32_t shift = 16 * i;
-        const uint32_t low = __byte_perm(table32[0], table32[1], q4 >> shift);
-        const uint32_t high = __byte_perm(table32[2], table32[3], q4 >> shift);
+        const uint32_t low = __byte_perm(t0, t1, static_cast<uint32_t>(q4) >> shift);
+        const uint32_t high = __byte_perm(t2, t3, static_cast<uint32_t>(q4) >> shift);
         tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
     }
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
 #endif
 }
 
-// moex: MXFP4 - ggml's kvalues_mxfp4 (E2M1 codes as twice their value) and E8M0 scale (ggml_cuda_e8m0_to_fp32;
-// the 0.5 of vec_dot_mxfp4_q8_1 undoes the doubling).  Same lookup as IQ4_NL's, another table.
-__device__ __align__(4) int8_t mxfp4_values[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
-
+// moex: MXFP4 - ggml's kvalues_mxfp4 (E2M1 codes as twice their value) as compile-time uint32_t immediates.
+// {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}
 __device__ __forceinline__ int load_int_b1(const void* ptr, int i32) {
-    const auto* x = static_cast<const uint8_t*>(ptr);
-    int value = x[4 * i32 + 0] << 0;
-    value |= x[4 * i32 + 1] << 8;
-    value |= x[4 * i32 + 2] << 16;
-    value |= x[4 * i32 + 3] << 24;
-    return value;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(static_cast<const uint8_t*>(ptr) + 4 * i32);
+    const uint32_t shift = static_cast<uint32_t>(addr & 3u) * 8u;
+    const auto* aligned = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3u));
+    if (shift == 0u) return static_cast<int>(aligned[0]);
+#if defined(__HIP_PLATFORM_AMD__)
+    return static_cast<int>((aligned[0] >> shift) | (aligned[1] << (32u - shift)));
+#else
+    return static_cast<int>(__funnelshift_r(aligned[0], aligned[1], shift));
+#endif
 }
 
 __device__ __forceinline__ int2 mxfp4_table_lookup(int q4) {
+    constexpr uint32_t t0 = 0x03020100u, t1 = 0x0c080604u, t2 = 0xfdfeff00u, t3 = 0xf4f8fafcu;
 #if defined(STRATA_HIP_GFX906)
-    const uint32_t* v32 = reinterpret_cast<const uint32_t*>(mxfp4_values);
     const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
-    const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
-    const uint32_t ol = __builtin_amdgcn_perm(v32[1], v32[0], q_odd & 0x07070707u);
-    const uint32_t eh = __builtin_amdgcn_perm(v32[3], v32[2], q_even & 0x07070707u);
-    const uint32_t oh = __builtin_amdgcn_perm(v32[3], v32[2], q_odd & 0x07070707u);
+    const uint32_t el = __builtin_amdgcn_perm(t1, t0, q_even & 0x07070707u);
+    const uint32_t ol = __builtin_amdgcn_perm(t1, t0, q_odd & 0x07070707u);
+    const uint32_t eh = __builtin_amdgcn_perm(t3, t2, q_even & 0x07070707u);
+    const uint32_t oh = __builtin_amdgcn_perm(t3, t2, q_odd & 0x07070707u);
     return make_int2((int) __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1)),
                      (int) __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1)));
 #else
-    const uint32_t* table32 = reinterpret_cast<const uint32_t*>(mxfp4_values);
     uint32_t tmp[2];
-    const uint32_t low_high_selection_indices = 0x32103210 | ((q4 & 0x88888888) >> 1);
+    const uint32_t low_high_selection_indices = 0x32103210u | ((static_cast<uint32_t>(q4) & 0x88888888u) >> 1);
 #pragma unroll
     for (uint32_t i = 0; i < 2; ++i) {
         const uint32_t shift = 16 * i;
-        const uint32_t low = __byte_perm(table32[0], table32[1], q4 >> shift);
-        const uint32_t high = __byte_perm(table32[2], table32[3], q4 >> shift);
+        const uint32_t low = __byte_perm(t0, t1, static_cast<uint32_t>(q4) >> shift);
+        const uint32_t high = __byte_perm(t2, t3, static_cast<uint32_t>(q4) >> shift);
         tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
     }
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
@@ -1182,54 +1177,86 @@ struct NVFP4Traits {
         return sum;
     }
 };
-struct Q2KTraits {   // moex
+struct Q2KTraits {   // moex: load & unpack scales, quants, and dm ONCE per block (reused across all colliding tokens)
     using Block = Q2KBlock;
     static constexpr int DIV = 256, T = 16, KBY = 8, BPI = WARPS * WARP / 16;
     __device__ static int kqs(int tid) { return tid % 16; }
-    struct W { int v; half2 dm; const uint8_t* scales; int bq8_offset; };
+    struct W { int vi[4]; int sc[4]; int m[4]; float2 dm; int bq8_offset; };
     __device__ static W load(const Block* __restrict__ w, int iqs) {
         W r;
         r.bq8_offset = 4 * (iqs / 8);
-        r.scales = w->scales + (iqs - iqs % 8 + (iqs % 8) / 4);
-        r.v = reinterpret_cast<const int*>(w->qs)[iqs];
-        r.dm = w->dm;
+        const int scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
+        const uint32_t* sp = reinterpret_cast<const uint32_t*>(w->scales + (scale_offset & ~1));
+        const uint32_t s0 = sp[0], s1 = sp[1];
+        const int sh = (scale_offset & 1) * 8;
+        const int sb[4] = {
+            int((s0 >> sh) & 0xffu),
+            int((s0 >> (sh + 16)) & 0xffu),
+            int((s1 >> sh) & 0xffu),
+            int((s1 >> (sh + 16)) & 0xffu),
+        };
+        const int v = reinterpret_cast<const int*>(w->qs)[iqs];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            r.vi[i] = (v >> (2 * i)) & 0x03030303;
+            r.sc[i] = sb[i] & 0xF;
+            r.m[i] = (sb[i] >> 4) * 0x01010101;
+        }
+        r.dm = __half22float2(w->dm);
         return r;
     }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
-        int u[4];
-        float d8[4];
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+        const int qi = iqs % 8;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            u[i] = reinterpret_cast<const int*>(x[r.bq8_offset + i].qs)[iqs % 8];
-            d8[i] = __low2float(x[r.bq8_offset + i].ds);
+            const int u = reinterpret_cast<const int*>(x[r.bq8_offset + i].qs)[qi];
+            const float d8 = __low2float(x[r.bq8_offset + i].ds);
+            sumf_d += d8 * (STRATA_DP4A(r.vi[i], u, 0) * r.sc[i]);
+            sumf_m += d8 * STRATA_DP4A(r.m[i], u, 0);
         }
-        return q2_q8_dot_impl(r.v, u, r.scales, r.dm, d8);
+        return r.dm.x * sumf_d - r.dm.y * sumf_m;
     }
 };
-struct Q3KTraits {
+struct Q3KTraits {   // load & unpack scales and signed 3-bit weights ONCE per block (reused across all colliding tokens)
     using Block = Q3KBlock;
     static constexpr int DIV = 256, T = 16, KBY = 8, BPI = WARPS * WARP / 16;
     __device__ static int kqs(int tid) { return tid % 16; }
-    struct W { int vl, vh; float d; const uint8_t* scales; int scale_offset, bq8_offset; };
+    struct W { int vi[4]; int sc[4]; float d; int bq8_offset; };
     __device__ static W load(const Block* __restrict__ w, int iqs) {
         W r;
         r.bq8_offset = 4 * (iqs / 8);
-        r.scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
+        const int scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
         r.d = w->d;
-        r.vl = load_int_b2(w->qs, iqs);
-        r.vh = ~load_int_b2(w->hmask, iqs % 8) >> r.bq8_offset;
-        r.scales = w->scales;
+        const uint32_t vl = static_cast<uint32_t>(load_int_b2(w->qs, iqs));
+        const uint32_t vh = static_cast<uint32_t>(~load_int_b2(w->hmask, iqs % 8) >> r.bq8_offset);
+        const uint32_t s0 = static_cast<uint32_t>(load_int_b2(w->scales, 0));
+        const uint32_t s1 = static_cast<uint32_t>(load_int_b2(w->scales, 1));
+        const uint32_t s2 = static_cast<uint32_t>(load_int_b2(w->scales, 2));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int isc = scale_offset + 2 * i;
+            const uint32_t sl = (i < 2) ? s0 : s1;
+            const int sc_low = int((sl >> ((isc & 3) * 8 + 4 * (isc >> 3))) & 0xfu);
+            const int sc_high = int(((s2 >> ((isc & 3) * 8 + 2 * (isc >> 2))) & 3u) << 4);
+            r.sc[i] = (sc_low | sc_high) - 32;
+            const uint32_t vil = (vl >> (2 * i)) & 0x03030303u;
+            const uint32_t vih = ((vh >> i) & 0x01010101u) * 0xFCu;
+            r.vi[i] = static_cast<int>(vil | vih);
+        }
         return r;
     }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
-        int u[4];
-        float d8[4];
+        float sumf = 0.0f;
+        const int qi = iqs % 8;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            u[i] = reinterpret_cast<const int*>(x[r.bq8_offset + i].qs)[iqs % 8];
-            d8[i] = __low2float(x[r.bq8_offset + i].ds);
+            const int u = reinterpret_cast<const int*>(x[r.bq8_offset + i].qs)[qi];
+            const float d8 = __low2float(x[r.bq8_offset + i].ds);
+            sumf += d8 * (STRATA_DP4A(r.vi[i], u, 0) * r.sc[i]);
         }
-        return q3_q8_dot_impl(r.vl, r.vh, u, r.scales, r.scale_offset, r.d, d8);
+        return r.d * sumf;
     }
 };
 struct Q6KTraits {
@@ -1724,17 +1751,31 @@ __global__ void coalesce_hit_slots_kernel(const int32_t* __restrict__ slot, int 
                                           int32_t* __restrict__ grp_slot, int32_t* __restrict__ grp_cnt,
                                           int32_t* __restrict__ grp_pairs) {
     if (n_pairs <= 128) {
+        __shared__ int32_t s_in[128];
         __shared__ int32_t s_slot[128];
         __shared__ int32_t s_cnt[128];
-        if (threadIdx.x == 0) {
-            int ng = 0;
-            for (int p = 0; p < n_pairs; ++p) {
-                const int sl = slot[p];
-                if (sl < 0) continue;
-                int g = -1;
-                for (int i = 0; i < ng; ++i) {
-                    if (s_slot[i] == sl && s_cnt[i] < 8) { g = i; break; }
+        const int lane = int(threadIdx.x);
+        for (int i = lane; i < n_pairs; i += 32) {
+            s_in[i] = slot[i];
+            s_slot[i] = -1;
+            s_cnt[i] = 0;
+        }
+        __syncwarp();
+        int ng = 0;
+        for (int p = 0; p < n_pairs; ++p) {
+            const int sl = s_in[p];
+            if (sl < 0) continue;
+            int g = -1;
+            for (int base = 0; base < ng; base += 32) {
+                const int idx = base + lane;
+                const bool hit = (idx < ng) && (s_slot[idx] == sl) && (s_cnt[idx] < 8);
+                const unsigned mask = __ballot_sync(0xffffffffu, hit);
+                if (mask) {
+                    g = base + (__ffs(int(mask)) - 1);
+                    break;
                 }
+            }
+            if (lane == 0) {
                 if (g < 0) {
                     g = ng++;
                     s_slot[g] = sl;
@@ -1743,13 +1784,10 @@ __global__ void coalesce_hit_slots_kernel(const int32_t* __restrict__ slot, int 
                 const int c = s_cnt[g]++;
                 grp_pairs[g * 8 + c] = p;
             }
-            for (int i = ng; i < n_pairs; ++i) {
-                s_slot[i] = -1;
-                s_cnt[i] = 0;
-            }
+            ng = __shfl_sync(0xffffffffu, ng, 0);
+            __syncwarp();
         }
-        __syncthreads();
-        for (int i = int(threadIdx.x); i < n_pairs; i += int(blockDim.x)) {
+        for (int i = lane; i < n_pairs; i += 32) {
             grp_slot[i] = s_slot[i];
             grp_cnt[i] = s_cnt[i];
         }
@@ -2005,27 +2043,12 @@ struct IlQ3K {
             x.u(b, iqs % 8, u[i]);
             x.scales(b, d8[i]);
         }
-        // q3_q8_dot_impl's arithmetic with the column-independent part done once: the four scales, and the four sets of
-        // signed values (vil - vih, vih = 4 where the high bit is set, is vil | 0xFC in that byte: vil is 0..3, so nothing
-        // saturates and it is __vsubss4's result)
-        int vi[4], sc[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int isc = r.scale_offset + 2 * i;
-            const int isc_low = isc % 8;
-            const int sc_shift_low = 4 * (isc / 8);
-            const int sc_low = (r.scales[isc_low] >> sc_shift_low) & 0xf;
-            const int isc_high = isc % 4;
-            const int sc_shift_high = 2 * (isc / 4);
-            const int sc_high = ((r.scales[8 + isc_high] >> sc_shift_high) & 3) << 4;
-            sc[i] = (sc_low | sc_high) - 32;
-            vi[i] = ((r.vl >> (2 * i)) & 0x03030303) | (((r.vh >> i) & 0x01010101) * 252);
-        }
+        // Q3KTraits::load already unpacked the 4 signed 3-bit weight quads (r.vi) and 6-bit scales (r.sc) once.
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             float sumf = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) sumf += d8[i][c] * (STRATA_DP4A(vi[i], u[i][c], 0) * sc[i]);
+            for (int i = 0; i < 4; ++i) sumf += d8[i][c] * (STRATA_DP4A(r.vi[i], u[i][c], 0) * r.sc[i]);
             out[c] = r.d * sumf;
         }
     }

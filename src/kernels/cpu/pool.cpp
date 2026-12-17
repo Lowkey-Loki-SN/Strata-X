@@ -523,12 +523,13 @@ void ExpertPool::worker(int id) {
         //
         // After `kSpinBeforeSleep` with no work the worker sleeps instead (issue #4).  The clock is read once
         // every 1024 pauses, so the spin itself is unchanged.
-        const auto parked_at = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point parked_at{};
         uint32_t spins = 0;
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
             _mm_pause();
             if ((++spins & 1023u) != 0) continue;
+            if (spins == 1024u) { parked_at = std::chrono::steady_clock::now(); continue; }
             if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) continue;
             std::unique_lock<std::mutex> lk(sleep_mu_);
             wstate_[(size_t) id].s.store(kSleeping, std::memory_order_relaxed);
@@ -630,12 +631,14 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         explicit PackGenGuard(uint64_t g, bool on) : active(on) { if (active) native_act_pack_gen_set(g); }
         ~PackGenGuard() { if (active) native_act_pack_gen_set(0); }
     } pack_guard(pack_gen_.load(std::memory_order_acquire), mode_ == 5 || mode_ == 6 || mode_ == 8 || mode_ == 9);
+    if (id < 0) hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+    uint32_t local_done = 0;
     for (;;) {
         const int ci = claim(epoch);
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].s.store(ci, std::memory_order_relaxed);
-        else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
+        else hstate_.store(ci, std::memory_order_relaxed);
         if (mode_ == 0) {
             const ExpertJob& j = jobs_[i];
             s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
@@ -649,14 +652,19 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const int e = (int) i / parts_b_, part = (int) i % parts_b_;
             const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
-        } else if (mode_ == 9) {   // opt-in STRATA_POOL_PIPELINE=2: cache-line-aligned per-expert slices
+        } else if (mode_ == 9) {   // opt-in STRATA_POOL_PIPELINE=2: cache-line-aligned wave-of-4 expert-major slices
             if ((int64_t) i < mtasks_gu_) {
                 const int per = (int) nfmt_->n_ff;
+                const int nb_w = mtasks_gu_ / p_gu_;
                 int e, ti;
-                if (mtasks_gu_ >= 4 * p_gu_) {   // nb >= 4: cross-expert spread across aligned slices for full DRAM bank ILP
-                    const int gi = spread_ ? (int) ((int64_t) i * mspread_gu_ % mtasks_gu_) : (int) i;
-                    e = gi / p_gu_;
-                    ti = gi - e * p_gu_;
+                if (nb_w >= 4) {   // wave-of-4 spread: 4-expert DRAM bank ILP while letting early waves finish before down
+                    const int wtasks = 4 * p_gu_;
+                    const int w = (int) i / wtasks, wi = (int) i - w * wtasks;
+                    const int e0 = w * 4, ew = std::min(4, nb_w - e0), wt = ew * p_gu_;
+                    const int st = (ew == 4) ? mspread_gu_ : mspread_gu_last_;
+                    const int gi = spread_ ? (int) ((int64_t) wi * st % wt) : wi;
+                    e = e0 + gi / p_gu_;
+                    ti = gi - (gi / p_gu_) * p_gu_;
                 } else {   // nb <= 3: expert-major order with intra-expert spread so expert 0 finishes early
                     e = (int) i / p_gu_;
                     const int pt = (int) i - e * p_gu_;
@@ -672,11 +680,16 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             } else {
                 const int k = (int) ((int64_t) i - mtasks_gu_);
                 const int per = (int) nfmt_->n_embd;
+                const int nb_w = mtasks_dn_ / p_dn_;
                 int e, ti;
-                if (mtasks_dn_ >= 4 * p_dn_) {
-                    const int gi = spread_ ? (int) ((int64_t) k * mspread_dn_ % mtasks_dn_) : k;
-                    e = gi / p_dn_;
-                    ti = gi - e * p_dn_;
+                if (nb_w >= 4) {
+                    const int wtasks = 4 * p_dn_;
+                    const int w = k / wtasks, wi = k - w * wtasks;
+                    const int e0 = w * 4, ew = std::min(4, nb_w - e0), wt = ew * p_dn_;
+                    const int st = (ew == 4) ? mspread_dn_ : mspread_dn_last_;
+                    const int gi = spread_ ? (int) ((int64_t) wi * st % wt) : wi;
+                    e = e0 + gi / p_dn_;
+                    ti = gi - (gi / p_dn_) * p_dn_;
                 } else {
                     e = k / p_dn_;
                     const int pt = k - e * p_dn_;
@@ -741,14 +754,18 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     s2_expert_gu_rows_multi(mjobs_[e].blob, mjobs_[e].act, mjobs_[e].nt, ff, r0, r1);
                 } else {
                     const ActQ* a2[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
+                    for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &split_multi_a2_[(size_t) e].a2[t];
                     s2_expert_down_rows_multi(mjobs_[e].blob, a2, mjobs_[e].nt, mjobs_[e].out, r0, r1);
                 }
                 r += r1 - r0;
             }
         }
-        done_.fetch_add(1, std::memory_order_release);
+        if ((++local_done & 7u) == 0) {
+            done_.fetch_add(local_done, std::memory_order_release);
+            local_done = 0;
+        }
     }
+    if (local_done) done_.fetch_add(local_done, std::memory_order_release);
 }
 
 /// moex (DSV41_BACKLOG #94): expert e's gate/up rows [r0, r1) (mode 5) or its down rows (6) - the native phases' work, shared
@@ -786,7 +803,7 @@ void ExpertPool::native_rows(int mode, int e, int r0, int r1) {
     } else if (q2_native_kernels(nfmt_->d_type)) {
         // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
         const ActQ* a2[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
+        for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &split_multi_a2_[(size_t) e].a2[t];
         q2_rows_any(mjobs_[e].blob + nfmt_->down_off, nfmt_->d_row, (int) (nfmt_->n_ff / 64), a2,
                     mjobs_[e].nt, mjobs_[e].out, r0, r1);
     } else {
@@ -801,7 +818,7 @@ void ExpertPool::native_rows(int mode, int e, int r0, int r1) {
 void ExpertPool::native_quant_expert(int e) {
     const NativeFmt& f = *nfmt_;
     for (int t = 0; t < mjobs_[e].nt; ++t)
-        if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+        if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_a2_[(size_t) e].a2[t]);
         else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
 }
 
@@ -854,6 +871,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
             run_split(single.data() + i, (int) (std::min)((size_t) kMaxSplit, single.size() - i));
         return;
     }
+    if (split_multi_a2_.size() < (size_t) kMaxSplitMulti) split_multi_a2_.resize((size_t) kMaxSplitMulti);
     const auto t0 = std::chrono::steady_clock::now();
     mjobs_ = jobs;
     mrows_ = (int64_t) n * FF;
@@ -862,7 +880,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     const auto t1 = std::chrono::steady_clock::now();
     for (int e = 0; e < n; ++e)
         for (int t = 0; t < jobs[e].nt; ++t)
-            act_quant_q8_1(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+            act_quant_q8_1(split_multi_[(size_t) e].ff[t], FF, split_multi_a2_[(size_t) e].a2[t]);
     const auto t2 = std::chrono::steady_clock::now();
     mrows_ = (int64_t) n * H;
     mtasks_ = phase_tasks(mrows_);
@@ -897,6 +915,8 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                      (long long) f.n_ff, kPoolMaxFF);
         std::abort();
     }
+    if (q2_native_kernels(f.d_type) && split_multi_a2_.size() < (size_t) kMaxSplitMulti)
+        split_multi_a2_.resize((size_t) kMaxSplitMulti);
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
     static std::atomic<uint64_t> g_pack_gen{0};
@@ -905,17 +925,19 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         pack_gen_.store(g_pack_gen.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_release);
-        if (pipeline_ == 2) {   // opt-in STRATA_POOL_PIPELINE=2: cache-line-aligned per-expert slices, expert-major order
+        if (pipeline_ == 2) {   // opt-in STRATA_POOL_PIPELINE=2: cache-line-aligned wave-of-4 expert-major slices
             const int threads = n_ + (host_works_ ? 1 : 0);
             auto stride = [&](int tasks) {
+                if (tasks <= 1) return 1;
                 int st = (std::max)(1, tasks / (std::max)(1, threads));
                 while (std::gcd(st, tasks) != 1) ++st;
                 return st;
             };
             auto plan_per = [&](int64_t per, int& p_out, int& rpt_out) {
                 const int align = (per >= 32 && (per % 32) == 0 && nb >= 2) ? 32 : ((per >= 16 && (per % 16) == 0) ? 16 : 1);
-                // Keep per-expert slices 16/32-row aligned and bounded so atomics stay low across nb=1..96.
-                const int target_total = tasks_ > 0 ? tasks_ : (nb == 1 ? 128 : (std::min)(512, nb * 64));
+                // Keep per-expert slices 16/32-row aligned and cap task count on tiny nb=1..2 batches (e.g. DSpark misses)
+                const int cap = (nb <= 2) ? (nb * (std::max)(threads * 3, 64)) : 512;
+                const int target_total = tasks_ > 0 ? (std::min)(tasks_, cap) : (nb == 1 ? 64 : (std::min)(512, nb * 64));
                 const int target_p = (std::max)(1, (target_total + nb - 1) / nb);
                 int rpt = (int) ((per + target_p - 1) / target_p);
                 rpt = ((rpt + align - 1) / align) * align;
@@ -929,8 +951,11 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             plan_per(f.n_embd, p_dn_, rpt_dn_);
             mtasks_gu_ = nb * p_gu_;
             mtasks_dn_ = nb * p_dn_;
-            mspread_gu_ = spread_ ? stride(nb >= 4 ? mtasks_gu_ : p_gu_) : 1;
-            mspread_dn_ = spread_ ? stride(nb >= 4 ? mtasks_dn_ : p_dn_) : 1;
+            const int rem = nb & 3;
+            mspread_gu_ = spread_ ? stride(nb >= 4 ? 4 * p_gu_ : p_gu_) : 1;
+            mspread_dn_ = spread_ ? stride(nb >= 4 ? 4 * p_dn_ : p_dn_) : 1;
+            mspread_gu_last_ = (spread_ && nb >= 4 && rem > 0) ? stride(rem * p_gu_) : 1;
+            mspread_dn_last_ = (spread_ && nb >= 4 && rem > 0) ? stride(rem * p_dn_) : 1;
             for (int e = 0; e < nb; ++e) {
                 pipe_[(size_t) e].gu_left.store(f.n_ff, std::memory_order_relaxed);
                 pipe_[(size_t) e].dn_ready.store(0, std::memory_order_relaxed);
@@ -975,7 +1000,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto b = std::chrono::steady_clock::now();
         for (int e = 0; e < nb; ++e)
             for (int t = 0; t < mjobs_[e].nt; ++t)
-                if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+                if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_a2_[(size_t) e].a2[t]);
                 else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;

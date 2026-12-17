@@ -875,7 +875,11 @@ void Engine::Impl::EgRowCache::init(int row_bytes, uint64_t bytes) {
 }
 
 namespace {
-inline uint64_t eg_set_of(uint64_t row, uint64_t n_sets) { return (row * 0x9E3779B97F4A7C15ull >> 17) % n_sets; }
+// Lemire fast range reduction: avoids 40-cycle 64-bit integer division while preserving 100% of n_sets cache capacity.
+inline uint64_t eg_set_of(uint64_t row, uint64_t n_sets) {
+    const uint64_t h = row * 0x9E3779B97F4A7C15ull;
+    return (uint64_t) (((unsigned __int128) h * (unsigned __int128) n_sets) >> 64);
+}
 inline bool eg_clock_on() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DSV41_EG_CLOCK");
@@ -887,7 +891,7 @@ inline bool eg_clock_on() {
 
 bool Engine::Impl::EgRowCache::get(uint64_t row, uint8_t* out) {
     const uint64_t s = eg_set_of(row, n_sets);
-    std::lock_guard<std::mutex> g(lk[s % kStripes].mu);
+    std::lock_guard<std::mutex> g(lk[s & (kStripes - 1)].mu);
     for (int w = 0; w < 4; ++w)
         if (key[s * 4 + w] == row + 1) {
             if (eg_clock_on()) victim[s] |= (uint8_t) (1u << (2 + w));   // 4-way Clock reference bit
@@ -901,7 +905,7 @@ bool Engine::Impl::EgRowCache::get(uint64_t row, uint8_t* out) {
 
 bool Engine::Impl::EgRowCache::has(uint64_t row) {
     const uint64_t s = eg_set_of(row, n_sets);
-    std::lock_guard<std::mutex> g(lk[s % kStripes].mu);
+    std::lock_guard<std::mutex> g(lk[s & (kStripes - 1)].mu);
     for (int w = 0; w < 4; ++w)
         if (key[s * 4 + w] == row + 1) return true;
     return false;
@@ -909,7 +913,7 @@ bool Engine::Impl::EgRowCache::has(uint64_t row) {
 
 void Engine::Impl::EgRowCache::put(uint64_t row, const uint8_t* in) {
     const uint64_t s = eg_set_of(row, n_sets);
-    std::lock_guard<std::mutex> g(lk[s % kStripes].mu);
+    std::lock_guard<std::mutex> g(lk[s & (kStripes - 1)].mu);
     int w = -1;
     for (int i = 0; i < 4 && w < 0; ++i)
         if (key[s * 4 + i] == row + 1 || key[s * 4 + i] == 0) w = i;   // (two threads may bring the same row: one way)

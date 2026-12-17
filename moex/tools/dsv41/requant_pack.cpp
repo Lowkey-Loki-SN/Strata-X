@@ -194,6 +194,8 @@ int main(int argc, char** argv) {
         if (fi < 0) die("cannot open " + in);
         const int fo = open((out + ".part").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fo < 0) die("cannot create " + out + ".part");
+        // Pre-allocate contiguous extents before concurrent pwrite workers start (avoids ext4 fragmentation).
+        (void) posix_fallocate(fo, 0, (off_t) ((uint64_t) n_experts * L.stride));
         const auto t0 = std::chrono::steady_clock::now();
         std::atomic<int> next_e{0};
         std::atomic<bool> bad{false};

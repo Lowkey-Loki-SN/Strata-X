@@ -49,15 +49,21 @@ __device__ __forceinline__ float warp_sum(float v) {
 constexpr int kPackComp = 288;   ///< a compressed row's bytes: 256 of codes, 32 E4M3 scales (one per 16 values)
 constexpr int kPackLid = 80;     ///< an index key's: 64 of codes, 4 UE8M0 scales (one per 32), 12 of padding
 
-__device__ __forceinline__ float e2m1_val(uint32_t c) {
-    const uint32_t m = c & 7u;
-    const float a = m < 4u ? 0.5f * (float) m : m == 7u ? 6.0f : (float) (m - 2u);
-    return (c & 8u) ? -a : a;
-}
+static __constant__ float kE2M1Lut[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+__device__ __forceinline__ float e2m1_val(uint32_t c) { return kE2M1Lut[c & 15u]; }
 __device__ __forceinline__ float e4m3_val(uint32_t b) {
-    __nv_fp8_e4m3 f;
-    f.__x = (__nv_fp8_storage_t) b;
-    return (float) f;
+    const uint32_t ab = b & 0x7Fu;
+    const uint32_t sign = (b & 0x80u) << 24;
+    if (__builtin_expect(ab >= 8u && ab != 0x7Fu, 1)) {
+        const uint32_t exp = ab >> 3;
+        const uint32_t mant = ab & 7u;
+        return __uint_as_float(sign | ((exp + 120u) << 23) | (mant << 20));
+    }
+    if (ab == 0x7Fu) return __uint_as_float(0x7fc00000u);
+    return __uint_as_float(sign | __float_as_uint((float) ab * 0.001953125f));
 }
 __device__ __forceinline__ float ue8m0_val(uint32_t b) { return __uint_as_float(b << 23); }   // (Project Maya's, MIT; THIRD_PARTY_NOTICES.md)
 /// The halves of the 8 values whose codes are the nibbles of `codes` (value j at bits 4j) and whose scale is `sc`
@@ -65,8 +71,8 @@ __device__ __forceinline__ uint4 unpack8(uint32_t codes, float sc) {
     uint32_t w[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const __half2 h = __halves2half2(__float2half_rn(e2m1_val((codes >> (8 * j)) & 15u) * sc),
-                                         __float2half_rn(e2m1_val((codes >> (8 * j + 4)) & 15u) * sc));
+        const __half2 h = __floats2half2_rn(kE2M1Lut[(codes >> (8 * j)) & 15u] * sc,
+                                            kE2M1Lut[(codes >> (8 * j + 4)) & 15u] * sc);
         w[j] = *reinterpret_cast<const uint32_t*>(&h);
     }
     return make_uint4(w[0], w[1], w[2], w[3]);
@@ -265,11 +271,30 @@ __device__ __forceinline__ float block_sum256(float v) {
     return r;
 }
 
+__device__ __forceinline__ float fq_pow2_ceil_log2(float v) {
+    const uint32_t b = __float_as_uint(v);
+    const int e = (int) ((b >> 23) & 0xFFu) - 127 + ((b & 0x7FFFFFu) != 0u ? 1 : 0);
+    return __uint_as_float((uint32_t) (e + 127) << 23);
+}
+__device__ __forceinline__ float fq_fp8_warp32(float v) {
+    float a = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    a = fmaxf(a, 1e-4f);
+    const float s = fq_pow2_ceil_log2(a * (1.0f / 448.0f));
+    const uint32_t e = (__float_as_uint(s) >> 23) & 0xFFu;
+    const float q0 = (e >= 1u && e <= 253u) ? (v * __uint_as_float((254u - e) << 23)) : (v / s);
+    const float q = fminf(fmaxf(q0, -448.0f), 448.0f);
+    const __nv_fp8_e4m3 f(q);
+    return (float) f * s;
+}
+
 /// moex (the ERNIE-5.5 hill-climb): a row's RMS norm (kernels.cu rms_norm_kernel<256>: thread t's squares of values t, t + 256
 /// in turn, block_sum<256>, 1 / sqrtf(s / cols + eps), the product, the weight), then rope_kernel's in-place rotation of its pairs
-/// [offs / 2, offs / 2 + 32) and, with STORE (one row a token), raw_store_kernel's half copy into the ring - one block a row, each
-/// step the kernel it replaces line for line: the same bits.  cols == kD
-template <bool STORE>
+/// [offs / 2, offs / 2 + 32), optional DSV4.1 FP8 fake-quant (FQ_FP8: 32-elem blocks, exact fq_fp8_kernel arithmetic), and with
+/// STORE (one row a token), raw_store_kernel's half copy into the ring - one block a row, each step the kernel it replaces line
+/// for line: the same bits.  cols == kD
+template <bool STORE, bool FQ_FP8 = false>
 __global__ void __launch_bounds__(256) norm_rope_kernel(float* __restrict__ x, const float* __restrict__ w, int cols, float eps, int rows,
                                                         int offs, RopeK rk, int64_t pos0_arg, const int64_t* __restrict__ pos_ptr,
                                                         __half* __restrict__ ring, int ring_rows) {
@@ -299,11 +324,55 @@ __global__ void __launch_bounds__(256) norm_rope_kernel(float* __restrict__ x, c
         row[2 * i + 1] = o.y;
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < cols; i += 256) xr[i] = row[i];
+    if constexpr (FQ_FP8) {
+        // 16 contiguous 32-element blocks per row (kD = 512): each of the 8 warps handles 2 blocks.
+        const int lane = (int) (threadIdx.x & 31);
+        for (int base = (int) (threadIdx.x & ~31); base < kD; base += 256) {
+            const int idx = base + lane;
+            const float qv = fq_fp8_warp32(row[idx]);
+            row[idx] = qv;
+            xr[idx] = qv;
+        }
+        __syncthreads();
+    } else {
+        for (int i = threadIdx.x; i < cols; i += 256) xr[i] = row[i];
+    }
     if constexpr (STORE) {   // raw_store_kernel: token r at position pos + r, set_rows' RNE
         const int64_t p = pos_of(pos_ptr, pos0_arg) + r;
         half2* dst = reinterpret_cast<half2*>(ring + (size_t) (p % ring_rows) * kD);
         for (int i = threadIdx.x; i < kD / 2; i += 256) dst[i] = __float22half2_rn(make_float2(row[2 * i], row[2 * i + 1]));
+    }
+}
+
+/// Fused inverse RoPE + DSV4.1 FP8 fake-quant + optional (T, G, H/G, kD) -> (G, T, H/G, kD) permute.
+/// One CTA of 256 threads per (token t, head h), kD = 512: 100% bit-exact with dsv4_rope(inv) + dsv41_fq_fp8 + permute_abc.
+__global__ void __launch_bounds__(256)
+derope_fq_fp8_permute_kernel(const float* __restrict__ x, float* __restrict__ dst, int T, int H, int G, int offs,
+                             RopeK rk, int64_t pos0_arg, const int64_t* __restrict__ pos_ptr) {
+    __shared__ float row[kD];
+    const int r = (int) blockIdx.x;   // r = t * H + h
+    const int t = r / H, h = r % H;
+    const float* src = x + (size_t) r * kD;
+    for (int i = (int) threadIdx.x; i < kD; i += 256) row[i] = src[i];
+    __syncthreads();
+    if (threadIdx.x < kRopePairs) {
+        const int k = (int) threadIdx.x, i = offs / 2 + k;
+        const float pos = (float) (pos_of(pos_ptr, pos0_arg) + t);
+        float c, sn;
+        rope_cs(rk, pos, k, c, sn);
+        const float2 v = make_float2(row[2 * i], row[2 * i + 1]);
+        const float2 o = make_float2(__fmaf_rn(v.x, c, -__fmul_rn(v.y, sn)), __fmaf_rn(v.y, c, __fmul_rn(v.x, sn)));
+        row[2 * i] = o.x;
+        row[2 * i + 1] = o.y;
+    }
+    __syncthreads();
+    const int hpg = H / G;
+    const int g = h / hpg, hl = h % hpg;
+    float* out = dst + (size_t) (((size_t) g * T + t) * hpg + hl) * kD;
+    const int lane = (int) (threadIdx.x & 31);
+    for (int base = (int) (threadIdx.x & ~31); base < kD; base += 256) {
+        const int idx = base + lane;
+        out[idx] = fq_fp8_warp32(row[idx]);
     }
 }
 
@@ -1900,8 +1969,19 @@ __global__ void __launch_bounds__(1024) route_publish_kernel(const float* __rest
                                                              volatile uint32_t* __restrict__ m_seq, uint32_t* __restrict__ d_cnt,
                                                              uint8_t* __restrict__ m_strong, float strong_margin) {
     const int t = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (t >= T) {   // the activations' copy (doorbell_publish_kernel's), by the warps that route nothing
-        for (int i = threadIdx.x - T * 32; i < n_x; i += blockDim.x - T * 32) m_x[i] = x[i];
+    if (t >= T) {   // the activations' copy (doorbell_publish_kernel's), by the warps that route nothing (float4 when aligned)
+        if (x != nullptr && m_x != nullptr && n_x > 0) {
+            const int tid = (int) threadIdx.x - T * 32;
+            const int stride = (int) blockDim.x - T * 32;
+            if ((n_x & 3) == 0 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(m_x)) & 15u) == 0) {
+                const float4* x4 = reinterpret_cast<const float4*>(x);
+                float4* mx4 = reinterpret_cast<float4*>(m_x);
+                const int n4 = n_x >> 2;
+                for (int i = tid; i < n4; i += stride) mx4[i] = x4[i];
+            } else {
+                for (int i = tid; i < n_x; i += stride) m_x[i] = x[i];
+            }
+        }
     } else {
         const float* lg = logits + (size_t) t * E;
         const bool do_scale = scale != 0.0f && scale != 1.0f;
@@ -2090,7 +2170,7 @@ void dsv4_raw_store(const float* kv, uint16_t* ring, int ring_rows, int64_t pos0
 }
 
 bool dsv4_norm_rope(float* x, const float* w, int T, int rows, int cols, float eps, int offs, const Dsv4Rope& p, int64_t pos0,
-                    void* stream, const int64_t* pos_dev, uint16_t* ring, int ring_rows) {
+                    void* stream, const int64_t* pos_dev, uint16_t* ring, int ring_rows, bool fq_fp8) {
     static const bool on = [] {   // moex (the hill-climb): STRATA_DSV4_NORM_ROPE=0 - the norm, the rope and the store apart
         const char* e = std::getenv("STRATA_DSV4_NORM_ROPE");
         return !(e && e[0] == '0');
@@ -2099,14 +2179,31 @@ bool dsv4_norm_rope(float* x, const float* w, int T, int rows, int cols, float e
     if (T <= 0 || rows <= 0) return true;
     const int64_t n_rows = (int64_t) T * rows;
     if (n_rows > 0x7fffffff) return false;
-    if (ring)
-        norm_rope_kernel<true><<<(unsigned) n_rows, 256, 0, st(stream)>>>(x, w, cols, eps, rows, offs, rope_consts(p, false), pos0, pos_dev,
-                                                                         reinterpret_cast<__half*>(ring), ring_rows);
+    if (ring && fq_fp8)
+        norm_rope_kernel<true, true><<<(unsigned) n_rows, 256, 0, st(stream)>>>(x, w, cols, eps, rows, offs, rope_consts(p, false), pos0, pos_dev,
+                                                                                reinterpret_cast<__half*>(ring), ring_rows);
+    else if (ring)
+        norm_rope_kernel<true, false><<<(unsigned) n_rows, 256, 0, st(stream)>>>(x, w, cols, eps, rows, offs, rope_consts(p, false), pos0, pos_dev,
+                                                                                 reinterpret_cast<__half*>(ring), ring_rows);
+    else if (fq_fp8)
+        norm_rope_kernel<false, true><<<(unsigned) n_rows, 256, 0, st(stream)>>>(x, w, cols, eps, rows, offs, rope_consts(p, false), pos0,
+                                                                                 pos_dev, nullptr, 0);
     else
-        norm_rope_kernel<false><<<(unsigned) n_rows, 256, 0, st(stream)>>>(x, w, cols, eps, rows, offs, rope_consts(p, false), pos0,
-                                                                          pos_dev, nullptr, 0);
+        norm_rope_kernel<false, false><<<(unsigned) n_rows, 256, 0, st(stream)>>>(x, w, cols, eps, rows, offs, rope_consts(p, false), pos0,
+                                                                                  pos_dev, nullptr, 0);
     check_launch("dsv4_norm_rope");
     return true;
+}
+
+void dsv4_derope_fq_fp8_permute(const float* x, float* dst, int T, int H, int G, int offs, const Dsv4Rope& p,
+                                int64_t pos0, void* stream, const int64_t* pos_dev) {
+    if (T <= 0 || H <= 0) return;
+    if (G <= 0 || (H % G) != 0 || offs % 2 || offs < 0 || offs + kRopeDims > kD)
+        throw std::runtime_error("dsv4_derope_fq_fp8_permute: invalid H/G/offs");
+    const int64_t n_rows = (int64_t) T * H;
+    derope_fq_fp8_permute_kernel<<<(unsigned) n_rows, 256, 0, st(stream)>>>(
+        x, dst, T, H, G, offs, rope_consts(p, true), pos0, pos_dev);
+    check_launch("dsv4_derope_fq_fp8_permute");
 }
 
 Dsv4Compressor dsv4_csa() { return Dsv4Compressor{4, 8, 2, 512, false}; }
@@ -2216,8 +2313,18 @@ bool dsv4_lid_scores_mma(const float* iq, const uint16_t* lid_k, const float* w,
     // moex (§56 C): with a candidate list a token's tiles are its candidates', at most ccap blocks of them
     const int tiles = clist ? (int) std::min<int64_t>((ccap + kLmRows / cbsize - 1) / (kLmRows / cbsize), (rows + kLmRows - 1) / kLmRows)
                             : (int) ((rows + kLmRows - 1) / kLmRows);
-    // ~2 blocks per SM in total (68-SM card): a block's q fragments (64 KB of loads) amortize over many tiles
-    const int per_token = std::max(1, std::min(tiles, 136 / T));
+    // ~2 blocks per SM in total (queried dynamically from the active GPU; bit-exact per-row outputs)
+    static int sm_cnt[64] = {};
+    int dev = 0, sms = 68;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        if (sm_cnt[dev] == 0) {
+            int n = 68;
+            if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0) sm_cnt[dev] = n;
+            else sm_cnt[dev] = 68;
+        }
+        sms = sm_cnt[dev];
+    }
+    const int per_token = std::max(1, std::min(tiles, (2 * sms) / T));
     const __half* K = reinterpret_cast<const __half*>(lid_k);
     const dim3 grid(T, per_token);
     if (heads != kLidHeads && heads != 32) throw std::runtime_error("dsv4_lid_scores_mma: 64 heads, or V4.1's 32");
@@ -2265,18 +2372,29 @@ void dsv4_lid_select(const float* score, int max_rows, int top_k, int32_t* sel, 
 }
 
 int dsv4_attn_splits(int T) {
-    // moex (#36c), opt-in: STRATA_DSV4_ATTN_SPLITS=N splits every decode window's keys N ways, whatever its rows (1 .. 8) - a
-    // row's attention then sums its keys in the same order in a window of 8 as alone (the default below gives a single step 32
-    // parts and a window of 8 four: the same products, added up in another order).  A prompt sub-batch keeps the default: its
-    // split-K scratch is sized for that (stage.cpp, at most 31 rows)
+    // moex (#36c), opt-in: STRATA_DSV4_ATTN_SPLITS=N (1..32) splits every decode window's keys N ways, or "auto" to scale
+    // target blocks to 2*SM_count of the active GPU (default keeps 128 for byte-identical defaults).
     static const int fixed = [] {
         const char* e = std::getenv("STRATA_DSV4_ATTN_SPLITS");
-        return e ? std::clamp(std::atoi(e), 1, 32) : 0;
+        if (!e || !*e) return 0;
+        if (e[0] == 'a' || e[0] == 'A') return -1;
+        return std::clamp(std::atoi(e), 1, 32);
     }();
     if (fixed > 0 && T <= 8) return fixed;
-    // ~128 blocks of (split, 16 heads, token) in total, measured best on a 68-SM card (both kernels, T = 1..8, 640 to
-    // 8320 keys: more splits only add partials to merge); 1 from T = 32 on (no scratch)
-    return std::max(1, std::min(32, 128 / (4 * std::max(T, 1))));
+    int target_blks = 128;
+    if (fixed < 0) {
+        static int sm_cnt[64] = {};
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+            if (sm_cnt[dev] == 0) {
+                int n = 64;
+                if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0) sm_cnt[dev] = n;
+                else sm_cnt[dev] = 64;
+            }
+            target_blks = 2 * sm_cnt[dev];
+        }
+    }
+    return std::max(1, std::min(32, target_blks / (4 * std::max(T, 1))));
 }
 
 std::size_t dsv4_attn_scratch_bytes(int T) {
@@ -2443,6 +2561,8 @@ bool dsv4_route_publish(const float* logits, const float* bias, const int32_t* h
         else if (epl <= 2) route_publish_kernel<2, false, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
         else if (epl <= 4) route_publish_kernel<4, false, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
         else if (epl <= 8) route_publish_kernel<8, false, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 12 && pre) route_publish_kernel<12, true, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 12) route_publish_kernel<12, false, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
         else if (epl <= 16 && pre) route_publish_kernel<16, true, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
         else if (epl <= 16) route_publish_kernel<16, false, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
         else route_publish_kernel<32, false, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
@@ -2451,6 +2571,8 @@ bool dsv4_route_publish(const float* logits, const float* bias, const int32_t* h
         else if (epl <= 2) route_publish_kernel<2><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
         else if (epl <= 4) route_publish_kernel<4><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
         else if (epl <= 8) route_publish_kernel<8><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 12 && pre) route_publish_kernel<12, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
+        else if (epl <= 12) route_publish_kernel<12><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
         else if (epl <= 16 && pre) route_publish_kernel<16, true><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
         else if (epl <= 16) route_publish_kernel<16><<<1, 1024, 0, st(stream)>>>(RP_ARGS);
         else route_publish_kernel<32><<<1, 1024, 0, st(stream)>>>(RP_ARGS);

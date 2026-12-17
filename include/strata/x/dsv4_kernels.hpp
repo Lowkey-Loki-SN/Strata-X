@@ -83,10 +83,15 @@ void dsv4_hadamard(const float* x, float* y, int rows, int n, void* stream);
 void dsv4_raw_store(const float* kv, uint16_t* ring, int ring_rows, int64_t pos0, int T, void* stream,
                     const int64_t* pos_dev = nullptr);
 /// moex (the ERNIE-5.5 hill-climb): rms_norm (rows of cols = 512, weight w or none) then dsv4_rope's in-place rotation at offs,
-/// and with a ring (rows == 1) dsv4_raw_store - in one launch, the same bits; false (nothing launched) where it does not apply
-/// or with STRATA_DSV4_NORM_ROPE=0
+/// optional DSV4.1 FP8 fake-quant (`fq_fp8`, 32-elem blocks), and with a ring (rows == 1) dsv4_raw_store - in one launch,
+/// the same bits; false (nothing launched) where it does not apply or with STRATA_DSV4_NORM_ROPE=0
 bool dsv4_norm_rope(float* x, const float* w, int T, int rows, int cols, float eps, int offs, const Dsv4Rope& p, int64_t pos0,
-                    void* stream, const int64_t* pos_dev = nullptr, uint16_t* ring = nullptr, int ring_rows = 0);
+                    void* stream, const int64_t* pos_dev = nullptr, uint16_t* ring = nullptr, int ring_rows = 0,
+                    bool fq_fp8 = false);
+/// Fused inverse RoPE + DSV4.1 FP8 fake-quant + optional (T, G, H/G * 512) -> (G, T, H/G * 512) permute for attention output:
+/// replaces dsv4_rope(inv) + dsv41_fq_fp8 + permute_abc with one launch (100% bit-exact). dst may alias x when T == 1 or G == 1.
+void dsv4_derope_fq_fp8_permute(const float* x, float* dst, int T, int H, int G, int offs, const Dsv4Rope& p,
+                                int64_t pos0, void* stream, const int64_t* pos_dev = nullptr);
 
 // ------------------------------------------------------------------ KV compressors (DSV4_SPEC 3.5)
 

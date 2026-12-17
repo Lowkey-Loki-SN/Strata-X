@@ -829,7 +829,11 @@ bool Engine::Impl::init_draft_q4_head(std::string& err) {
         }
     }
 
-    if (head_lo > 0 && stages.size() == 2) {
+    static const bool draft_unsplit = [] {
+        const char* e = std::getenv("STRATA_DSV41_DRAFT_HEAD_UNSPLIT");
+        return e && e[0] == '1';
+    }();
+    if (!draft_unsplit && head_lo > 0 && stages.size() == 2) {
         const int64_t V0 = head_lo, V1 = V - V0;
         const size_t b0 = (size_t) V0 * q4_row, b1 = (size_t) V1 * q4_row;
         Stage& g0 = *stages[0];
@@ -1276,7 +1280,8 @@ bool Engine::Impl::load_dspark_v41(std::string& err) {
         !(lg.dsp_tmp = lg.dalloc<float>((size_t) (lg.dsp_rows * n), err)) || !(lg.dsp_g = lg.dalloc<float>((size_t) (lg.dsp_rows * n), err)) ||
         !(lg.dsp_logits = lg.dalloc<float>((size_t) kTmax * V, err)) || !(lg.dsp_bias = lg.dalloc<float>((size_t) V, err)) ||
         !(lg.dsp_cin = lg.dalloc<float>((size_t) kTmax * (n + rank), err)) || !(lg.dsp_cout = lg.dalloc<float>((size_t) kTmax, err)) ||
-        !(lg.dsp_dprev = lg.dalloc<int32_t>((size_t) kTmax + 1, err)) || !(lg.dsp_dprob = lg.dalloc<float>((size_t) kTmax, err)))
+        !(lg.dsp_dprev = lg.dalloc<int32_t>((size_t) kTmax + 1, err)) || !(lg.dsp_dprob = lg.dalloc<float>((size_t) kTmax, err)) ||
+        !(lg.dsp_ap_scratch = lg.dalloc<uint8_t>(argmax_prob_scratch_bytes(1), err)))
         return false;
     const bool dsp_map = (std::getenv("STRATA_DSV41_ARENA_MAPPED") && std::getenv("STRATA_DSV41_ARENA_MAPPED")[0] == '1') ||
                          ssd_policy::ssd_env_flag("SPEC_OPT", false) ||
@@ -1572,28 +1577,50 @@ bool Engine::Impl::load_engram(std::string& err) {
                     const int T = h->T, cap = h->cap, r0 = h->r0;
                     uint8_t* buf = h->buf;
                     lk.unlock();
-                    std::string e2;
-                    h->ok = eg_rows(pos0, T, buf, cap, r0, e2);
+                    const bool split_p = eg_late_layer2 >= 0 && eg && eg->L >= 2;
+                    std::string e1, e2;
+                    bool ok1 = true, ok2 = true;
+                    if (split_p) {
+                        ok1 = eg_rows(pos0, T, buf, cap, r0, e1, 0, 1);
+                    } else {
+                        ok1 = eg_rows(pos0, T, buf, cap, r0, e1);
+                    }
                     {   // (a test: STRATA_X_EG_FAIL=N - the N-th fetch reports a failure; speed_ab.py F)
                         static const int64_t fail_at = std::getenv("STRATA_X_EG_FAIL") ? std::atoll(std::getenv("STRATA_X_EG_FAIL")) : 0;
                         static int64_t n_job = 0;
                         if (fail_at > 0 && ++n_job == fail_at) {
-                            h->ok = false;
-                            e2 = "the engram rows' fetch failed (STRATA_X_EG_FAIL)";
+                            ok1 = false;
+                            e1 = "the engram rows' fetch failed (STRATA_X_EG_FAIL)";
                         }
                     }
-                    h->err = e2;
-                    {   // (moex §76, eg_ring: a graph already waiting for these rows is told here; a failed fetch tells nothing -
-                        //  the host finds it in eg_help_wait and releases the GPUs)
+                    {   // Phase 1 complete: unblock GPU 0 for layer 1 immediately while Phase 2 (layer 14) runs in background
                         std::lock_guard<std::mutex> lk2(h->mu);
-                        h->done_seq.store(ran, std::memory_order_release);
+                        h->phase1_ok = ok1;
+                        h->phase1_err = e1;
+                        h->phase1_seq.store(ran, std::memory_order_release);
                         if (h->arm && h->arm_seq == ran) {
-                            if (h->ok) {
+                            if (ok1) {
                                 std::atomic_thread_fence(std::memory_order_release);
                                 *h->ring_ptr = h->ring_val;
                             }
                             h->arm = false;
                         }
+                        if (!split_p) {
+                            h->ok = ok1;
+                            h->err = e1;
+                            h->done_seq.store(ran, std::memory_order_release);
+                        }
+                    }
+                    h->done_cv.notify_all();
+                    if (split_p) {
+                        if (ok1) ok2 = eg_rows(pos0, T, buf, cap, r0, e2, 1, eg->L);
+                        {
+                            std::lock_guard<std::mutex> lk2(h->mu);
+                            h->ok = ok1 && ok2;
+                            h->err = ok1 ? e2 : e1;
+                            h->done_seq.store(ran, std::memory_order_release);
+                        }
+                        h->done_cv.notify_all();
                     }
                 }
             });
@@ -1634,6 +1661,28 @@ bool Engine::Impl::load_engram(std::string& err) {
                             eg_ring && il == eg_late_layer ? " - behind the fetch's own word (STRATA_DSV41_EG_RING=0: not this layer's)" : "");
             }
             reset_dev_cache();
+        }
+    }
+    // Split eg_late into Phase 1 (first engram layer, unblocks GPU 0 immediately) + Phase 2 (remaining engram layers in background
+    // across intermediate MoE layers, waited before the MoE layer preceding the second engram layer / its eg_pre_kv host).
+    if (eg_late && eg && eg->L >= 2 && !stages.empty()) {
+        Stage& g0 = *stages[0];
+        int64_t l2 = INT64_MAX;
+        int j2 = -1;
+        for (int j = 0; j < eg->L; ++j) {
+            if (hp.eg_layers[(size_t) j] > eg_late_layer && hp.eg_layers[(size_t) j] < l2) {
+                l2 = hp.eg_layers[(size_t) j];
+                j2 = j;
+            }
+        }
+        if (j2 >= 0) {
+            const int64_t need_by = ((size_t) j2 < g0.eg_pre_kv.size() && g0.eg_pre_kv[(size_t) j2]) ? (l2 - 1) : l2;
+            for (int64_t il = std::min(need_by - 1, g0.le - 1); il > eg_late_layer; --il) {
+                if (hp.is_moe(il)) {
+                    eg_late_layer2 = il;
+                    break;
+                }
+            }
         }
     }
     return true;
@@ -2152,7 +2201,7 @@ bool Engine::Impl::eg_rows_window(const std::vector<EgChunkReq>& reqs, int j0, i
             return fail(err, "engram rows for positions " + std::to_string(q.pos0) + ".." + std::to_string(q.pos0 + q.T - 1) +
                                  " past the context");
         c_off[ci + 1] = c_off[ci] + q.T;
-        c_fill[ci] = (q.pos0 >= f_from || q.pos0 + q.T >= f_end) ? 1 : 0;
+        c_fill[ci] = (q.T <= kTmax || q.pos0 >= f_from || q.pos0 + q.T >= f_end) ? 1 : 0;
     }
     const int64_t T_tot = c_off.back();
     std::vector<int64_t> rows((size_t) T_tot * (size_t) nj * (size_t) C);
@@ -2188,31 +2237,41 @@ bool Engine::Impl::eg_rows_window(const std::vector<EgChunkReq>& reqs, int j0, i
         }
     }
 
-    // 2. Deduplicate distinct rows across ALL chunks of the window per layer j in [j0, j1)
+    // 2. Deduplicate distinct rows across ALL chunks of the window per layer j in [j0, j1), recording direct unique index row_u
     std::vector<std::vector<int64_t>> uq((size_t) nj);
     std::vector<std::vector<uint8_t>> ufill((size_t) nj);
     std::vector<int64_t> ustart((size_t) nj + 1, 0);
+    std::vector<uint32_t> row_u((size_t) T_tot * (size_t) nj * (size_t) C);
+    struct RowEntry {
+        int64_t row;
+        uint32_t orig;
+        uint8_t fl;
+    };
+    std::vector<RowEntry> tmp((size_t) T_tot * (size_t) C);
     for (int jj = 0; jj < nj; ++jj) {
-        std::vector<std::pair<int64_t, uint8_t>> tmp((size_t) T_tot * (size_t) C);
         size_t p = 0;
         for (size_t ci = 0; ci < reqs.size(); ++ci) {
             const uint8_t fl = c_fill[ci];
             for (int64_t t = c_off[ci]; t < c_off[ci + 1]; ++t)
-                for (int c = 0; c < C; ++c)
-                    tmp[p++] = {rows[((size_t) t * (size_t) nj + (size_t) jj) * (size_t) C + (size_t) c], fl};
+                for (int c = 0; c < C; ++c) {
+                    const size_t ridx = ((size_t) t * (size_t) nj + (size_t) jj) * (size_t) C + (size_t) c;
+                    tmp[p++] = {rows[ridx], (uint32_t) ridx, fl};
+                }
         }
-        std::sort(tmp.begin(), tmp.end(), [](const auto& a, const auto& b) {
-            return a.first != b.first ? a.first < b.first : a.second > b.second;   // fill=1 first for same row
+        std::sort(tmp.begin(), tmp.end(), [](const RowEntry& a, const RowEntry& b) {
+            return a.row != b.row ? a.row < b.row : a.fl > b.fl;   // fill=1 first for same row
         });
         auto& u = uq[(size_t) jj];
         auto& uf = ufill[(size_t) jj];
         u.reserve(tmp.size());
         uf.reserve(tmp.size());
-        for (size_t i = 0; i < tmp.size(); ++i)
-            if (u.empty() || u.back() != tmp[i].first) {
-                u.push_back(tmp[i].first);
-                uf.push_back(tmp[i].second);
+        for (size_t i = 0; i < tmp.size(); ++i) {
+            if (u.empty() || u.back() != tmp[i].row) {
+                u.push_back(tmp[i].row);
+                uf.push_back(tmp[i].fl);
             }
+            row_u[tmp[i].orig] = (uint32_t) (u.size() - 1);
+        }
         ustart[(size_t) jj + 1] = ustart[(size_t) jj] + (int64_t) u.size();
     }
     const int64_t nu = ustart[(size_t) nj];
@@ -2269,39 +2328,43 @@ bool Engine::Impl::eg_rows_window(const std::vector<EgChunkReq>& reqs, int j0, i
         return ge && ge[0] == '1';
     }();
     const dsv41::DriveGuard* gd = eg_guard ? dsv41::DriveGuard::get() : nullptr;
-    if (!eg_read_spans_fast(*e.fast, e.gfd, spans, misses, ub.data(), rb, fill_flags, e, gd, eg_need)) return false;
+    if (!spans.empty() && !eg_read_spans_fast(*e.fast, e.gfd, spans, misses, ub.data(), rb, fill_flags, e, gd, eg_need)) return false;
 
-    // 4. Scatter codes + scales into each chunk's destination buffer using the persistent worker pool
+    // 4. Scatter codes + scales into each chunk's destination buffer via direct O(1) index (inline for small decode windows)
     constexpr int kEgScatterThreads = 16;
     const int64_t nrow = T_tot * (int64_t) nj;
-    const int nt = (int) std::min<int64_t>(kEgScatterThreads, std::max<int64_t>(1, nrow));
-    e.fast->parallel_for(nt, [&](int w, int nw) {
-        for (int64_t q = w; q < nrow; q += nw) {
-            const int64_t t_abs = q / nj;
-            const int jj = (int) (q % nj);
-            const int j = j0 + jj;
-            const size_t ci = (size_t) (std::upper_bound(c_off.begin(), c_off.end(), t_abs) - c_off.begin() - 1);
-            const EgChunkReq& rq = reqs[ci];
-            const int t_loc = (int) (t_abs - c_off[ci]);
-            const auto& u = uq[(size_t) jj];
-            uint8_t* base = rq.buf + (size_t) j * rq.cap * e.row_bytes();
-            for (int c = 0; c < C; ++c) {
-                const int64_t row = rows[((size_t) t_abs * (size_t) nj + (size_t) jj) * (size_t) C + (size_t) c];
-                const size_t i = (size_t) (std::lower_bound(u.begin(), u.end(), row) - u.begin());
-                const uint8_t* src = ub.data() + ((size_t) ustart[(size_t) jj] + i) * rb;
-                uint8_t* wd = base + ((size_t) (rq.r0 + t_loc) * C + c) * D;
-                uint8_t* sd = base + (size_t) rq.cap * C * D + ((size_t) (rq.r0 + t_loc) * C + c) * SB;
-                if (e.iq4nl) {
-                    std::memcpy(wd, src, rb);
-                    continue;
-                }
-                for (int b = 0; b < SB; ++b) {
-                    sd[b] = src[(size_t) b * 33];
-                    std::memcpy(wd + (size_t) b * 32, src + (size_t) b * 33 + 1, 32);
-                }
+    auto scatter_one = [&](int64_t q) {
+        const int64_t t_abs = q / nj;
+        const int jj = (int) (q % nj);
+        const int j = j0 + jj;
+        const size_t ci = reqs.size() == 1 ? 0u : (size_t) (std::upper_bound(c_off.begin(), c_off.end(), t_abs) - c_off.begin() - 1);
+        const EgChunkReq& rq = reqs[ci];
+        const int t_loc = (int) (t_abs - c_off[ci]);
+        const size_t u0 = (size_t) ustart[(size_t) jj];
+        uint8_t* base = rq.buf + (size_t) j * rq.cap * e.row_bytes();
+        const size_t rbase = ((size_t) t_abs * (size_t) nj + (size_t) jj) * (size_t) C;
+        for (int c = 0; c < C; ++c) {
+            const uint8_t* src = ub.data() + (u0 + (size_t) row_u[rbase + (size_t) c]) * rb;
+            uint8_t* wd = base + ((size_t) (rq.r0 + t_loc) * C + c) * D;
+            uint8_t* sd = base + (size_t) rq.cap * C * D + ((size_t) (rq.r0 + t_loc) * C + c) * SB;
+            if (e.iq4nl) {
+                std::memcpy(wd, src, rb);
+                continue;
+            }
+            for (int b = 0; b < SB; ++b) {
+                sd[b] = src[(size_t) b * 33];
+                std::memcpy(wd + (size_t) b * 32, src + (size_t) b * 33 + 1, 32);
             }
         }
-    });
+    };
+    if (nrow < 32) {
+        for (int64_t q = 0; q < nrow; ++q) scatter_one(q);
+    } else {
+        const int nt = (int) std::min<int64_t>(kEgScatterThreads, nrow);
+        e.fast->parallel_for(nt, [&](int w, int nw) {
+            for (int64_t q = w; q < nrow; q += nw) scatter_one(q);
+        });
+    }
     static const bool verify = [] {
         const char* v = std::getenv("STRATA_DSV41_EG_VERIFY");
         return v && v[0] == '1';
@@ -2789,8 +2852,8 @@ void Engine::Impl::eg_help_arm(Stage& g) {
     EgHelper& h = *eg_help;
     std::lock_guard<std::mutex> lk(h.mu);
     const uint32_t v = ++g.host_egf;   // this window's wait passes at v (release_gpu_waits takes the device's count after a failure)
-    if (h.done_seq.load(std::memory_order_acquire) >= h.seq) {   // the fetch has ended: its rows are in, or it failed (no word)
-        if (h.ok) {
+    if (h.phase1_seq.load(std::memory_order_acquire) >= h.seq) {   // Phase 1 ended: layer 1 rows are in, or it failed (no word)
+        if (h.phase1_ok) {
             std::atomic_thread_fence(std::memory_order_release);
             *g.db_egf = v;
         }
@@ -2817,15 +2880,24 @@ void Engine::Impl::eg_help_post(int64_t pos0, int T, uint8_t* buf, int cap, int 
     h.cv.notify_one();
 }
 
+bool Engine::Impl::eg_help_wait_phase1(std::string& err) {
+    if (!eg_help) return true;
+    EgHelper& h = *eg_help;
+    std::unique_lock<std::mutex> lk(h.mu);
+    const uint64_t want = h.seq;
+    if (h.phase1_seq.load(std::memory_order_acquire) < want)
+        h.done_cv.wait(lk, [&] { return h.phase1_seq.load(std::memory_order_acquire) >= want; });
+    if (!h.phase1_ok) return fail(err, h.phase1_err);
+    return true;
+}
+
 bool Engine::Impl::eg_help_wait(std::string& err) {
     if (!eg_help) return true;
     EgHelper& h = *eg_help;
-    uint64_t want;
-    {
-        std::lock_guard<std::mutex> lk(h.mu);
-        want = h.seq;
-    }
-    while (h.done_seq.load(std::memory_order_acquire) < want) std::this_thread::yield();
+    std::unique_lock<std::mutex> lk(h.mu);
+    const uint64_t want = h.seq;
+    if (h.done_seq.load(std::memory_order_acquire) < want)
+        h.done_cv.wait(lk, [&] { return h.done_seq.load(std::memory_order_acquire) >= want; });
     if (!h.ok) return fail(err, h.err);
     return true;
 }
@@ -3096,13 +3168,15 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
         dsv4_rope(dq, dq, T, H, D, roff, rp, false, pos0, s, gpos);
         probe("q", il, dq, D, H);
     }
-    // the shared K = V row into the raw ring
+    // the shared K = V row into the raw ring (fused 4->1 bit-exact norm + rope + fq_fp8 + raw_store when !m.rec)
     pj(l.wkv, in, xq, dkv, T);
-    rms_norm(dkv, l.kv_a_norm.f(), dkv, T, D, eps, s);
-    dsv4_rope(dkv, dkv, T, 1, D, roff, rp, false, pos0, s, gpos);
-    dsv41_fq_fp8(dkv, T, D, s);
-    probe("kv", il, dkv, D);
-    dsv4_raw_store(dkv, l.raw, (int) l.raw_rows, pos0, T, s, gpos);
+    if (m.rec || !dsv4_norm_rope(dkv, l.kv_a_norm.f(), T, 1, D, eps, roff, rp, pos0, s, gpos, l.raw, (int) l.raw_rows, true)) {
+        rms_norm(dkv, l.kv_a_norm.f(), dkv, T, D, eps, s);
+        dsv4_rope(dkv, dkv, T, 1, D, roff, rp, false, pos0, s, gpos);
+        dsv41_fq_fp8(dkv, T, D, s);
+        probe("kv", il, dkv, D);
+        dsv4_raw_store(dkv, l.raw, (int) l.raw_rows, pos0, T, s, gpos);
+    }
     const Layer* src = ratio > 0 ? &L[(size_t) hp.kv_src[(size_t) il]] : nullptr;
     struct ForkJoin {   // (moex, §39) the query on the main stream, then the join, once the second stream's part is queued
         Stage& g;
@@ -3157,13 +3231,35 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
     if (ratio > 0 && hp.idx_owner(il)) {
         // q's IH heads in datt (free until the attention), then padded with zero heads (and zero weights) to the kernels' 64
         constexpr int kIH = 64;
+        const bool cand_only = dclist && hp.cand_src >= 0 && il > hp.cand_src && hp.cand_bsize > 0 && 64 % hp.cand_bsize == 0;
+        const bool pre_clist = fork && cand_only && T <= kDsv41ScoreRows;
+        if (fork) {
+            // Overlap idx_proj + scale_f32 (+ cand_list) on s2 with idx_q_b + rope + fq_fp4 on s (disjoint buffers, bit-exact).
+            cudaEventRecord(fork_ev, s);
+            cudaStreamWaitEvent(s2, fork_ev, 0);
+            struct StreamRestore {
+                cudaStream_t& cur;
+                cudaStream_t prev;
+                ~StreamRestore() { cur = prev; }
+            } sr{s, s_main};
+            s = s2;
+            gemv_dt(l.idx_proj, in, dlakv, n, IH, T);
+            scale_f32(dlakv, T * IH, 1.0f / std::sqrt((float) (ID * IH)), s);
+            if (pre_clist)
+                dsv41_cand_list(cand, cbytes, srows, ratio, hp.cand_bsize, dclist, dccount, hp.cand_blocks, pos0, T, s, gpos);
+            cudaEventRecord(join_ev, s2);
+        }
         gemv_dt(l.idx_q_b, qr, datt, Lq, IH * ID, T);
         dsv4_rope(datt, datt, T, IH, ID, ID - nr, m.rope_pc, false, pos0, s, gpos);
         dsv41_fq_fp4(datt, (int64_t) T * IH, ID, 32, false, s);
         probe("idx_q", il, datt, ID, IH);
-        gemv_dt(l.idx_proj, in, dlakv, n, IH, T);
-        scale_f32(dlakv, T * IH, 1.0f / std::sqrt((float) (ID * IH)), s);
-        probe("idx_w", il, dlakv, IH);
+        if (fork) {
+            cudaStreamWaitEvent(s, join_ev, 0);
+        } else {
+            gemv_dt(l.idx_proj, in, dlakv, n, IH, T);
+            scale_f32(dlakv, T * IH, 1.0f / std::sqrt((float) (ID * IH)), s);
+            probe("idx_w", il, dlakv, IH);
+        }
         // moex (DSV41_PLAN §59 P2), STRATA_DSV41_IDX32=1: the tensor-core scores over V4.1's 32 heads, not the padded 64 (the
         // zero heads' half of each tile left out; the same bits) — when dsv4_lid_mma_on() holds, read datt and dlakv directly
         // at stride 32 without zero-filling or 2D-copying into diq / dw
@@ -3185,9 +3281,6 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
         // window is one block): every kernel computes a row on its own, so the blocks give the bits one launch would
         if (gpos && T > kDsv41ScoreRows)   // a graph's positions come from the device: its window must be one block
             throw std::runtime_error("dsv41: a graphed window of more than kDsv41ScoreRows rows");
-        // moex (DSV41_PLAN §56 C), STRATA_DSV41_CAND_ONLY=1: after cand_src, the candidates' rows only (their scores the same
-        // bits; the mask below sets the others to -inf as it does after a full scan, so the top-k is the same)
-        const bool cand_only = dclist && hp.cand_src >= 0 && il > hp.cand_src && hp.cand_bsize > 0 && 64 % hp.cand_bsize == 0;
         for (int b0 = 0; b0 < T; b0 += kDsv41ScoreRows) {
             const int bt = std::min(kDsv41ScoreRows, T - b0);
             const float* biq = (direct32 ? datt : diq) + (size_t) b0 * q_stride * ID;
@@ -3196,7 +3289,8 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
             const int64_t bp = pos0 + b0;
             bool scored = false;
             if (cand_only) {
-                dsv41_cand_list(bcand, cbytes, srows, ratio, hp.cand_bsize, dclist, dccount, hp.cand_blocks, bp, bt, s, gpos);
+                if (!pre_clist)
+                    dsv41_cand_list(bcand, cbytes, srows, ratio, hp.cand_bsize, dclist, dccount, hp.cand_blocks, bp, bt, s, gpos);
                 scored = dsv4_lid_scores_mma(biq, src->lcache, bw, dscore, srows, bp, bt, s, gpos, ratio, kv_pack(), dclist, dccount,
                                              hp.cand_blocks, hp.cand_bsize, lid_heads, q_stride);
             }
@@ -3274,40 +3368,53 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
         dsv4_attn(dq, l.raw, (int) l.raw_rows, comp, ratio, lsel, (int) hp.idx_topk, l.sinks.f(), scale, datt, dapart, pos0, T, s, gpos,
                   nc, cpk);
     probe("attn", il, datt, H * D);
-    dsv4_rope(datt, datt, T, H, D, roff, rp, true, pos0, s, gpos);
-    dsv41_fq_fp8(datt, T, H * D, s);
-    probe("attn_derope", il, datt, D, H);
-    // the grouped low-rank output: group g = heads [8g, 8g + 8) through wo_a's rows [g OL, (g + 1) OL), then wo_b
+    // the grouped low-rank output: fused de-RoPE + FP8 fake-quant + (T, G, gw) -> (G, T, gw) permute (bit-exact, 3->1 launches)
     const int gw = H * D / G;
-    permute_abc(datt, dq, T, G, gw, s);           // (T, G, gw) -> (G, T, gw); q is spent
-    // STRATA_DSV41_HEADS_MMVQ=1 (A/B): a decode window's groups as one native MMVQ each.  heads_q8_0's one launch reads wo_a
-    // (8 groups of 1024 x 4096 Q8_0, 35.7 MB) at ~200 GB/s - 153-194 us a layer, 6-8 ms a token (nsys, 2026-10-18) - where
-    // the native kernel reads wo_b at ~650 GB/s
+    float* wo_a_in = dq;
+    if (!m.rec && D == 512 && (H % G) == 0) {
+        wo_a_in = (T == 1) ? datt : dq;
+        dsv4_derope_fq_fp8_permute(datt, wo_a_in, T, H, G, roff, rp, pos0, s, gpos);
+    } else {
+        dsv4_rope(datt, datt, T, H, D, roff, rp, true, pos0, s, gpos);
+        dsv41_fq_fp8(datt, T, H * D, s);
+        probe("attn_derope", il, datt, D, H);
+        if (T == 1) wo_a_in = datt;
+        else permute_abc(datt, dq, T, G, gw, s);   // (T, G, gw) -> (G, T, gw); q is spent
+    }
+    // STRATA_DSV41_HEADS_MMVQ=1 (A/B): a decode window's groups as one native MMVQ each.
     static const bool heads_mmvq = [] {
         const char* e = std::getenv("STRATA_DSV41_HEADS_MMVQ");
         return e && e[0] == '1';
     }();
-    // moex (DSV41_PLAN §33), opt-in STRATA_DSV41_WOA_BATCH=1: one column's groups in one launch of the same kernel (each
-    // group's rows bitwise its own launch's) - eight launches of 8.5 us each were 68 us of a decode layer
     static const bool woa_batch = [] {
         const char* e = std::getenv("STRATA_DSV41_WOA_BATCH");
         return e && e[0] == '1';
     }();
-    if (heads_mmvq && T <= kTmax && l.wo_a.type == 8) {
-        quant(dq, xq, G * T * gw, 1);
+    static const bool woa_q8_mma = [] {
+        const char* e = std::getenv("STRATA_X_Q8_MMA");
+        return e && e[0] == '1';
+    }();
+    if (l.wo_a.type == 8 && T <= kTmax && (heads_mmvq || (woa_batch && T == 1) || (woa_q8_mma && T >= 4 && (gw & 255) == 0))) {
+        quant(wo_a_in, xq, G * T * gw, 1);
         const size_t head_w = (size_t) OL * kn::native_mmvq_weight_bytes(l.wo_a.type, gw, 1);
-        if (!(woa_batch && T == 1 &&
+        const bool try_mma = woa_q8_mma && T >= 4 && (gw & 255) == 0;
+        if (!(woa_batch && T == 1 && !try_mma &&
               kn::native_q8_0_mmvq_batched(l.wo_a.d, head_w, xq, (size_t) q8(gw), doa_hm, (size_t) OL, gw, OL, G, s)))
-            for (int g = 0; g < G; ++g)
-                kn::native_mmvq(l.wo_a.type, static_cast<const uint8_t*>(l.wo_a.d) + g * head_w,
-                                static_cast<const uint8_t*>(xq) + (size_t) g * T * q8(gw), doa_hm + (size_t) g * T * OL, gw, OL, T, s);
+            for (int g = 0; g < G; ++g) {
+                const uint8_t* wg = static_cast<const uint8_t*>(l.wo_a.d) + g * head_w;
+                const uint8_t* xg = static_cast<const uint8_t*>(xq) + (size_t) g * T * q8(gw);
+                float* yg = doa_hm + (size_t) g * T * OL;
+                if (try_mma && q8_mma_w(wg, xg, yg, gw, OL, T, s)) continue;
+                kn::native_mmvq(l.wo_a.type, wg, xg, yg, gw, OL, T, s);
+            }
     } else {
-        heads_mm(l.wo_a, dq, doa_hm, G, gw, OL, T);   // (G, T, OL)
+        heads_mm(l.wo_a, wo_a_in, doa_hm, G, gw, OL, T);   // (G, T, OL)
     }
     probe("attn_wo_a", il, doa_hm, OL, T, G);
-    permute_abc(doa_hm, doa, G, T, OL, s);        // (T, G * OL)
-    if (pj_needs_q(l.wo_b)) quant(doa, xq, G * OL, T);
-    pj(l.wo_b, doa, xq, out_r, T);
+    const float* wo_b_in = (T == 1 && !m.rec) ? doa_hm : doa;
+    if (wo_b_in == doa) permute_abc(doa_hm, doa, G, T, OL, s);   // (T, G * OL)
+    if (pj_needs_q(l.wo_b)) quant(wo_b_in, xq, G * OL, T);
+    pj(l.wo_b, wo_b_in, xq, out_r, T);
     probe("attn_out", il, out_r, n);
 }
 

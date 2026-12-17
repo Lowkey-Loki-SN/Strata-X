@@ -456,37 +456,24 @@ STRATA_AVX512BW_FN STRATA_ALWAYS_INLINE __mmask64 sign_mask64(__m256i sgn) {
 }
 
 
-// The packed scale dwords [2 J] in the low eight lanes and [2 J + 1] in the high eight.
-template <int J>
-STRATA_AVX512BW_FN STRATA_ALWAYS_INLINE __m512i scale_8to16(__m512i sc_blk) {
-    const __m512i t = _mm512_shuffle_i32x4(sc_blk, sc_blk, (J >= 2) ? 0x55 : 0x00);
-    if constexpr ((J & 1) == 0)
-        return _mm512_mask_shuffle_epi32(_mm512_shuffle_epi32(t, (_MM_PERM_ENUM) 0x00), 0xFF00u, t, (_MM_PERM_ENUM) 0x55);
-    else
-        return _mm512_mask_shuffle_epi32(_mm512_shuffle_epi32(t, (_MM_PERM_ENUM) 0xAA), 0xFF00u, t, (_MM_PERM_ENUM) 0xFF);
-}
-
-
 template <int TY> struct Fmt64One { static constexpr bool ok = false; };
 
 template <> struct Fmt64One<16> {   // IQ2_XXS
     static constexpr bool ok = true;
-    struct Prep { __m512i sc; __m256i sgn; __m256i grid; };
+    struct Prep { __m256i sgn; __m256i grid; };
     // one 64-byte load holds the block's 32 grid bytes and its eight sign-and-scale dwords
     STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE Prep prep(const uint8_t* b) {
         const __m512i raw = _mm512_loadu_si512((const void*) (b + 2));
         const __m512i deint = _mm512_permutexvar_epi32(
             _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15), raw);
         const __m256i w = _mm512_extracti64x4_epi64(deint, 1);
-        const __m256i odd = _mm256_or_si256(_mm256_slli_epi32(_mm256_srli_epi32(w, 28), 1), _mm256_set1_epi32(1));
         return {
-            _mm512_castsi256_si512(_mm256_or_si256(odd, _mm256_slli_epi32(odd, 16))),
             even_signs256(w),
             _mm512_castsi512_si256(deint),
         };
     }
     template <int J>
-    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode(const uint8_t*, const Prep& p, __m512i& g, __mmask64& km, __m512i& sc) {
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode(const uint8_t* b, const Prep& p, __m512i& g, __mmask64& km, __m512i& sc) {
         __m128i gb;
         if constexpr (J == 0) gb = _mm256_castsi256_si128(p.grid);
         else if constexpr (J == 1) gb = _mm_bsrli_si128(_mm256_castsi256_si128(p.grid), 8);
@@ -494,27 +481,28 @@ template <> struct Fmt64One<16> {   // IQ2_XXS
         else gb = _mm_bsrli_si128(_mm256_extracti128_si256(p.grid, 1), 8);
         g = _mm512_i32gather_epi64(_mm256_cvtepu8_epi32(gb), (const long long*) iq2xxs_grid, 8);
         km = sign_mask64<J>(p.sgn);
-        sc = scale_8to16<J>(p.sc);
+        // Load scales via broadcast from odd_scale32 (load port, 0 Port-5 shuffles; bit-exact with scale_8to16)
+        const uint8_t* q = b + 2 + 16 * J;
+        sc = _mm512_mask_set1_epi32(_mm512_set1_epi32((int) odd_scale32.v[q[7] >> 4]), 0xFF00u,
+                                    (int) odd_scale32.v[q[15] >> 4]);
     }
 };
 
 template <> struct Fmt64One<18> {   // IQ3_XXS
     static constexpr bool ok = true;
-    struct Prep { __m512i sc; __m256i sgn; };
+    struct Prep { __m256i sgn; };
     STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE Prep prep(const uint8_t* b) {
         const __m256i w = _mm256_loadu_si256((const __m256i*) (b + 66));
-        const __m256i odd = _mm256_or_si256(_mm256_slli_epi32(_mm256_srli_epi32(w, 28), 1), _mm256_set1_epi32(1));
-        return {
-            _mm512_castsi256_si512(_mm256_or_si256(odd, _mm256_slli_epi32(odd, 16))),
-            even_signs256(w),
-        };
+        return { even_signs256(w) };
     }
     template <int J>
     STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode(const uint8_t* b, const Prep& p, __m512i& g, __mmask64& km, __m512i& sc) {
         g = _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) (b + 2 + 16 * J))),
                                    (const int*) iq3xxs_grid, 4);
         km = sign_mask64<J>(p.sgn);
-        sc = scale_8to16<J>(p.sc);
+        const uint8_t* q = b + 66 + 8 * J;
+        sc = _mm512_mask_set1_epi32(_mm512_set1_epi32((int) odd_scale32.v[q[3] >> 4]), 0xFF00u,
+                                    (int) odd_scale32.v[q[7] >> 4]);
     }
 };
 
@@ -831,9 +819,17 @@ void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
     const __m256i mant = _mm256_set1_epi32(0x007fffff), off = _mm256_set1_epi32(0x00400000);
     const __m256i c127 = _mm256_set1_epi32(127);
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256i ones8 = _mm256_set1_epi8(1), ones16 = _mm256_set1_epi16(1);
     for (int64_t i = 0; i < nb; ++i, x += QK_K) {
-        __m256 m = _mm256_setzero_ps();
-        for (int j = 0; j < QK_K; j += 8) m = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j), absm), m);
+        // 4-way unrolled max-abs: cuts 128-cycle serial vmaxps chain to 32 cycles (bit-exact incl. NaNs)
+        __m256 m0 = _mm256_setzero_ps(), m1 = _mm256_setzero_ps(), m2 = _mm256_setzero_ps(), m3 = _mm256_setzero_ps();
+        for (int j = 0; j < QK_K; j += 32) {
+            m0 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 0), absm), m0);
+            m1 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 8), absm), m1);
+            m2 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 16), absm), m2);
+            m3 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 24), absm), m3);
+        }
+        const __m256 m = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
         __m128 h = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
         h = _mm_max_ps(h, _mm_movehl_ps(h, h));
         h = _mm_max_ss(h, _mm_movehdup_ps(h));
@@ -848,8 +844,12 @@ void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
         for (int j = 0; j < QK_K; j += 8) {
             const int msk = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + j), absm), va, _CMP_EQ_OQ));
             if (msk) {
+#if defined(__GNUC__) || defined(__clang__)
+                const int b = __builtin_ctz((unsigned) msk);
+#else
                 int b = 0;
                 while (!((msk >> b) & 1)) ++b;
+#endif
                 mx = x[j + b];
                 break;
             }
@@ -871,16 +871,15 @@ void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
                 // the same here, so even a degenerate block (iscale overflowing to inf) gives the same bytes
                 v[q] = _mm256_srai_epi32(_mm256_slli_epi32(v[q], 24), 24);
             }
-            for (int q = 0; q < 2; ++q) {   // two 16-value sums
-                const __m256i s = _mm256_add_epi32(v[2 * q], v[2 * q + 1]);
-                __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
-                s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4E));
-                s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xB1));
-                y[i].bsums[j / 16 + q] = (int16_t) _mm_cvtsi128_si32(s4);
-            }
             const __m256i p16a = _mm256_packs_epi32(v[0], v[1]), p16b = _mm256_packs_epi32(v[2], v[3]);
             const __m256i p8 = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p16a, p16b), perm);
             _mm256_storeu_si256((__m256i*) (y[i].qs + j), p8);
+            // Vectorized 16-value bsums directly from ordered signed bytes p8 (lo 128b = [0..15], hi 128b = [16..31])
+            const __m256i s32 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, p8), ones16);
+            __m256i s4 = _mm256_add_epi32(s32, _mm256_shuffle_epi32(s32, 0x4E));
+            s4 = _mm256_add_epi32(s4, _mm256_shuffle_epi32(s4, 0xB1));
+            y[i].bsums[j / 16 + 0] = (int16_t) _mm256_cvtsi256_si32(s4);
+            y[i].bsums[j / 16 + 1] = (int16_t) _mm256_extract_epi32(s4, 4);
         }
         y[i].d = 1 / iscale;
     }

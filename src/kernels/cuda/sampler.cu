@@ -69,16 +69,22 @@ __device__ __forceinline__ float philox_uniform(uint64_t seed, uint64_t counter)
 // probability-sorted list, the noise a token gets does not depend on which other tokens survived the cut, so a
 // drafter whose candidate set differs from the target's still agrees with it on the tokens they share ("support
 // invariant").  The MTP drafter keys on the draft's token id (via sub_to_id), the target on its row's token id.
-__device__ __forceinline__ double gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
+__device__ __forceinline__ uint64_t gumbel_hash(uint64_t seed, uint64_t counter, uint32_t token) {
     uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) token * 0xD1B54A32D192ED03ull);
     z += 0x9E3779B97F4A7C15ull;
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
     z ^= z >> 31;
+    return z;
+}
+__device__ __forceinline__ double gumbel_exp_from_z(uint64_t z) {
     // (0, 1): the top value, (2^53 - 1 + 0.5) / 2^53, rounds to 1.0 and its noise would be 0 (its token wins whatever its logit,
     // once in 2^53 draws) - held at the largest double below 1; every other draw is the same bits as before
     const double u = fmin(((double) (z >> 11) + 0.5) * (1.0 / 9007199254740992.0), 0x1.fffffffffffffp-1);
     return -log(u);
+}
+__device__ __forceinline__ double gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
+    return gumbel_exp_from_z(gumbel_hash(seed, counter, token));
 }
 
 // `count_in_history` and the penalty application, transcribed from `llama_sampler_penalties_apply`.
@@ -755,16 +761,50 @@ __global__ void __launch_bounds__(kFullThreads) sampler_full_part_kernel(const f
         __syncthreads();
     }
     const double inv_t = 1.0 / (double) p.temperature;
+    const float inv_tf = 1.0f / p.temperature;
+    const uint64_t ctr_t = p.counter + (uint64_t) t;
     double bv = -HUGE_VAL;
     int bi = n_vocab;
+    float floor_f = -INFINITY;   // lower bound on warp's best g (updated after iter 0; strict skip keeps exact argmax)
     const uint32_t cut_t = cut ? cut[t] : 0u;   // moex (#56): the row's nucleus, a key (sampler_nuc_kernel<4>); 0: every token
-    for (int v = lo + (int) threadIdx.x; v < hi; v += blockDim.x) {
-        const int c = (use_bits && (bits[(v - lo) >> 5] & (1u << ((v - lo) & 31)))) ? history_count(hrow, hlen, v) : 0;
-        const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], c, p);
-        if (!(s > -INFINITY)) continue;      // -inf and NaN: never picked
-        if (nucleus_key(s) < cut_t) continue;
-        const double g = __dsub_rn(__dmul_rn((double) s, inv_t), log(gumbel_exp(p.seed, p.counter + (uint64_t) t, (uint32_t) v)));
-        if (g > bv) { bv = g; bi = v; }
+    int iter = 0;
+    for (int base = lo; base < hi; base += blockDim.x, ++iter) {
+        const int v = base + (int) threadIdx.x;
+        if (v < hi) {
+            const int c = (use_bits && (bits[(v - lo) >> 5] & (1u << ((v - lo) & 31)))) ? history_count(hrow, hlen, v) : 0;
+            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], c, p);
+            if (s > -INFINITY && nucleus_key(s) >= cut_t) {
+                const uint64_t z = gumbel_hash(p.seed, ctr_t, (uint32_t) v);
+                // Provably exact hash-bound skip of the two FP64 log() calls:
+                // q = top 8 bits of z => u < (q + 1) / 256 => -log(-log(u)) < bound(q).
+                // If sf + bound(q) + margin < floor_f <= best_g_in_warp, this token strictly cannot beat the block's maximum.
+                bool can_skip = false;
+                if (isfinite(floor_f)) {
+                    const uint32_t q = (uint32_t) (z >> 56);
+                    if (q < 254u) {
+                        const float sf = s * inv_tf;
+                        if (isfinite(sf) && fabsf(sf) < 1e30f) {
+                            const float bound = q < 128u ? 0.38f : q < 230u ? 2.25f : 4.86f;
+                            const float margin = fmaxf(fabsf(sf), 1.0f) * 1e-4f + 0.01f;
+                            if (sf + bound + margin < floor_f) can_skip = true;
+                        }
+                    }
+                }
+                if (!can_skip) {
+                    const double g = __dsub_rn(__dmul_rn((double) s, inv_t), log(gumbel_exp_from_z(z)));
+                    if (g > bv) { bv = g; bi = v; }
+                }
+            }
+        }
+        // After iteration 0 (every lane has evaluated at most 1 token), share a rounded-down warp lower bound in FP32
+        // so iterations 1..15 skip ~90-98% of FP64 log(-log(u)) calls (100% bit-exact!).
+        // Loop runs over uniform block tiles so all 32 warp lanes converge on __shfl_xor_sync even when n_vocab % 32 != 0.
+        if (iter == 0) {
+            float lf = (bv > -HUGE_VAL && bv < HUGE_VAL) ? __double2float_rd(bv) : -INFINITY;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) lf = fmaxf(lf, __shfl_xor_sync(0xFFFFFFFFu, lf, off));
+            floor_f = lf;
+        }
     }
     __shared__ double sv[kFullThreads / 32];
     __shared__ int si[kFullThreads / 32];
@@ -1212,6 +1252,30 @@ __global__ void coupled_penalize_kernel(float* __restrict__ logits, int nv, cons
     const int h = strata::core::coupled_hist_len(p.penalty_last_n, cap);
     if (h <= 0) return;
     const int* hrow = ring + strata::core::coupled_hist_start(cap, j, h);
+    if (h <= 256) {
+        // Fast path for normal penalty windows (h <= 256): avoid zeroing the 16 KB full-vocab bitmap.
+        __shared__ int sh_s[256];
+        if ((int) threadIdx.x < h) {
+            const int v = hrow[threadIdx.x];
+            int s = -1;
+            if (v >= 0 && v < id_vocab) {
+                s = id_to_sub != nullptr ? id_to_sub[v] : v;
+                if (s < 0 || s >= nv) s = -1;
+            }
+            sh_s[threadIdx.x] = s;
+        }
+        __syncthreads();
+        if ((int) threadIdx.x < h) {
+            const int s = sh_s[threadIdx.x];
+            if (s >= 0) {
+                bool first = true;
+                for (int k = 0; k < (int) threadIdx.x; ++k)
+                    if (sh_s[k] == s) { first = false; break; }
+                if (first) logits[s] = apply_penalties(logits[s], history_count(hrow, h, hrow[threadIdx.x]), p);
+            }
+        }
+        return;
+    }
     extern __shared__ unsigned int seen[];
     const int words = (nv + 31) / 32;
     for (int w = threadIdx.x; w < words; w += blockDim.x) seen[w] = 0u;
@@ -1777,8 +1841,9 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
         std::fprintf(stderr, "coupled_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
         std::exit(1);
     }
-    coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
-                                                                                           id_vocab, params, ring, cap, j);
+    const unsigned pen_smem = cap <= 256 ? 0u : (unsigned) ((nv + 31) / 32) * sizeof(unsigned);
+    coupled_penalize_kernel<<<1, 1024, pen_smem, s>>>(logits, nv, id_to_sub,
+                                                      id_vocab, params, ring, cap, j);
     coupled_check("coupled_penalize");
     // the selection of the split sampler, unchanged: every 4,096-logit block's first `kpart` (the widest list,
     // since the request's top_k is only known on the device), penalties already applied above
@@ -1825,8 +1890,9 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
         std::fprintf(stderr, "spec_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
         std::exit(1);
     }
-    coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
-                                                                                           id_vocab, params, ring, cap, j);
+    const unsigned pen_smem = cap <= 256 ? 0u : (unsigned) ((nv + 31) / 32) * sizeof(unsigned);
+    coupled_penalize_kernel<<<1, 1024, pen_smem, s>>>(logits, nv, id_to_sub,
+                                                      id_vocab, params, ring, cap, j);
     coupled_check("spec_penalize");
     sampler_split_part_kernel<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
         logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);
