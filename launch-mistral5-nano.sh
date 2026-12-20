@@ -1,0 +1,94 @@
+#!/bin/sh
+# Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview, GGUF arch mistral5; strata-mistral5-nano-mxfp4.json)
+# from our lossless MXFP4 GGUF set with speculative drafting from its MTP block (--spec 2, the template's) and Pixtral
+# GPU vision.
+# Make strata-mistral5-nano-mxfp4.json from the template in moex/configs/strata-mistral5-nano-mxfp4.json
+# (moex/configs/README.md).  One server at a time: refuses to start while another Strata server is running, or before
+# every shard named by "-m", the tokenizer directory, and the engine binary exist.
+# Optional server arguments are forwarded unchanged; no arguments keeps the config/default loopback host (127.0.0.1).
+# Local (unchanged): ./launch-mistral5-nano.sh
+# Non-loopback bind: STRATA_API_KEY='your-secret-key' ./launch-mistral5-nano.sh --host 0.0.0.0
+# Use STRATA_API_KEY (keeps the secret out of ps) or --api-key with any non-loopback --host argument; this guard
+# checks CLI flags and STRATA_API_KEY only (not "host" or "api_key" in the run config).
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
+. moex/env.sh
+cfg="$STRATA_X_ROOT/strata-mistral5-nano-mxfp4.json"
+me=launch-mistral5-nano.sh
+bind_host=""
+has_key=""
+[ -n "${STRATA_API_KEY:-}" ] && has_key=1
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--host" ]; then
+        bind_host=$arg; prev=""; continue
+    elif [ "$prev" = "--api-key" ]; then
+        [ -n "$arg" ] && has_key=1
+        prev=""; continue
+    fi
+    case "$arg" in
+        --ho|--hos|--host) prev="--host" ;;
+        --ho=*|--hos=*|--host=*) bind_host=${arg#*=} ;;
+        --api-k|--api-ke|--api-key) prev="--api-key" ;;
+        --api-k=*|--api-ke=*|--api-key=*) [ -n "${arg#*=}" ] && has_key=1 ;;
+    esac
+done
+case "$bind_host" in
+    ""|127.0.0.1|localhost|::1) ;;
+    *)
+        if [ -z "$has_key" ]; then
+            echo "$me: refusing non-loopback --host '$bind_host' without STRATA_API_KEY or --api-key" >&2
+            exit 1
+        fi
+        ;;
+esac
+if pgrep -f "serve/server.py --engine strata" >/dev/null 2>&1; then
+    echo "$me: a Strata server is running - stop it first (Ctrl+C in its terminal)" >&2
+    exit 1
+fi
+if [ ! -f "$cfg" ]; then
+    echo "$me: the run config $cfg is missing (make it from moex/configs/strata-mistral5-nano-mxfp4.json)" >&2
+    exit 1
+fi
+model=$("$STRATA_PYTHON" -c 'import json, sys; a = json.load(open(sys.argv[1])).get("args", []); i = a.index("-m"); print(a[i + 1])' "$cfg" 2>/dev/null)
+if [ -z "$model" ]; then
+    echo "$me: $(basename "$cfg") names no model (\"-m\" in its args)" >&2
+    exit 1
+fi
+case "$model" in
+    *-00001-of-[0-9][0-9][0-9][0-9][0-9].gguf)
+        base=${model%-00001-of-*}
+        k=${model##*-of-}
+        k=${k%.gguf}
+        n=$(echo "$k" | sed 's/^0*//')
+        if [ -z "$n" ] || [ "$n" -le 0 ]; then
+            echo "$me: invalid shard count in model path $model" >&2
+            exit 1
+        fi
+        i=1
+        while [ "$i" -le "$n" ]; do
+            if [ ! -f "$base-$(printf %05d "$i")-of-$k.gguf" ]; then
+                echo "$me: file $i of $n of the GGUF set $(basename "$base") is not complete yet" >&2
+                exit 1
+            fi
+            i=$((i + 1))
+        done ;;
+    *)
+        if [ ! -f "$model" ]; then
+            echo "$me: the GGUF file $model that $(basename "$cfg") names is not there" >&2
+            exit 1
+        fi ;;
+esac
+tok=$("$STRATA_PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("tokenizer", ""))' "$cfg" 2>/dev/null)
+if [ -z "$tok" ]; then
+    tok="$STRATA_X_DATA/tokenizers/mistral5"
+fi
+if [ ! -d "$tok" ]; then
+    echo "$me: the tokenizer directory $tok is missing (tools/strata_tokenizer_families.py --tekken tekken.json --out ...)" >&2
+    exit 1
+fi
+exe=$("$STRATA_PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("exe", ""))' "$cfg" 2>/dev/null)
+if [ ! -x "$exe" ]; then
+    echo "$me: the engine ${exe:-(none)} that $(basename "$cfg") names is missing" >&2
+    exit 1
+fi
+exec systemd-run --user --scope --quiet --collect -- "$STRATA_PYTHON" "$STRATA_X_ROOT/serve/server.py" "--engine" "strata" "--config" "$cfg" "--port" "1234" "$@"

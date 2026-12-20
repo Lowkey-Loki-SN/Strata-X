@@ -178,7 +178,10 @@ class Dialect:
       * thoughts_field - a past assistant turn's reasoning is read from `thoughts` first, even empty (ERNIE-5.5's encoder);
       * parallel_option - a request that allows one call (one_call_only: `parallel_tool_calls: false`, Anthropic's
         `disable_parallel_tool_use`) reaches the template as parallel_tool_calls False and its reply keeps its first call
-        only (FirstCallOnly), as ERNIE-5.5's server constrains it to one."""
+        only (FirstCallOnly), as ERNIE-5.5's server constrains it to one;
+      * v15_users - the user messages as mistral-common's V15 normalizer and encoder take them (Mistral 5;
+        _v15_user_messages): consecutive user messages one, their text parts coalesced, then a trailing picture after
+        text only goes first (_maybe_put_image_first) - images_of then gives the pictures in that order."""
     call_ids: bool = False
     late_system: bool = False
     text_join: str = ""
@@ -190,6 +193,7 @@ class Dialect:
     think_split: tuple = ()
     thoughts_field: bool = False
     parallel_option: bool = False
+    v15_users: bool = False
 
     @property
     def switches(self) -> tuple:
@@ -260,6 +264,66 @@ def _parts_of(content, join: str = ""):
         elif part.get("type") in TEXT_PARTS and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
     return items
+
+
+def _coalesce_parts(contents: list, msg_join: str = "\n\n", part_join: str = ""):
+    """mistral-common 1.11.7's _aggregate_content_chunks_impl on the template's contents (strings or part lists), as its
+    V15 normalizer calls it (InstructRequestNormalizerV15: no separator between one message's text parts, a blank line
+    between messages'): adjacent text joined, empty texts and contents dropped, a picture kept in its place.  A string
+    when only text is left, else the parts."""
+    out, cur = [], []
+
+    def flush():
+        if cur:
+            out.append({"type": "text", "text": "".join(cur)})
+            cur.clear()
+
+    for content in contents:
+        new_msg = bool(cur)
+        if not content:
+            continue
+        if isinstance(content, str):
+            cur.append((msg_join if new_msg else "") + content)
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                text = part.get("text") or ""
+                if not text:
+                    continue
+                cur.append(("" if not cur else msg_join if new_msg else part_join) + text)
+                new_msg = False
+            else:
+                flush()
+                out.append(part)
+    if not out:
+        return "".join(cur)
+    flush()
+    return out
+
+
+def _v15_user_messages(messages: list[dict]) -> list[dict]:
+    """Dialect.v15_users: each run of consecutive user messages as one (_coalesce_parts: mistral-common 1.11.7's
+    InstructRequestNormalizerV15._aggregate_user_messages), then its encode_user_content's force_img_first
+    (InstructTokenizerV3._maybe_put_image_first): a last part that is a picture, after parts that are all text, goes
+    first - two pictures keep their order.  Other roles as they are."""
+    out, i = [], 0
+    while i < len(messages):
+        m = messages[i]
+        if m.get("role") != "user":
+            out.append(m)
+            i += 1
+            continue
+        j = i
+        while j < len(messages) and messages[j].get("role") == "user":
+            j += 1
+        content = _coalesce_parts([g.get("content") for g in messages[i:j]])
+        if (isinstance(content, list) and len(content) >= 2 and isinstance(content[-1], dict)
+                and content[-1].get("type") == "image"
+                and all(isinstance(q, dict) and q.get("type") == "text" for q in content[:-1])):
+            content = [content[-1], *content[:-1]]
+        out.append(dict(m, content=content))
+        i = j
+    return out
 
 
 # The blocks a messages request may carry: text, the image parts, thinking, tool_use and tool_result.
@@ -560,10 +624,12 @@ def _late_system_to_user(messages: list[dict], dialect: Dialect = DEFAULT_DIALEC
     Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
     turn, some OpenAI clients a late "developer" message (issue #56) - so those become user messages, in place:
     merging them into the first one would change the prompt's start and cost the conversation cache every turn.
-    A family whose template writes them (Dialect.late_system: DeepSeek-V4.1's <｜System｜>) gets them as they are."""
-    if dialect.late_system:
-        return messages
-    return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
+    A family whose template writes them (Dialect.late_system: DeepSeek-V4.1's <｜System｜>) gets them as they are.
+    Every route's last step (Chat Completions, Messages, Responses): a family with Dialect.v15_users then gets its user
+    messages as its release's encoder takes them (_v15_user_messages)."""
+    if not dialect.late_system:
+        messages = [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
+    return _v15_user_messages(messages) if dialect.v15_users else messages
 
 
 def _object_list(value, name: str) -> list[dict]:

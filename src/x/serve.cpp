@@ -182,7 +182,7 @@ bool read_manifest(FILE* f, const std::string& path, int n_embd, std::vector<Map
 /// rows, as Strata's GENI.  `rows` owns the floats the spans point into.  moex (DSV41_PLAN §56): or a manifest of the
 /// pictures' own files ("SVM1", read_manifest), the spans pointing into `maps` and keyed by the server.
 bool read_images(const std::string& path, const std::vector<int32_t>& ids, int32_t pad, int n_embd, std::vector<float>& rows,
-                 std::vector<MappedRows>& maps, std::vector<ImageSpan>& spans, std::string& err) {
+                 std::vector<MappedRows>& maps, std::vector<ImageSpan>& spans, std::string& err, bool pixtral_grid = false) {
     std::vector<ImgRec> recs;
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) {
@@ -228,6 +228,7 @@ bool read_images(const std::string& path, const std::vector<int32_t>& ids, int32
     if (!manifest) std::fclose(f);
     size_t k = 0;
     const int64_t n = (int64_t) ids.size();
+    std::vector<std::pair<size_t, size_t>> span_src;   // (rec_idx, float offset inside rec)
     for (int64_t i = 0; i < n;) {
         if (ids[(size_t) i] != pad) {
             ++i;
@@ -237,16 +238,8 @@ bool read_images(const std::string& path, const std::vector<int32_t>& ids, int32
             err = "the prompt and its images do not match (more pad tokens than image rows)";
             return false;
         }
-        const ImgRec& r = recs[k++];
-        if (i + r.n > n - 1) {
-            err = "an image reaches the prompt's last token";
-            return false;
-        }
-        for (int64_t j = 0; j < r.n; ++j)
-            if (ids[(size_t) (i + j)] != pad) {
-                err = "the prompt and its images do not match (a pad run is shorter than its image)";
-                return false;
-            }
+        const size_t ri = k++;
+        const ImgRec& r = recs[ri];
         uint64_t hv = r.key;
         if (!r.keyed) {
             hv = 1469598103934665603ull;
@@ -254,15 +247,54 @@ bool read_images(const std::string& path, const std::vector<int32_t>& ids, int32
             hv = fnv1a(dims, sizeof dims, hv);
             hv = fnv1a(rows.data() + r.off, (size_t) r.n * n_embd * sizeof(float), hv);
         }
-        spans.push_back(ImageSpan{i, r.n, hv, nullptr, r.nx, r.ny});
-        i += r.n;
+        if (pixtral_grid) {
+            // Mistral 5 / Pixtral grid layout: ([IMG]*nx + [IMG_BREAK]) * ny (ending in [IMG_END]);
+            // emit one ImageSpan per row so [IMG_BREAK] / [IMG_END] keep their text token embeddings.
+            const int64_t span_toks = (r.nx + 1) * r.ny;
+            if (r.nx < 1 || r.ny < 1 || r.nx * r.ny != r.n || i + span_toks > n - 1) {
+                err = "an image reaches the prompt's last token or has an invalid Pixtral grid";
+                return false;
+            }
+            for (int64_t row = 0; row < r.ny; ++row) {
+                const int64_t rstart = i + row * (r.nx + 1);
+                for (int64_t col = 0; col < r.nx; ++col) {
+                    if (ids[(size_t) (rstart + col)] != pad) {
+                        err = "the prompt and its images do not match (Pixtral row pad run is shorter than nx)";
+                        return false;
+                    }
+                }
+                if (ids[(size_t) (rstart + r.nx)] == pad) {
+                    err = "the prompt and its images do not match (missing Pixtral [IMG_BREAK]/[IMG_END] after row)";
+                    return false;
+                }
+                const uint64_t rh = row == 0 ? hv : (hv ^ ((uint64_t) row * 0x9e3779b97f4a7c15ull));
+                spans.push_back(ImageSpan{rstart, r.nx, rh, nullptr, r.nx, 1});
+                span_src.push_back({ri, (size_t) (row * r.nx) * (size_t) n_embd});
+            }
+            i += span_toks;
+        } else {
+            if (i + r.n > n - 1) {
+                err = "an image reaches the prompt's last token";
+                return false;
+            }
+            for (int64_t j = 0; j < r.n; ++j)
+                if (ids[(size_t) (i + j)] != pad) {
+                    err = "the prompt and its images do not match (a pad run is shorter than its image)";
+                    return false;
+                }
+            spans.push_back(ImageSpan{i, r.n, hv, nullptr, r.nx, r.ny});
+            span_src.push_back({ri, 0});
+            i += r.n;
+        }
     }
     if (k != recs.size()) {
         err = "the prompt and its images do not match (image rows left over)";
         return false;
     }
-    for (size_t j = 0; j < spans.size(); ++j)   // rows no longer grows
-        spans[j].rows = recs[j].keyed ? recs[j].rows : rows.data() + recs[j].off;
+    for (size_t j = 0; j < spans.size(); ++j) {   // rows no longer grows
+        const auto [ri, foff] = span_src[j];
+        spans[j].rows = (recs[ri].keyed ? recs[ri].rows : rows.data() + recs[ri].off) + foff;
+    }
     return true;
 }
 
@@ -558,7 +590,8 @@ int serve(Engine& eng, const ServeOptions& so) {
                 continue;
             }
             std::string ie;
-            if (!read_images(emb_path, ids, so.image_pad, (int) eng.hparams().n_embd, img_rows, img_maps, spans, ie)) {
+            const bool pixtral_grid = eng.hparams().arch == Arch::mistral5;
+            if (!read_images(emb_path, ids, so.image_pad, (int) eng.hparams().n_embd, img_rows, img_maps, spans, ie, pixtral_grid)) {
                 std::printf("ERR %s\n", ie.c_str());
                 continue;
             }

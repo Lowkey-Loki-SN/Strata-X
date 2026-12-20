@@ -410,10 +410,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_library(strata_inkling2_kernels STATIC src/x/inkling2_kernels.cu src/x/inkling2_vision.cu)
     target_include_directories(strata_inkling2_kernels PUBLIC include)
     target_link_libraries(strata_inkling2_kernels PUBLIC CUDA::cudart CUDA::cublas)
+    # moex: shared minimal JSON parser for streaming safetensors vision loaders (Ling-3.2, Mistral 5)
+    add_library(strata_x_json STATIC src/x/json_lite.cpp)
+    target_include_directories(strata_x_json PUBLIC include)
     # moex: BailingMoE3 / Ling-3 kernels in a separate static library so existing model SASS stays unchanged
-    add_library(strata_bailingmoe3_kernels STATIC src/x/bailingmoe3_kernels.cu src/x/ling32_vision.cu src/x/json_lite.cpp)
+    add_library(strata_bailingmoe3_kernels STATIC src/x/bailingmoe3_kernels.cu src/x/ling32_vision.cu)
     target_include_directories(strata_bailingmoe3_kernels PUBLIC include)
-    target_link_libraries(strata_bailingmoe3_kernels PUBLIC CUDA::cudart CUDA::cublas)
+    target_link_libraries(strata_bailingmoe3_kernels PUBLIC strata_x_json CUDA::cudart CUDA::cublas)
+    # moex: Mistral 5 (NemoChonk) kernels + Pixtral GPU vision encoder in a separate static library
+    add_library(strata_mistral5_kernels STATIC src/x/mistral5_kernels.cu src/x/mistral5_vision.cu src/x/safetensors.cpp)
+    target_include_directories(strata_mistral5_kernels PUBLIC include)
+    target_link_libraries(strata_mistral5_kernels PUBLIC strata_x_json CUDA::cudart CUDA::cublas)
   endif()
   # perf-review D-1: the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
   # the tests, or alone with -DSTRATA_PARITY_PROMPT_ATTN=ON.  CUDA only: HIP compiles the tensor-core kernel out.
@@ -816,6 +823,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME mmvq_grouped_parity COMMAND mmvq_grouped_parity)
     add_test(NAME mmvq_grouped_parity_1280 COMMAND mmvq_grouped_parity 1280)
     add_test(NAME mmvq_grouped_parity_1536 COMMAND mmvq_grouped_parity 1536)
+    # moex (Mistral 5's switches): its 768-wide expert rows by the short-row kernels - two rows a block (PACK), and one warp a
+    # row at 1, 2 and 4 rows a warp (WARP) - against the single-column calls, bit for bit
+    add_test(NAME mmvq_grouped_parity_768_pack COMMAND mmvq_grouped_parity 768)
+    set_tests_properties(mmvq_grouped_parity_768_pack PROPERTIES
+                         ENVIRONMENT "STRATA_MMVQ_GROUPED_ROWS=8;STRATA_MMVQ_GROUPED_PACK=1;STRATA_MMVQ_GROUPED_SHORT=1")
+    foreach(_strata_w 1 2 4)
+      add_test(NAME mmvq_grouped_parity_768_warp${_strata_w} COMMAND mmvq_grouped_parity 768)
+      set_tests_properties(mmvq_grouped_parity_768_warp${_strata_w} PROPERTIES
+                           ENVIRONMENT "STRATA_MMVQ_GROUPED_ROWS=8;STRATA_MMVQ_GROUPED_PACK=1;STRATA_MMVQ_GROUPED_SHORT=1;STRATA_MMVQ_GROUPED_WARP=${_strata_w}")
+    endforeach()
     # moex: the MXFP4 decode MMVQ (DeepSeek-V4 / MiMo native-FP4 experts) against ggml's dequantizer (GPU, synthetic)
     add_executable(mxfp4_parity src/kernels/mxfp4_parity.cpp)
     target_include_directories(mxfp4_parity PRIVATE ${_strata_gpu_include_directories})
@@ -832,6 +849,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(x_kernels_parity PRIVATE strata_x_kernels strata_kernels strata_mmq ${_strata_gpu_runtime_target})
     add_test(NAME x_kernels_parity COMMAND x_kernels_parity)
     set_tests_properties(x_kernels_parity PROPERTIES SKIP_RETURN_CODE 77)
+    # moex: the GEMV paths an engine turns on by default (multi-matrix launches, BF16 short rows a warp each, the FP8 inline
+    # decode and per-shape kernels) against the calls they stand for, bit for bit (GPU, synthetic); again with
+    # STRATA_X_FP8_MMA=3, where the FP8 pipe kernels run
+    add_executable(x_gemv_paths_parity src/x/gemv_paths_parity.cpp)
+    target_include_directories(x_gemv_paths_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(x_gemv_paths_parity PRIVATE strata_x_kernels strata_kernels strata_mmq ${_strata_gpu_runtime_target})
+    add_test(NAME x_gemv_paths_parity COMMAND x_gemv_paths_parity)
+    add_test(NAME x_gemv_paths_parity_mma3 COMMAND x_gemv_paths_parity)
+    set_tests_properties(x_gemv_paths_parity PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(x_gemv_paths_parity_mma3 PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_X_FP8_MMA=3")
     # moex: the DeepSeek-V4-Flash attention-side kernels against CPU references transcribed from ggml-cpu (GPU, synthetic)
     add_executable(dsv4_kernels_parity src/x/dsv4_kernels_parity.cpp)
     target_include_directories(dsv4_kernels_parity PRIVATE ${_strata_gpu_include_directories})
@@ -1423,10 +1450,10 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(strata-x src/x/engine.cpp src/x/tiers.cpp src/x/stage.cpp src/x/prompt.cpp src/x/decode.cpp src/x/mtp.cpp src/x/spec.cpp src/x/session.cpp src/x/serve.cpp src/x/main.cpp src/x/expert_check.cpp
                    src/x/dsv4.cpp src/x/dsv41.cpp src/x/ssd_tier.cpp src/x/dspark.cpp src/x/dsv4_mtp.cpp src/x/dflash.cpp
                    src/x/hy4.cpp src/x/hy4_dfly.cpp src/x/ernie.cpp src/x/inkling2.cpp src/x/inkling2_dspark.cpp
-                   src/x/bailingmoe3.cpp
+                   src/x/bailingmoe3.cpp src/x/mistral5.cpp
                    src/x/vision.cpp src/x/park.cpp src/x/park_disk.cpp moex/ref/recorder.cpp)
     target_include_directories(strata-x PRIVATE include moex/ref moex/tools/dsv41 ${_strata_gpu_include_directories})
-    target_link_libraries(strata-x PRIVATE strata_x_kernels strata_dsv4_kernels strata_inkling2_kernels strata_bailingmoe3_kernels strata_kernels strata_kernels_cpu strata_artifact
+    target_link_libraries(strata-x PRIVATE strata_x_kernels strata_dsv4_kernels strata_inkling2_kernels strata_bailingmoe3_kernels strata_mistral5_kernels strata_kernels strata_kernels_cpu strata_artifact
                           strata_mmq strata_core strata_spec ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     # moex (DSV41_PLAN §57): the parked conversations' rules, by hand (no GPU)
     add_executable(x_park_policy_test src/x/park_policy_test.cpp)
@@ -1445,6 +1472,14 @@ if(STRATA_NATIVE_EXPERTS)
       add_executable(ling32_vision_parity src/x/ling32_vision_parity.cpp)
       target_include_directories(ling32_vision_parity PRIVATE include ${_strata_gpu_include_directories})
       target_link_libraries(ling32_vision_parity PRIVATE strata_bailingmoe3_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+      add_executable(mistral5_kernels_parity src/x/mistral5_kernels_parity.cpp)
+      target_include_directories(mistral5_kernels_parity PRIVATE include ${_strata_gpu_include_directories})
+      target_link_libraries(mistral5_kernels_parity PRIVATE strata_mistral5_kernels CUDA::cudart)
+      add_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
+      set_tests_properties(mistral5_kernels_parity PROPERTIES SKIP_RETURN_CODE 77)
+      add_executable(mistral5_vision_parity src/x/mistral5_vision_parity.cpp)
+      target_include_directories(mistral5_vision_parity PRIVATE include ${_strata_gpu_include_directories})
+      target_link_libraries(mistral5_vision_parity PRIVATE strata_mistral5_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     endif()
   endif()
   if(STRATA_BUILD_TESTS)
@@ -1478,6 +1513,10 @@ if(STRATA_NATIVE_EXPERTS)
   add_executable(convert_gguf_ernie55 moex/tools/ernie55/convert_gguf.cpp src/x/json_lite.cpp src/x/safetensors.cpp)
   target_include_directories(convert_gguf_ernie55 PRIVATE include)
   target_link_libraries(convert_gguf_ernie55 PRIVATE ggml-base strata_artifact Threads::Threads)
+  # moex: Mistral 5 (NemoChonk) consolidated safetensors -> lossless GGUF + Pixtral vision safetensors
+  add_executable(convert_gguf_mistral5 moex/tools/mistral5/convert_gguf.cpp src/x/json_lite.cpp src/x/safetensors.cpp)
+  target_include_directories(convert_gguf_mistral5 PRIVATE include)
+  target_link_libraries(convert_gguf_mistral5 PRIVATE ggml-base strata_artifact Threads::Threads)
   # ... its kernels against CPU transcriptions (random inputs, no model; a GPU)
   if(STRATA_ENABLE_CUDA)
     add_executable(ernie_kernels_check moex/tools/ernie55/ernie_kernels_check.cu)

@@ -59,9 +59,15 @@ Stage::Stage(Engine::Impl& m_, int di_, int dev_) : m(m_), hp(m_.hp), opt(m_.opt
 
 Stage::~Stage() {
     cudaSetDevice(dev);
+    if (d_wc_bad) {   // (moex: STRATA_X_WCACHE_CHECK's counts)
+        unsigned long long c[2] = {0, 0};
+        if (cudaMemcpy(c, d_wc_bad, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
+            fprintf(stderr, "strata-x: GPU %d: STRATA_X_WCACHE_CHECK: %llu words of cached BF16 weights compared at hits, %llu differ\n",
+                    dev, c[1], c[0]);
+    }
     for (void* p : allocs) cudaFree(p);
     if (own_prompt) cudaFree(own_prompt);
-    if (slots) cudaFree(slots);
+    if (slots && !slots_is_vmm) cudaFree(slots);
     for (cudaEvent_t e : copied) cudaEventDestroy(e);
     for (cudaEvent_t e : used) cudaEventDestroy(e);
     for (cudaEvent_t e : sh_ev)
@@ -156,7 +162,7 @@ struct Lay {   // carves 256-byte aligned buffers out of a region (base null: on
 };
 
 void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, uint8_t* base, int rows, int sub, size_t* bytes,
-                int cand_rows = 1, int ik_chunks = 0, int ik_blks = -1, int b3_chunks = 1) {
+                int cand_rows = 1, int ik_chunks = 0, int ik_blks = -1, int b3_chunks = 1, int m5_chunks = 1) {
     const int64_t n = hp.n_embd, H = hp.n_head, D = hp.hd_kda, din = H * D;
     const int64_t Lq = hp.q_lora, Lkv = hp.kv_lora, Dk = hp.k_mla, Dv = hp.v_mla, IH = hp.idx_heads, ID = hp.idx_dim;
     const int64_t max_in = max_proj_in(hp);
@@ -165,7 +171,7 @@ void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, ui
     const bool ernie = hp.arch == Arch::ernie;             // ERNIE-5.5's DSA cells: the indexer's top-k, then the window
     const int64_t max_pool = kpool_arch ? n_ctx / hp.kpool + 1 : 0,
                   max_cells = kpool_arch ? hp.idx_topk + hp.kpool : ernie ? hp.idx_topk + hp.n_swa : 0;
-    const int64_t ff = std::max(hp.n_ff, hp.n_ff_exp);
+    const int64_t ff = std::max({hp.n_ff, hp.n_ff_exp, hp.n_ff_shexp});
     Lay c{base};
     x.rows = rows;
     x.sub = sub;
@@ -321,6 +327,30 @@ void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, ui
                       ? c.take<float>(bailingmoe3_attend_scratch_bytes((int) H, b3_chunks, sub) / sizeof(float))
                       : nullptr;
     }
+    if (hp.arch == Arch::mistral5) {
+        const int64_t g_cdim = hp.gdp_conv_dim();
+        const int64_t m_width = std::max<int64_t>(hp.gdp_o_dim(), H * hp.hd_k);
+        x.hxl = c.take<float>((size_t) rows * hp.ex());
+        x.hml = c.take<float>((size_t) rows * hp.ex());
+        x.m5_sc_x = c.take<float>((size_t) rows * n);
+        x.m5_qkv = c.take<float>((size_t) sub * std::max<int64_t>(g_cdim, n));
+        x.m5_qkv_c = c.take<float>((size_t) sub * g_cdim);
+        x.m5_gate = c.take<float>((size_t) sub * m_width);
+        x.m5_decay = c.take<float>((size_t) sub * hp.gdp_heads);
+        x.m5_beta = c.take<float>((size_t) sub * hp.gdp_heads * hp.gdp_hh);
+        x.m5_o = c.take<float>((size_t) sub * m_width);
+        x.m5_k = c.take<float>((size_t) sub * hp.hd_k);
+        x.m5_v = c.take<float>((size_t) sub * hp.hd_v);
+        x.m5_iq = c.take<float>((size_t) sub * IH * ID);
+        x.m5_ik = c.take<float>((size_t) sub * ID);
+        x.m5_iw = c.take<float>((size_t) sub * IH);
+        x.m5_scores = c.take<float>((size_t) std::min(sub, 32) * (size_t) n_ctx);
+        x.m5_sel = c.take<int32_t>((size_t) sub * hp.idx_topk);
+        x.m5_sel_cnt = c.take<int32_t>((size_t) sub);
+        x.m5_part = (sub <= kTmax && m5_chunks > 1)
+                        ? c.take<float>((size_t) sub * (size_t) H * (size_t) m5_chunks * (size_t) (hp.hd_k + 2))
+                        : nullptr;
+    }
     if (bytes) *bytes = c.off + 256;
 }
 }  // namespace
@@ -328,7 +358,7 @@ void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, ui
 size_t Stage::scratch_bytes(const Engine::Impl& m, int rows, int sub, int cand_rows, int ik_blks) {
     Scratch x;
     size_t b = 0;
-    carve_into(m.hp, m.opt.n_ctx, m.gqa_chunks, x, nullptr, rows, sub, &b, cand_rows, m.ik_chunks, ik_blks, m.b3_chunks);
+    carve_into(m.hp, m.opt.n_ctx, m.gqa_chunks, x, nullptr, rows, sub, &b, cand_rows, m.ik_chunks, ik_blks, m.b3_chunks, m.m5_chunks);
     return b;
 }
 
@@ -347,7 +377,7 @@ size_t Stage::lend_bytes(int64_t k) const {
 }
 
 void Stage::carve(Scratch& x, uint8_t* base, int rows, int sub) const {
-    carve_into(hp, opt.n_ctx, m.gqa_chunks, x, base, rows, sub, nullptr, cand_rows(), m.ik_chunks, ik_blk_cap(), m.b3_chunks);
+    carve_into(hp, opt.n_ctx, m.gqa_chunks, x, base, rows, sub, nullptr, cand_rows(), m.ik_chunks, ik_blk_cap(), m.b3_chunks, m.m5_chunks);
 }
 
 void Stage::use(const Scratch& x) {
@@ -368,6 +398,9 @@ void Stage::use(const Scratch& x) {
     ik_blk = x.ik_blk; ik_mix = x.ik_mix; ik_q = x.ik_q; ik_k = x.ik_k; ik_v = x.ik_v;
     ik_r = x.ik_r; ik_sinks = x.ik_sinks; ik_dyn = x.ik_dyn; ik_gate = x.ik_gate; ik_att = x.ik_att; ik_part = x.ik_part;
     ik_blk_stride = x.ik_blk_stride;
+    m5_sc_x = x.m5_sc_x; m5_qkv = x.m5_qkv; m5_qkv_c = x.m5_qkv_c; m5_gate = x.m5_gate; m5_decay = x.m5_decay;
+    m5_beta = x.m5_beta; m5_o = x.m5_o; m5_k = x.m5_k; m5_v = x.m5_v; m5_iq = x.m5_iq; m5_ik = x.m5_ik;
+    m5_iw = x.m5_iw; m5_scores = x.m5_scores; m5_part = x.m5_part; m5_sel = x.m5_sel; m5_sel_cnt = x.m5_sel_cnt;
     SB = x.sub;
 }
 
@@ -386,6 +419,10 @@ bool Stage::alloc(std::string& err) {
         cudaEventCreateWithFlags(&swap_ev, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&dsp_prom_ev, cudaEventDisableTiming) != cudaSuccess)
         return m.fail(err, "streams/events on GPU " + std::to_string(dev));
+    if (const char* e = std::getenv("STRATA_X_WCACHE_CHECK"); e && e[0] == '1' && hp.v41) {   // (moex: the weight cache's check)
+        if (!(d_wc_bad = reinterpret_cast<unsigned long long*>(dalloc<int64_t>(2, err)))) return false;
+        cudaMemset(d_wc_bad, 0, 2 * sizeof(unsigned long long));
+    }
     const size_t wb = scratch_bytes(m, kTmax, kTmax, cand_rows(), ik_blk_cap());
     uint8_t* w = dalloc<uint8_t>(wb, err);
     if (!w) return false;
@@ -529,6 +566,23 @@ void Stage::pj(const DT& w, const float* x, const void* xqn, float* y_, int T) {
     else mm_t(w, xqn, y_, T);
 }
 
+bool Stage::pj_multi(int T, const float* x, std::initializer_list<PjOut> ps) {
+    // (pj -> gemv_dt -> gemv_bf16_w / gemv_fp8_w for a BF16 / FP8 matrix in a decode window: the launchers check the rest)
+    if (T < 1 || T > kTmax || ps.size() < 2 || ps.size() > (size_t) kMultiMax) return false;
+    MultiSeg sg[kMultiMax];
+    int n = 0, type = -1, n_in = -1;
+    for (const auto& p : ps) {
+        const DT* w = p.w;
+        if (!w || !*w || (w->type != GGML_TYPE_BF16 && w->type != kDtFP8)) return false;
+        if (type >= 0 && w->type != type) return false;
+        if (n_in >= 0 && (int) w->n_in() != n_in) return false;
+        type = w->type;
+        n_in = (int) w->n_in();
+        sg[n++] = MultiSeg{w->d, static_cast<const uint8_t*>(w->s), p.y, (int) w->n_out(), p.ldy};
+    }
+    return type == GGML_TYPE_BF16 ? gemv_bf16_multi(sg, n, x, n_in, T, s) : gemv_fp8_multi(sg, n, x, n_in, T, s);
+}
+
 void Stage::gemv_t(const float* W, const float* x, float* y_, int n_in, int n_out, int T) {
     if (T <= kTmax || !blas) {
         gemv_f32_w(W, x, y_, n_in, n_out, T, s);
@@ -546,9 +600,8 @@ void Stage::gemv_t(const float* W, const float* x, float* y_, int n_in, int n_ou
     }
 }
 
-namespace {
 /// STRATA_X_TC3: 0 = off (SGEMM), 1 = 3 BF16 planes (exact split, 24-bit mantissa), 2 = 2 planes (hi+mid, 16-bit),
-/// 3 = 1 plane (hi, BF16 activations).
+/// 3 = 1 plane (hi, BF16 activations).  (Also the prompt loan's: STRATA_DSV41_WCACHE serves only this path.)
 int tc_planes_env() {
     static const int p = [] {
         const char* e = std::getenv("STRATA_X_TC3");
@@ -560,6 +613,7 @@ int tc_planes_env() {
     }();
     return p;
 }
+namespace {
 
 void split_bf16_planes(const float* x, uint16_t* parts, size_t n, int planes, cudaStream_t s) {
     if (planes == 3) split3_bf16(x, parts, n, s);
@@ -596,9 +650,36 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
             if (Tb > kTmax && (Tb == T || tiles)) {
                 const uint16_t* wb = static_cast<const uint16_t*>(w.d);
                 if (w.type == kDtFP8) {
-                    fp8_bf16(static_cast<const uint8_t*>(w.d), static_cast<const uint8_t*>(w.s), reinterpret_cast<uint16_t*>(sc),
-                             (size_t) n_in * n_out, s);
-                    wb = reinterpret_cast<const uint16_t*>(sc);
+                    // moex (STRATA_DSV41_WCACHE): a layer-major read's chunks after the first take the layer's copy the first
+                    // widened into the loan's cache; the planes stay at sc + wbytes, so the tiles and GEMMs are the same calls
+                    uint16_t* dst = nullptr;
+                    bool hit = false;
+                    if (wcache && lent > 0 && wbytes <= wcache_cap) {   // (the copies live in this stage's loan)
+                        for (const auto& en : wcache_ent)
+                            if (en.d == w.d && en.s == w.s && en.n_in == n_in && en.n_out == n_out) {
+                                dst = en.dst;
+                                hit = true;
+                                break;
+                            }
+                        if (!hit) {
+                            if (wcache_used + wbytes > wcache_cap) {   // (a new layer's: the cache from its start)
+                                wcache_used = 0;
+                                wcache_ent.clear();
+                            }
+                            dst = reinterpret_cast<uint16_t*>(wcache + wcache_used);
+                            wcache_used += wbytes;
+                            wcache_ent.push_back({w.d, w.s, n_in, n_out, dst});
+                        }
+                    }
+                    if (!hit)
+                        fp8_bf16(static_cast<const uint8_t*>(w.d), static_cast<const uint8_t*>(w.s),
+                                 dst ? dst : reinterpret_cast<uint16_t*>(sc), (size_t) n_in * n_out, s);
+                    else if (d_wc_bad) {   // (STRATA_X_WCACHE_CHECK: the copy against a fresh widening, word for word)
+                        fp8_bf16(static_cast<const uint8_t*>(w.d), static_cast<const uint8_t*>(w.s), reinterpret_cast<uint16_t*>(sc),
+                                 (size_t) n_in * n_out, s);
+                        words_diff(dst, sc, (int64_t) ((size_t) n_in * n_out / 2), d_wc_bad, s);
+                    }
+                    wb = dst ? dst : reinterpret_cast<const uint16_t*>(sc);
                 }
                 uint16_t* xp = reinterpret_cast<uint16_t*>(sc + wbytes);
                 bool ok = cublasSetStream(hb, s) == CUBLAS_STATUS_SUCCESS;
@@ -1133,6 +1214,14 @@ void Stage::mix_in(int il, int T, const float* Rr, float* cur_r, float* coef_r, 
         inkling2_mix_in(il, T, Rr, cur_r, attn);
         return;
     }
+    if (hp.arch == Arch::mistral5) {
+        const Layer& l = L[(size_t) il];
+        const DT& rd = attn ? l.m5_attn_wr_read : l.m5_ffn_wr_read;
+        const DT& nw = attn ? l.attn_norm : l.ffn_norm;
+        m5_wide_read_rms(Rr, rd.f(), nw.f(), cur_r, T, (int) hp.n_embd, (int) hp.hc, hp.rms_eps, s);
+        probe(attn ? "attn_norm" : "ffn_norm", il, cur_r, hp.n_embd);
+        return;
+    }
     if (hp.hc > 1) {
         mhc_half(il, T, Rr, cur_r, coef_r, attn, flat_valid);
         return;
@@ -1149,6 +1238,14 @@ void Stage::mix_out(int il, int T, const float* x, float* Rr, const float* coef_
     if (hp.arch == Arch::inkling2) {
         inkling2_mix_out(il, T, x, Rr, attn);
         if (attn) probe("ffn_inp", il, Rr, n);
+        return;
+    }
+    if (hp.arch == Arch::mistral5) {
+        const Layer& l = L[(size_t) il];
+        const DT& wr = attn ? l.m5_attn_wr_write : l.m5_ffn_wr_write;
+        const DT& rt = attn ? l.m5_attn_wr_ret : l.m5_ffn_wr_ret;
+        m5_wide_write(Rr, x, add_in, wr.f(), rt.f(), hp.m5_max_forget, T, n, (int) hp.hc, s);
+        if (attn) probe("ffn_inp", il, Rr, n, hp.hc);
         return;
     }
     if (hp.hc > 1) {
@@ -1177,6 +1274,10 @@ void Stage::attention(int il, int64_t pos0, int T, const float* in, float* out_r
         if (hp.is_bailing_mla(il)) bailingmoe3_mla(il, pos0, T, in, out_r);
         else bailingmoe3_kda(il, T, in, out_r, keep);
     }
+    else if (hp.arch == Arch::mistral5) {
+        if (hp.is_m5_mqa(il)) mistral5_mqa(il, pos0, T, in, out_r);
+        else mistral5_gdp(il, T, in, out_r, keep);
+    }
     else if (hp.arch == Arch::dsv4 && hp.v41) dsv41(il, pos0, T, in, out_r);
     else if (hp.arch == Arch::dsv4) dsv4(il, pos0, T, in, out_r);
     else if (hp.is_dsa(il)) dsa(il, pos0, T, in, out_r);
@@ -1185,6 +1286,11 @@ void Stage::attention(int il, int64_t pos0, int T, const float* in, float* out_r
 
 void Stage::swiglu_ffn(int il, int T, const DT& gate, const DT& up, const DT& down, float limit, const float* in,
                        float* out_r, bool keep_xq) {
+    if (!gate) {
+        if (keep_xq) quant(in, xq, (int) hp.n_embd, T);
+        m5_relu2_ffn(il, T, up, down, hp.m5_relu2_clamp, in, out_r);
+        return;
+    }
     const int nf = (int) gate.n_out();
     if (hp.arch == Arch::bailingmoe3 && T > kTmax && mmq_ok(up) && mmq_ok(gate) && up.type == gate.type) {
         const int ni = (int) hp.n_embd;
@@ -1222,8 +1328,15 @@ void Stage::swiglu_ffn(int il, int T, const DT& gate, const DT& up, const DT& do
 /// there by the shared expert), the clamped SwiGLU, down into `row_out`.
 void Stage::gpu_expert(int il, int t, const uint8_t* slot, float* row_out) {
     const kc::NativeFmt& f = L[(size_t) il].fmt;
-    const int n = (int) hp.ex(), nf = (int) hp.n_ff_exp;   // (Hy4-flash: the latent's columns, hy4_moe_in's)
+    const int n = (int) hp.ex(), nf = (int) hp.n_ff_exp;   // (Hy4-flash / Mistral 5: the latent's columns)
     const uint8_t* xt = static_cast<const uint8_t*>(xq) + (size_t) t * q8(n);
+    if (f.non_gated) {
+        kn::native_mmvq(f.gu_type, slot, xt, eg, n, nf, 1, s);
+        m5_clamped_relu2(eg, eg, nf, f.relu2_clamp, s);
+        quant(eg, xq3, nf);
+        kn::native_mmvq(f.d_type, slot + f.down_off, xq3, row_out, nf, n, 1, s);
+        return;
+    }
     kn::native_mmvq(f.gu_type, slot, xt, eg, n, nf, 1, s);
     kn::native_mmvq(f.up_type(), slot + f.up_off, xt, eu, n, nf, 1, s);
     if (f.post_silu_clamp && f.swiglu_limit > 0.0f) bailingmoe3_swiglu_clamp(eg, eu, eg, nf, f.swiglu_limit, s);
@@ -1239,14 +1352,15 @@ bool Stage::moe_window(int il, int T, std::string& err) {
     const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used;
     // Hy4-flash's latent MoE: the router and the shared expert read cur, the routed experts xl = routed_down(cur) (hy4.cpp);
     // nx is the experts' width (n elsewhere)
-    const bool lat = (bool) l.r_down;   // (Hy4-flash's and ERNIE-5.5's latent MoE)
+    const bool lat = (bool) l.r_down;   // (Hy4-flash's, ERNIE-5.5's, and Mistral 5's latent MoE)
     const int nx = lat ? (int) hp.ex() : n;
-    gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: its two routers' 2 E logits)
+    const float* r_in = (hp.arch == Arch::mistral5 && l.m5_sc_norm) ? m5_sc_x : cur;
+    gemv_dt(l.gate_inp, r_in, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: its two routers' 2 E logits)
     probe("ffn_moe_logits", il, router, E);
     route(il, T, d_toks, m.route_pen_for(il));
     probe_i32("ffn_moe_topk", il, ids, k);
     probe("ffn_moe_weights_scaled", il, wts, 1, k);
-    if (lat) hy4_moe_in(il, T);
+    if (lat) hy4_moe_in(il, T, r_in);
     cudaMemcpyAsync(m.h_x, lat ? hxl : cur, (size_t) T * nx * sizeof(float), cudaMemcpyDeviceToHost, s);
     if (m.ahead_from(il)) ahead_predict(il, T);   // DeepSeek-V4.1: the next layer's experts guessed (db_pred, mapped)
     cudaMemcpyAsync(m.h_ids, ids, (size_t) T * k * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
@@ -1356,6 +1470,11 @@ bool Stage::layer_window(int il, int T, int64_t pos0, bool keep, std::string& er
     if (m.eg_index(il) >= 0) engram(il, 0, T, eg_win_d, kTmax);   // DeepSeek-V4.1: the n-gram rows into the streams
     if (const int j = m.hy4_eg_index(il); j >= 0 && m.heg) hy4_engram(il, j, 0, T, hy_eg_rows, hy_eg_valid, kTmax);   // Hy4-flash's Engram
     mix_in(il, T, R, cur, coef, true);
+    if (hp.arch == Arch::mistral5 && hp.is_moe(il)) {
+        // Shortcut MoE reads pre-mixer wide-residual streams before attention mix_out updates R.
+        const Layer& l = L[(size_t) il];
+        m5_wide_read_rms(R, l.m5_sc_wr_read.f(), l.m5_sc_norm.f(), m5_sc_x, T, n, (int) hp.hc, hp.rms_eps, s);
+    }
     if (hp.arch == Arch::inkling2) {
         inkling2_attn(il, pos0, T, cur, out, keep, R);
     } else {
@@ -1363,6 +1482,10 @@ bool Stage::layer_window(int il, int T, int64_t pos0, bool keep, std::string& er
         mix_out(il, T, out, R, coef, true);
     }
     if (hp.hc > 1) probe(hp.arch == Arch::hy4 ? "hc_attn_out" : "hc_attn_post", il, R, n, hp.hc);   // (llama.cpp's names)
+    if (hp.arch == Arch::mistral5 && hp.m5_ffn(il) == 0) {
+        probe("l_out", il, R, n, hp.hc);
+        return true;
+    }
     mix_in(il, T, R, cur, coef, false);
     if (hp.is_moe(il)) {
         if (!moe_window(il, T, err)) return false;
@@ -1384,6 +1507,8 @@ void Stage::head(int T, bool last_only) {
     if (hp.arch == Arch::inkling2) {
         inkling2_head_pre(T);
         ik_dspark_capture((int) hp.n_layer, 0, T, false);   // tap n_layer: post-output_norm hidden state
+    } else if (hp.arch == Arch::mistral5) {
+        m5_wide_read_rms(R, m.m5_wide_readout.f(), m.output_norm.f(), h, T, n, (int) hp.hc, hp.rms_eps, s);
     } else if (hp.v41) {   // DeepSeek-V4.1: the streams collapsed with the last FFN's pre-mix (model.py: layer.hc_pre(h, pre_mix))
         mhc_pre_w(R, cpre, h, n, T, s);
         probe("hc_head", -1, h, n);
@@ -1494,27 +1619,32 @@ void Stage::lm_head_draft(const float* hx, float* out_logits, int T) {
     const int n = (int) hp.n_embd, V = (int) hp.n_vocab;
     if (m.draft_q4_on) {
         if (m.draft_q4_lo.d && m.head_lo > 0) {
-            const int V0 = (int) m.head_lo, V1 = V - V0;
+            // (moex: the draft head's own split, STRATA_DSV41_DRAFT_HEAD_SPLIT - its rows on the first GPU, and the buffers that
+            // hold them: the verify head's where they are big enough, init_draft_q4_head's own where not)
+            const int V0 = (int) m.draft_q4_lo.ne[1], V1 = V - V0;
             Stage& g0 = *m.stages[0];
+            float* lo_dev = m.draft_lo_dev ? m.draft_lo_dev : g0.hs_lo;
+            float* lo_map = m.draft_lo_d ? m.draft_lo_d : m.hs_lo_d;
+            float* hi_dev = m.draft_hi_dev ? m.draft_hi_dev : hs_hi;
             store_mapped(hx, m.hs_x_d, (size_t) T * n, s);
             cudaEventRecord(hs_ev, s);
             m.set_dev(g0.dev);
             cudaStreamWaitEvent(g0.s, hs_ev, 0);
             store_mapped(m.hs_x_d, g0.hs_h, (size_t) T * n, g0.s);
             g0.quant(g0.hs_h, g0.hs_xq, n, T);
-            kn::native_mmvq(GGML_TYPE_Q4_0, m.draft_q4_lo.d, g0.hs_xq, g0.hs_lo, n, V0, T, g0.s);
-            store_mapped(g0.hs_lo, m.hs_lo_d, (size_t) T * V0, g0.s);
+            kn::native_mmvq(GGML_TYPE_Q4_0, m.draft_q4_lo.d, g0.hs_xq, lo_dev, n, V0, T, g0.s);
+            store_mapped(lo_dev, lo_map, (size_t) T * V0, g0.s);
             cudaEventRecord(g0.hs_ev, g0.s);
             m.set_dev(dev);
             quant(hx, xq, n, T);
-            float* hi = T == 1 ? out_logits + V0 : hs_hi;
+            float* hi = T == 1 ? out_logits + V0 : hi_dev;
             kn::native_mmvq(GGML_TYPE_Q4_0, m.draft_q4_hi.d, xq, hi, n, V1, T, s);
             cudaStreamWaitEvent(s, g0.hs_ev, 0);
             if (T == 1) {
-                store_mapped(m.hs_lo_d, out_logits, (size_t) V0, s);
+                store_mapped(lo_map, out_logits, (size_t) V0, s);
             } else {
-                rows_copy_ld(m.hs_lo_d, V0, out_logits, V, V0, T, s);
-                rows_copy_ld(hs_hi, V1, out_logits + V0, V, V1, T, s);
+                rows_copy_ld(lo_map, V0, out_logits, V, V0, T, s);
+                rows_copy_ld(hi_dev, V1, out_logits + V0, V, V1, T, s);
             }
             return;
         }

@@ -410,8 +410,26 @@ class Ling3Syntax(GlmSyntax):
     calls_need_tools = True
 
 
+class Mistral5Syntax(Syntax):
+    """Mistral 5 (arch mistral5, Tekken v15): `[THINK]...[/THINK]` reasoning and
+    `[TOOL_CALLS]name([CALL_ID]id)?[ARGS]{...}` tool calls. Parsed by Mistral5Parser."""
+    key = "mistral5"
+    opener = "[TOOL_CALLS]"
+    closer = ""
+    think_start = "[THINK]"
+    think_end = "[/THINK]"
+    opens_think = True
+    exact_answer = True
+    calls_need_tools = True
+
+    def forced(self, name):
+        if not name:
+            return "[TOOL_CALLS]"
+        return f"[TOOL_CALLS]{name}[ARGS]"
+
+
 SYNTAXES = {s.key: s for s in (QwenSyntax(), MimoSyntax(), GlmSyntax(), DeepseekSyntax(), Deepseek41Syntax(), Hy4Syntax(),
-                               ErnieSyntax(), Inkling2Syntax(), Ling3Syntax())}
+                               ErnieSyntax(), Inkling2Syntax(), Ling3Syntax(), Mistral5Syntax())}
 
 
 def value_end(x: Syntax, text: str, final: bool = False) -> int:
@@ -1242,12 +1260,269 @@ class Inkling2Parser:
         return out
 
 
+class Mistral5Parser:
+    """Streaming parser for Mistral 5 (Tekken v15) outputs:
+      [THINK]...[/THINK] reasoning, plain content, and [TOOL_CALLS]name([CALL_ID]id)?[ARGS]{...} calls.
+    Follows mistral/Mistral5-NemoChonk-Preview rust/src/parser/src/{reasoning,tool}/mistral.rs (Apache-2.0)."""
+
+    THINK_OPEN = "[THINK]"
+    THINK_CLOSE = "[/THINK]"
+    TOOL_CALLS = "[TOOL_CALLS]"
+    ARGS = "[ARGS]"
+    CALL_ID = "[CALL_ID]"
+    EOS = "</s>"
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
+        self.x = SYNTAXES["mistral5"]
+        self.has_tools = bool(tools)
+        self.stream_tools = stream_tools
+        self.thinking = thinking
+        self.state = "open" if thinking else "content"
+        self._mode = "open" if thinking else "text"
+        self.buf = ""
+        # (the server reads these of every parser; this one takes calls only after the thinking - a [TOOL_CALLS] inside it
+        # stays reasoning text - so none is held back or rescued, and they stay empty)
+        self.pending: list = []
+        self.rescued = 0
+        self.refused = 0
+        self._call_name = ""
+        self._call_id = ""   # (the call's [CALL_ID] text as the model wrote it)
+        self._call_cur: ToolCall | None = None
+        self._json_buf = ""
+        self._json_depth = 0
+        self._json_in_str = False
+        self._json_esc = False
+        self._json_started = False
+
+    def _reset_call(self) -> None:
+        self._call_name = ""
+        self._call_id = ""
+        self._call_cur = None
+        self._json_buf = ""
+        self._json_depth = 0
+        self._json_in_str = False
+        self._json_esc = False
+        self._json_started = False
+
+    def _start_call(self, name: str, call_id: str | None) -> list[Event]:
+        self._call_name = name
+        self._call_id = call_id or ""
+        call = ToolCall(name=name, arguments={})
+        if call_id:
+            call.id = call_id
+        self._call_cur = call
+        self._json_buf = ""
+        self._json_depth = 0
+        self._json_in_str = False
+        self._json_esc = False
+        self._json_started = False
+        self._mode = "tool_args"
+        self.state = "call"
+        return [Event("tool_start", call=call)] if self.stream_tools else []
+
+    def _finish_call(self) -> list[Event]:
+        raw = self._json_buf
+        try:
+            parsed = json.loads(raw)
+            args_obj = parsed if isinstance(parsed, dict) else {"value": parsed}
+        except ValueError:
+            args_obj = {"raw": raw}
+        call = self._call_cur or ToolCall(name=self._call_name, arguments=args_obj)
+        call.arguments = args_obj
+        out = [Event("tool_call", call=call)]
+        self._reset_call()
+        self._mode = "between_calls"
+        self.state = "content"
+        return out
+
+    def feed(self, text: str) -> list[Event]:
+        if not text:
+            return []
+        self.buf += text
+        out: list[Event] = []
+        while self.buf:
+            if self._mode == "open":
+                if self.buf.startswith(self.THINK_OPEN):
+                    self.buf = self.buf[len(self.THINK_OPEN):]
+                    self._mode = "reasoning"
+                    self.state = "reasoning"
+                    continue
+                if self.THINK_OPEN.startswith(self.buf):
+                    break
+                self._mode = "text"
+                self.state = "content"
+                continue
+
+            if self._mode == "reasoning":
+                idx = self.buf.find(self.THINK_CLOSE)
+                if idx >= 0:
+                    if idx > 0:
+                        out.append(Event("reasoning", self.buf[:idx]))
+                    self.buf = self.buf[idx + len(self.THINK_CLOSE):]
+                    self._mode = "text"
+                    self.state = "content"
+                    continue
+                keep = hold(self.buf, (self.THINK_CLOSE,))
+                emit = len(self.buf) - keep
+                if emit > 0:
+                    out.append(Event("reasoning", self.buf[:emit]))
+                    self.buf = self.buf[emit:]
+                break
+
+            if self._mode == "text":
+                if not self.has_tools:
+                    out.append(Event("content", self.buf))
+                    self.buf = ""
+                    break
+                idx = self.buf.find(self.TOOL_CALLS)
+                if idx >= 0:
+                    if idx > 0:
+                        out.append(Event("content", self.buf[:idx]))
+                    self.buf = self.buf[idx + len(self.TOOL_CALLS):]
+                    self._mode = "tool_name"
+                    self.state = "call"
+                    continue
+                keep = hold(self.buf, (self.TOOL_CALLS,))
+                emit = len(self.buf) - keep
+                if emit > 0:
+                    out.append(Event("content", self.buf[:emit]))
+                    self.buf = self.buf[emit:]
+                break
+
+            if self._mode == "between_calls":
+                stripped = self.buf.lstrip(" \t\r\n")
+                if not stripped:
+                    break
+                if stripped.startswith(self.TOOL_CALLS):
+                    self.buf = stripped[len(self.TOOL_CALLS):]
+                    self._mode = "tool_name"
+                    self.state = "call"
+                    continue
+                if self.TOOL_CALLS.startswith(stripped):
+                    self.buf = stripped
+                    break
+                self._mode = "text"
+                self.state = "content"
+                continue
+
+            if self._mode == "tool_name":
+                i_args = self.buf.find(self.ARGS)
+                i_cid = self.buf.find(self.CALL_ID)
+                if i_cid >= 0 and (i_args < 0 or i_cid < i_args):
+                    self._call_name = self.buf[:i_cid]
+                    self.buf = self.buf[i_cid + len(self.CALL_ID):]
+                    self._mode = "tool_call_id"
+                    continue
+                if i_args >= 0:
+                    name = self.buf[:i_args]
+                    self.buf = self.buf[i_args + len(self.ARGS):]
+                    out.extend(self._start_call(name, None))
+                    continue
+                break
+
+            if self._mode == "tool_call_id":
+                i_args = self.buf.find(self.ARGS)
+                if i_args >= 0:
+                    cid = self.buf[:i_args]
+                    self.buf = self.buf[i_args + len(self.ARGS):]
+                    out.extend(self._start_call(self._call_name, cid))
+                    continue
+                break
+
+            if self._mode == "tool_args":
+                consumed = 0
+                done = False
+                malformed = False
+                for idx, ch in enumerate(self.buf):
+                    if not self._json_started:
+                        if ch in " \t\r\n":
+                            consumed = idx + 1
+                            continue
+                        if ch != "{":
+                            # Non-object payload after [ARGS]: close call cleanly and resume normal parsing
+                            # instead of stalling permanently at index 0.
+                            consumed = idx
+                            malformed = True
+                            break
+                        self._json_started = True
+                        self._json_depth = 1
+                        consumed = idx + 1
+                        continue
+                    consumed = idx + 1
+                    if self._json_in_str:
+                        if self._json_esc:
+                            self._json_esc = False
+                        elif ch == "\\":
+                            self._json_esc = True
+                        elif ch == '"':
+                            self._json_in_str = False
+                    else:
+                        if ch == '"':
+                            self._json_in_str = True
+                        elif ch == "{":
+                            self._json_depth += 1
+                        elif ch == "}":
+                            self._json_depth -= 1
+                            if self._json_depth == 0:
+                                done = True
+                                break
+                if consumed > 0:
+                    piece = self.buf[:consumed]
+                    self.buf = self.buf[consumed:]
+                    self._json_buf += piece
+                    if self.stream_tools and self._call_cur is not None and self._json_started:
+                        out.append(Event("tool_args", piece, call=self._call_cur))
+                if done or malformed:
+                    out.extend(self._finish_call())
+                    continue
+                break
+        return out
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out: list[Event] = []
+        if self._mode == "open" and self.buf:
+            out.append(Event("content", self.buf))
+            self.buf = ""
+        elif self._mode == "reasoning" and self.buf:
+            out.append(Event("reasoning", self.buf))
+            self.buf = ""
+        elif self._mode == "text" and self.buf:
+            if reason in (None, "stop"):
+                out.append(Event("content", self.buf))
+            self.buf = ""
+        elif self._mode == "between_calls":
+            self.buf = ""
+        elif self._mode in ("tool_name", "tool_call_id") or (self._mode == "tool_args" and not self.stream_tools):
+            # (FamilyParser.finish's rule) a call the output ended inside that was never announced - its name or id still
+            # arriving, or its arguments held back (stream_tools off): a natural stop keeps its markup as text, a turn cut by
+            # max tokens (or cancelled, or failed) sends none of it
+            if reason in (None, "stop"):
+                if self._mode == "tool_name":
+                    held = self.TOOL_CALLS + self.buf
+                elif self._mode == "tool_call_id":
+                    held = self.TOOL_CALLS + self._call_name + self.CALL_ID + self.buf
+                else:
+                    held = (self.TOOL_CALLS + self._call_name + (self.CALL_ID + self._call_id if self._call_id else "")
+                            + self.ARGS + self._json_buf + self.buf)
+                if held:
+                    out.append(Event("content", held))
+            self.buf = ""
+            self._reset_call()
+        elif self._mode == "tool_args":
+            # an announced call (its arguments streamed) stays unfinished: no "tool_call" follows it (FamilyParser's #211)
+            self.buf = ""
+            self._reset_call()
+        return out
+
+
 # ------------------------------------------------------------------------------------------------ entry points
 def make_parser(name: str, thinking: bool, tools=None, stream_tools: bool = True):
     """The parser of a family (serve/families.py `parser_name`: "glm5", "deepseek4", "deepseek41", "mimo2", "hy4",
-    "ernie55", "inkling2"; "qwen" is the reference)."""
+    "ernie55", "inkling2", "ling3", "mistral5"; "qwen" is the reference)."""
     if name == "inkling2":
         return Inkling2Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+    if name == "mistral5":
+        return Mistral5Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
     return FamilyParser(SYNTAXES[name], thinking=thinking, tools=tools, stream_tools=stream_tools)
 
 

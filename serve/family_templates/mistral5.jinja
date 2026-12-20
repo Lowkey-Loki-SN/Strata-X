@@ -1,0 +1,89 @@
+{# Mistral 5 (NemoChonk) Tekken v15 chat template — ported from mistralai/mistral-common InstructTokenizerV15 (Apache-2.0) #}
+{{- '<s>' -}}
+{%- set ns = namespace(first_user_done=false) -%}
+{%- for msg in messages -%}
+    {%- if msg['role'] == 'system' -%}
+        {{- '[SYSTEM_PROMPT]' -}}
+        {%- if msg['content'] is string -%}
+            {{- msg['content'] -}}
+        {%- elif msg['content'] is iterable -%}
+            {%- for part in msg['content'] -%}
+                {%- if part is mapping and part.get('type') == 'text' -%}
+                    {{- part.get('text', '') -}}
+                {%- elif part is string -%}
+                    {{- part -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '[/SYSTEM_PROMPT]' -}}
+    {%- elif msg['role'] == 'user' -%}
+        {%- if not ns.first_user_done -%}
+            {%- set ns.first_user_done = true -%}
+            {%- if tools -%}
+                {{- '[AVAILABLE_TOOLS]' -}}
+                {{- tools | mistral_tools_json -}}
+                {{- '[/AVAILABLE_TOOLS]' -}}
+            {%- endif -%}
+            {%- if reasoning_effort is defined and reasoning_effort -%}
+                {{- '[MODEL_SETTINGS]{"reasoning_effort": "' ~ reasoning_effort ~ '"}[/MODEL_SETTINGS]' -}}
+            {%- endif -%}
+        {%- endif -%}
+        {{- '[INST]' -}}
+        {%- if msg['content'] is string -%}
+            {{- msg['content'] -}}
+        {%- elif msg['content'] is iterable -%}
+            {# the parts in order: the server's frontend already merged a run of user messages and their text parts and put
+               a picture that follows text only first, as mistral-common's V15 normalizer and encoder do
+               (Dialect.v15_users), so the pictures come in the order images_of hands them over #}
+            {%- for p in msg['content'] -%}
+                {%- if p is mapping and p.get('type') in ('image', 'image_url') -%}
+                    {{- '[IMG]' -}}
+                {%- elif p is mapping and p.get('type') == 'text' -%}
+                    {{- p.get('text', '') -}}
+                {%- elif p is string -%}
+                    {{- p -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '[/INST]' -}}
+    {%- elif msg['role'] == 'assistant' -%}
+        {%- set r = msg.get('reasoning_content') or msg.get('reasoning') or '' -%}
+        {%- if r -%}
+            {{- '[THINK]' ~ r ~ '[/THINK]' -}}
+        {%- endif -%}
+        {%- if msg.get('content') is string and msg['content'] -%}
+            {{- msg['content'] -}}
+        {%- elif msg.get('content') is iterable and msg['content'] is not string -%}
+            {%- for p in msg['content'] -%}
+                {%- if p is mapping and p.get('type') == 'text' -%}
+                    {{- p.get('text', '') -}}
+                {%- elif p is string -%}
+                    {{- p -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- if msg.get('tool_calls') -%}
+            {%- for tc in msg['tool_calls'] -%}
+                {%- set fn = tc['function'] if 'function' in tc else tc -%}
+                {{- '[TOOL_CALLS]' ~ fn['name'] ~ '[ARGS]' ~ (fn.get('arguments', {}) | mistral_args_json) -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '</s>' -}}
+    {%- elif msg['role'] == 'tool' -%}
+        {{- '[TOOL_RESULTS]' -}}
+        {%- if msg['content'] is string -%}
+            {{- msg['content'] -}}
+        {%- elif msg['content'] is iterable -%}
+            {%- for p in msg['content'] -%}
+                {%- if p is mapping and p.get('type') in ('image', 'image_url') -%}
+                    {{- '[IMG]' -}}
+                {%- elif p is mapping and p.get('type') == 'text' -%}
+                    {{- p.get('text', '') -}}
+                {%- elif p is string -%}
+                    {{- p -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '[/TOOL_RESULTS]' -}}
+    {%- endif -%}
+{%- endfor -%}

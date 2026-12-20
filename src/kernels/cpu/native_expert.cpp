@@ -146,6 +146,8 @@ bool native_fmt(int g_type, int u_type, int d_type, int64_t n_embd, int64_t n_ff
     f.act_bytes = ggml_row_size(tg->vec_dot_type, n_embd);
     f.h_bytes = ggml_row_size(td->vec_dot_type, n_ff);
     f.post_silu_clamp = false;
+    f.non_gated = false;
+    f.relu2_clamp = 0.0f;
     if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
         err = "native experts: activation larger than the pool's buffers";
         return false;
@@ -155,6 +157,17 @@ bool native_fmt(int g_type, int u_type, int d_type, int64_t n_embd, int64_t n_ff
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     return native_fmt(gu_type, gu_type, d_type, n_embd, n_ff, f, err);
+}
+
+bool native_fmt_nongated(int w1_type, int w2_type, int64_t n_embd, int64_t n_ff, float relu2_clamp,
+                         NativeFmt& f, std::string& err) {
+    if (!native_fmt(w1_type, w1_type, w2_type, n_embd, n_ff, f, err)) return false;
+    f.non_gated = true;
+    f.relu2_clamp = relu2_clamp;
+    f.up_off = 0;
+    f.down_off = f.gu_row * (size_t) n_ff;
+    f.bytes = f.down_off + f.d_row * (size_t) n_embd;
+    return true;
 }
 
 namespace {
@@ -370,10 +383,35 @@ void native_gu_rows_separate(const NativeFmt& f, const uint8_t* gate, const uint
         }
     }
 }
+void native_nongated_rows(const NativeFmt& f, const uint8_t* w1, const void* const* act, int nt, float* const* ff,
+                          int r0, int r1) {
+    native_dot_rows(f.gu_type, w1, f.gu_row, (int) f.n_embd, act, nt, ff, r0, r1);
+    const float lim = f.relu2_clamp;
+    const float inv_lim = lim > 0.0f ? (1.0f / lim) : 0.0f;
+    for (int t = 0; t < nt; ++t) {
+        float* dst = ff[t];
+        if (lim > 0.0f) {
+            for (int r = r0; r < r1; ++r) {
+                const float c = lim * std::tanh(dst[r] * inv_lim);
+                const float v = c > 0.0f ? c : 0.0f;
+                dst[r] = v * v;
+            }
+        } else {
+            for (int r = r0; r < r1; ++r) {
+                const float v = dst[r] > 0.0f ? dst[r] : 0.0f;
+                dst[r] = v * v;
+            }
+        }
+    }
+}
 }  // namespace
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.non_gated) {
+        native_nongated_rows(f, blob, act, nt, ff, r0, r1);
+        return;
+    }
     if (f.mixed_gu() || (f.post_silu_clamp && f.swiglu_limit > 0.0f)) {
         native_gu_rows_separate(f, blob, blob + f.up_off, act, nt, ff, r0, r1);
         return;
@@ -533,6 +571,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
 
 void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                           float* const* ff, int r0, int r1) {
+    if (f.non_gated) {
+        native_nongated_rows(f, gate, act, nt, ff, r0, r1);
+        return;
+    }
     if (f.mixed_gu() || (f.post_silu_clamp && f.swiglu_limit > 0.0f)) {
         native_gu_rows_separate(f, gate, up, act, nt, ff, r0, r1);
         return;

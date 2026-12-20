@@ -33,7 +33,7 @@ namespace strata::x {
 /// token; no MTP block - moex/docs/DSV4_SPEC.md), Hy4-flash (hy_v4_flash: iHC x 4 - mHC with the identity for its stream
 /// mixing; MLA on every layer, sparse layers over the k-pool indexer's groups and sliding-window layers, both with sinks, a
 /// gated output and a post-norm; a latent MoE with a shared expert; Engram - moex/docs/HY4_PORT.md).
-enum class Arch : int { glm5 = 0, mimo2 = 1, dsv4 = 2, hy4 = 3, ernie = 4, inkling2 = 5, bailingmoe3 = 6 };
+enum class Arch : int { glm5 = 0, mimo2 = 1, dsv4 = 2, hy4 = 3, ernie = 4, inkling2 = 5, bailingmoe3 = 6, mistral5 = 7 };
 
 struct Hparams {
     Arch arch = Arch::glm5;
@@ -127,6 +127,22 @@ struct Hparams {
     int64_t n_exp_group = 0, n_exp_group_used = 0, n_ff_shexp = 0;
     bool is_bailing_kda(int64_t il) const { return arch == Arch::bailingmoe3 && il < (int64_t) head_kv.size() && head_kv[(size_t) il] == 0; }
     bool is_bailing_mla(int64_t il) const { return arch == Arch::bailingmoe3 && il < (int64_t) head_kv.size() && head_kv[(size_t) il] != 0; }
+    // Mistral 5 (mistral5, mistral5.cpp): 3-stream Wide Residual, hybrid Gated DeltaProduct (head_kv == 0) +
+    // NoPE Sparse MQA with FP8 DSA Lightning Indexer (head_kv != 0), clamped ReLU^2 non-gated FFNs, Shortcut
+    // Latent MXFP4 MoE, and 3-token MTP block.
+    int64_t gdp_heads = 0, gdp_dk = 128, gdp_dv = 64, gdp_hh = 3;
+    int64_t m5_mtp_depth = 3;
+    float m5_max_forget = 0.1f, m5_relu2_clamp = 16.0f, m5_gdp_decay_lb = 0.0f;
+    bool m5_bias_on_logits = false, m5_fp8_indexer = true, m5_fp8_kv = true;
+    bool m5_mtp_shortcut = false, m5_mtp_fp8_indexer = true, m5_mtp_fp8_kv = false;
+    std::vector<int> m5_ffn_type;   ///< per block (incl. MTP): 0 = none, 1 = dense, 2 = moe
+    bool is_m5_gdp(int64_t il) const { return arch == Arch::mistral5 && il < (int64_t) head_kv.size() && head_kv[(size_t) il] == 0; }
+    bool is_m5_mqa(int64_t il) const { return arch == Arch::mistral5 && il < (int64_t) head_kv.size() && head_kv[(size_t) il] != 0; }
+    int m5_ffn(int64_t il) const { return (arch == Arch::mistral5 && il < (int64_t) m5_ffn_type.size()) ? m5_ffn_type[(size_t) il] : 0; }
+    bool m5_layer_fp8_kv(int64_t il) const { return il >= n_layer ? m5_mtp_fp8_kv : m5_fp8_kv; }
+    bool m5_layer_fp8_idx(int64_t il) const { return il >= n_layer ? m5_mtp_fp8_indexer : m5_fp8_indexer; }
+    int64_t gdp_conv_dim() const { return gdp_heads * (gdp_dk + gdp_hh * (gdp_dk + gdp_dv)); }
+    int64_t gdp_o_dim() const { return gdp_heads * gdp_dv; }
 };
 
 struct EngineOptions {

@@ -44,10 +44,11 @@ MMQ = frozenset({42, 16, 17, 22, 18, 21, 20, 23, 8, 10, 11, 12, 13, 14, 39, 40, 
 CPU = frozenset(GPU | {3, 15, 34, 35, 41, F16, BF16})
 ARCHES = {"glm5next": "GLM-5.3-Flash", "glm5-next": "GLM-5.3-Flash", "deepseek4": "DeepSeek-V4-Flash",
           "deepseek41": "DeepSeek-V4.1-Flash", "mimo2": "MiMo-V2.6-Flash", "hy_v4_flash": "Hy4-flash",
-          "ernie55": "ERNIE-5.5-Flash", "inkling2": "Inkling 2", "bailingmoe3": "Ling-3.1-flash"}
+          "ernie55": "ERNIE-5.5-Flash", "inkling2": "Inkling 2", "bailingmoe3": "Ling-3.1-flash",
+          "mistral5": "Mistral 5"}
 # the families whose loaders take BF16 projections (src/x/dsv41.cpp:366, src/x/hy4.cpp:185, src/x/ernie.cpp:157,
-# src/x/inkling2.cpp, src/x/bailingmoe3.cpp); the others take F32 or a GPU-kernel type only
-BF16_DENSE = frozenset({"deepseek41", "hy_v4_flash", "ernie55", "inkling2", "bailingmoe3"})
+# src/x/inkling2.cpp, src/x/bailingmoe3.cpp, src/x/mistral5.cpp); the others take F32 or a GPU-kernel type only
+BF16_DENSE = frozenset({"deepseek41", "hy_v4_flash", "ernie55", "inkling2", "bailingmoe3", "mistral5"})
 # CPU vec_dot activation format groups (ggml_type_traits_cpu::vec_dot_type): mixed gate/up types on a layer are
 # supported when both share the same CPU activation quantization format (src/kernels/cpu/native_expert.cpp).
 _Q8K_TYPES = frozenset({10, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29, 34, 35})
@@ -173,7 +174,7 @@ def check(headers: list[tuple[dict, list]], env: dict | None = None, args: list[
             if arch == "deepseek4" and name.endswith(DSV4_F32) and t != F32:
                 bad.setdefault(f"{tname(t)} (F32 only there)", []).append(name)
                 continue
-            if arch in ("inkling2", "bailingmoe3") and name.endswith(".ffn_gate_inp.weight") and t not in (F32, BF16):
+            if arch in ("inkling2", "bailingmoe3", "mistral5") and name.endswith(".ffn_gate_inp.weight") and t not in (F32, BF16):
                 bad.setdefault(f"{tname(t)} (F32 or BF16 only there)", []).append(name)
                 continue
             if t == F32 or t in GPU:

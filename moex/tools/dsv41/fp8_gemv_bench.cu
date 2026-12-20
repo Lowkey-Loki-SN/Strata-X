@@ -45,13 +45,19 @@ int main() {
     // table's were 4,096-wide, which gave the blocks a different shape from the model's
     const Shape shapes[] = {{5120, 1280, "attn_q_a"}, {1280, 32768, "attn_q_b"}, {5120, 512, "attn_kv"}, {5120, 2304, "shexp gate/up"},
                             {2304, 5120, "shexp down"}, {8192, 5120, "attn_output_b"}, {4096, 1024, "attn_output_a (a group)"},
-                            {6144, 25600, "engram_kv"}};
+                            {6144, 25600, "engram_kv"},
+                            // Mistral 5 Nano (n_embd 3,072): the shared expert's and dense FFN's FP8 products, the attention's wq / wo
+                            {3072, 4096, "m5 shexp up"}, {4096, 3072, "m5 shexp down"}, {3072, 12288, "m5 dense up"},
+                            {12288, 3072, "m5 dense down"}, {4096, 3072, "m5 attn wo"}};
     std::mt19937 rng(7);
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
     std::printf("%-24s %6s %6s %2s | %9s %9s %6s | %s\n", "shape", "n_in", "n_out", "T", "BF16 us", "FP8 us", "speed", "outputs");
     // TS=1,4,8 (the widths to run; unset: every one) and ONLY=text (the shapes whose name holds it): a short run
     const char* ts_env = std::getenv("TS");
+    // moex: ZEROS=f - a share f of the codes exact zeros (exponent 0: their blocks marked). Mistral 5's FP8 matrices hold
+    // a few percent of exact zeros - most of their blocks marked; DeepSeek-V4.1's far fewer (the default above)
+    const double zeros = std::getenv("ZEROS") ? std::atof(std::getenv("ZEROS")) : 0.0;
     const char* only = std::getenv("ONLY");
     auto want_t = [&](int T) {
         if (!ts_env || !*ts_env) return true;
@@ -59,6 +65,10 @@ int main() {
             if (*c - '0' == T) return true;
         return false;
     };
+    // moex: PIPE_AB=1 - gemv_fp8_w with the per-shape choice (gemv_fp8_pipe_default, STRATA_X_FP8_PIPE) off against on, the
+    // two timed in alternation (the cards' clocks move under their power limit) and their outputs compared bit for bit
+    const bool pipe_ab = std::getenv("PIPE_AB") && std::getenv("PIPE_AB")[0] == '1';
+    if (pipe_ab) std::printf("PIPE_AB: %-22s %6s %6s %2s | %9s %9s %6s | %s\n", "shape", "n_in", "n_out", "T", "off us", "on us", "speed", "outputs");
     for (const Shape& sh : shapes) {
         if (only && *only && !std::strstr(sh.what, only)) continue;
         const size_t nv = (size_t) sh.n_in * sh.n_out;
@@ -77,6 +87,7 @@ int main() {
                 if ((c & 0x78u) == 0) c |= 0x40u;             // exponent >= 1 ...
                 if (sub && i == (int) (b % 32)) c &= 0x87u;   // ... but one code of a subnormal block
                 if ((c & 0x7Fu) == 0x7Fu) c &= 0xFEu;   // (no NaN codes)
+                if (zeros > 0.0 && (double) (rng() % 1000000) < zeros * 1e6) c &= 0x80u;   // ZEROS=f: exact zeros (Mistral 5: ~0.04)
                 q[b * 32 + i] = c;
                 const float v = e4m3(c) * scf;
                 uint32_t u;
@@ -122,6 +133,39 @@ int main() {
                 std::sort(ms.begin(), ms.end());
                 return ms[ms.size() / 2];
             };
+            if (pipe_ab) {
+                std::vector<float> ms_off, ms_on;
+                cudaEvent_t a, b;
+                CK(cudaEventCreate(&a));
+                CK(cudaEventCreate(&b));
+                for (int rep = 0; rep < 40; ++rep)
+                    for (int on = 0; on < 2; ++on) {
+                        strata::x::gemv_fp8_pipe_default(on == 1);
+                        CK(cudaEventRecord(a, s));
+                        for (int k = 0; k < 20; ++k) strata::x::gemv_fp8_w(dq, dq + nv, dx, on ? y2 : y1, sh.n_in, sh.n_out, T, s);
+                        CK(cudaEventRecord(b, s));
+                        CK(cudaEventSynchronize(b));
+                        float t;
+                        CK(cudaEventElapsedTime(&t, a, b));
+                        (on ? ms_on : ms_off).push_back(t * 50.0f);
+                    }
+                strata::x::gemv_fp8_pipe_default(false);
+                std::sort(ms_off.begin(), ms_off.end());
+                std::sort(ms_on.begin(), ms_on.end());
+                std::vector<float> h1((size_t) T * sh.n_out), h2(h1.size());
+                CK(cudaMemcpy(h1.data(), y1, h1.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(h2.data(), y2, h2.size() * 4, cudaMemcpyDeviceToHost));
+                const bool same = std::memcmp(h1.data(), h2.data(), h1.size() * 4) == 0;
+                const float t0 = ms_off[ms_off.size() / 2], t1 = ms_on[ms_on.size() / 2];
+                std::printf("PIPE_AB: %-22s %6d %6d %2d | %9.1f %9.1f %5.2fx | %s\n", sh.what, sh.n_in, sh.n_out, T, t0, t1, t0 / t1,
+                            same ? "bit for bit" : "DIFFER");
+                CK(cudaFree(dq));
+                CK(cudaFree(db));
+                CK(cudaFree(dx));
+                CK(cudaFree(y1));
+                CK(cudaFree(y2));
+                continue;
+            }
             const float tb = timeit(false), tf = timeit(true);
             std::vector<float> h1((size_t) T * sh.n_out), h2(h1.size());
             CK(cudaMemcpy(h1.data(), y1, h1.size() * 4, cudaMemcpyDeviceToHost));

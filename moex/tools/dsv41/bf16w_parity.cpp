@@ -30,7 +30,10 @@ int main(int argc, char** argv) {
     const int draws = argc > 1 ? std::atoi(argv[1]) : 20;
     std::mt19937 rng(20261030);
     std::normal_distribution<float> nd(0.f, 1.f);
-    const int shapes[][2] = {{5120, 384}, {5120, 512}, {512, 128}, {1280, 4096}, {5120, 32}, {5120, 2048}, {640, 1024}};
+    // DeepSeek-V4.1's shapes, then Mistral 5's (GDP q / k / v / gate / decay / beta / o, latents, router; n_in x n_out)
+    const int shapes[][2] = {{5120, 384}, {5120, 512}, {512, 128}, {1280, 4096}, {5120, 32}, {5120, 2048}, {640, 1024},
+                             {3072, 3072}, {3072, 9216}, {3072, 4608}, {3072, 1536}, {3072, 24}, {3072, 72}, {1536, 3072},
+                             {3072, 768}, {768, 3072}, {3072, 512}, {3072, 1027}};
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
     long cases = 0, bad = 0;

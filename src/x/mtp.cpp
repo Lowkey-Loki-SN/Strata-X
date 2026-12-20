@@ -29,28 +29,47 @@ void Stage::mtp_moe_resident(int il, int T) {
     const Layer& l = L[(size_t) il];
     const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used, nf = (int) hp.n_ff_exp;
     const kc::NativeFmt& f = l.fmt;
-    gemv_dt(l.gate_inp, cur, router, n, E, T);
+    const bool lat = (bool) l.r_down;
+    const int nx = lat ? (int) hp.ex() : n;
+    const float* r_in = (hp.arch == Arch::mistral5 && l.m5_sc_norm) ? m5_sc_x : cur;
+    gemv_dt(l.gate_inp, r_in, router, n, E, T);
     route(il, T, nullptr, nullptr);
-    if (hp.shexp) swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared);   // leaves cur's Q8_1 columns in xq
-    else quant(cur, xq, n, T);
+    if (lat) hy4_moe_in(il, T, r_in);
+    if (hp.shexp) swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared, /*keep_xq=*/!lat);
+    else if (!lat) quant(cur, xq, n, T);
+    if (lat) quant(hxl, xq, nx, T);
     hit_slots(ids, d_res + (size_t) il * E, d_hslot, T * k, s);
-    if (f.mixed_gu()) {
-        kn::native_mmvq_grouped(f.gu_type, m.nx_base, m.nx_bytes, 0, 0, d_hslot, xq, k, hit_g, (size_t) nf, nullptr, 0, n, nf,
+    if (f.non_gated) {
+        kn::native_mmvq_grouped(f.gu_type, m.nx_base, m.nx_bytes, 0, 0, d_hslot, xq, k, hit_g, (size_t) nf, nullptr, 0, nx, nf,
                                 T * k, s);
-        kn::native_mmvq_grouped(f.up_type(), m.nx_base, m.nx_bytes, f.up_off, 0, d_hslot, xq, k, hit_u, (size_t) nf, nullptr, 0,
-                                n, nf, T * k, s);
+        m5_clamped_relu2(hit_g, hit_g, (int64_t) T * k * nf, f.relu2_clamp, s);
+        quant(hit_g, hit_xq, T * k * nf, 1);
+        kn::native_mmvq_grouped(f.d_type, m.nx_base, m.nx_bytes, f.down_off, 0, d_hslot, hit_xq, 1, hit_parts, (size_t) nx, nullptr, 0, nf, nx,
+                                T * k, s);
     } else {
-        kn::native_mmvq_grouped(f.gu_type, m.nx_base, m.nx_bytes, 0, f.up_off, d_hslot, xq, k, hit_g, (size_t) nf, hit_u, (size_t) nf, n, nf,
+        if (f.mixed_gu()) {
+            kn::native_mmvq_grouped(f.gu_type, m.nx_base, m.nx_bytes, 0, 0, d_hslot, xq, k, hit_g, (size_t) nf, nullptr, 0, nx, nf,
+                                    T * k, s);
+            kn::native_mmvq_grouped(f.up_type(), m.nx_base, m.nx_bytes, f.up_off, 0, d_hslot, xq, k, hit_u, (size_t) nf, nullptr, 0,
+                                    nx, nf, T * k, s);
+        } else {
+            kn::native_mmvq_grouped(f.gu_type, m.nx_base, m.nx_bytes, 0, f.up_off, d_hslot, xq, k, hit_g, (size_t) nf, hit_u, (size_t) nf, nx, nf,
+                                    T * k, s);
+        }
+        if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
+            bailingmoe3_swiglu_clamp(hit_g, hit_u, hit_g, (int64_t) T * k * nf, f.swiglu_limit, s);
+        else
+            swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
+        quant(hit_g, hit_xq, T * k * nf, 1);
+        kn::native_mmvq_grouped(f.d_type, m.nx_base, m.nx_bytes, f.down_off, 0, d_hslot, hit_xq, 1, hit_parts, (size_t) nx, nullptr, 0, nf, nx,
                                 T * k, s);
     }
-    if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
-        bailingmoe3_swiglu_clamp(hit_g, hit_u, hit_g, (int64_t) T * k * nf, f.swiglu_limit, s);
-    else
-        swiglu_clamp(hit_g, hit_u, hit_g, T * k * nf, f.swiglu_limit, s);
-    quant(hit_g, hit_xq, T * k * nf, 1);
-    kn::native_mmvq_grouped(f.d_type, m.nx_base, m.nx_bytes, f.down_off, 0, d_hslot, hit_xq, 1, hit_parts, (size_t) n, nullptr, 0, nf, n,
-                            T * k, s);
-    moe_combine_pairs(hit_parts, hit_parts, d_zero_mask, wts, hp.shexp ? shared : nullptr, out, n, k, T, s);
+    if (lat) {
+        moe_combine_pairs(hit_parts, hit_parts, d_zero_mask, wts, nullptr, hml, nx, k, T, s);
+        hy4_moe_out(il, T, out);
+    } else {
+        moe_combine_pairs(hit_parts, hit_parts, d_zero_mask, wts, hp.shexp ? shared : nullptr, out, n, k, T, s);
+    }
 }
 
 bool Stage::mtp_body(int head, int Tm, int64_t pos0, bool last_head, bool res, std::string& err, bool run_head) {
@@ -93,13 +112,21 @@ bool Stage::mtp_body(int head, int Tm, int64_t pos0, bool last_head, bool res, s
         quant(mtp_cat, xq, 2 * n, Tm);
         pj(m.eh_proj, mtp_cat, xq, mtp_z, Tm);
         rms_norm(mtp_z, l.attn_norm.f(), cur, Tm, n, hp.rms_eps, s);
+        if (hp.arch == Arch::mistral5 && l.m5_sc_norm) rms_norm(mtp_z, l.m5_sc_norm.f(), m5_sc_x, Tm, n, hp.rms_eps, s);
         if (hp.arch == Arch::bailingmoe3) bailingmoe3_mla(il, pos0, Tm, cur, out);
+        else if (hp.arch == Arch::mistral5) mistral5_mqa(il, pos0, Tm, cur, out);
         else dsa(il, pos0, Tm, cur, out);
         add_f32(mtp_z, out, mtp_z, Tm * n, s);
-        rms_norm(mtp_z, l.ffn_norm.f(), cur, Tm, n, hp.rms_eps, s);
-        if (res) mtp_moe_resident(il, Tm);
-        else if (!moe_window(il, Tm, err)) return false;
-        add_f32(mtp_z, out, mtp_z, Tm * n, s);
+        if (hp.is_moe(il)) {
+            rms_norm(mtp_z, l.ffn_norm.f(), cur, Tm, n, hp.rms_eps, s);
+            if (res) mtp_moe_resident(il, Tm);
+            else if (!moe_window(il, Tm, err)) return false;
+            add_f32(mtp_z, out, mtp_z, Tm * n, s);
+        } else if (hp.arch != Arch::mistral5 || hp.m5_ffn(il) == 1) {
+            rms_norm(mtp_z, l.ffn_norm.f(), cur, Tm, n, hp.rms_eps, s);
+            swiglu_ffn(il, Tm, l.ffn_gate, l.ffn_up, l.ffn_down, hp.clamp_sh[(size_t) il], cur, out, false);
+            add_f32(mtp_z, out, mtp_z, Tm * n, s);
+        }
         if (last_head) {
             const float* zl = mtp_z + (size_t) (Tm - 1) * n;
             cudaMemcpyAsync(mtp_zlast, zl, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, s);   // the chain's hidden

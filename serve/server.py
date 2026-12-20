@@ -2459,7 +2459,7 @@ def start_vision(cfg: dict, log=None, env: dict | None = None, lazy: bool = Fals
         if cfg.get("gpu") and getattr(family, "vision_engine", False):
             return EngineVision(cfg, log=log, env=env, lazy=lazy, early=early, family=family), None
         if not cfg.get("exe") and getattr(family, "vision_engine", False):
-            suffix = "" if getattr(family, "key", "") in ("inkling2", "ling32") else ' (or configure "exe" for a subprocess encoder)'
+            suffix = "" if getattr(family, "key", "") in ("inkling2", "ling32", "mistral5") else ' (or configure "exe" for a subprocess encoder)'
             raise RuntimeError(f'in-engine vision requires "gpu": true{suffix}')
         return Vision(cfg, log=log, env=env, lazy=lazy, early=early), None
     except (OSError, RuntimeError) as e:
@@ -2863,6 +2863,7 @@ class EngineVision(Vision):
         self.hy = getattr(family, "key", None) == "hy4"
         self.ik = getattr(family, "key", None) == "inkling2"
         self.l32 = getattr(family, "key", None) == "ling32"
+        self.m5 = getattr(family, "key", None) == "mistral5"
         self.dir = self.work_dir()
         self.cfg = dict(cfg)
         self.spawn = ([], log, env)
@@ -2875,8 +2876,12 @@ class EngineVision(Vision):
         self.engine = None
         self.ensure = None
         try:
-            if self.l32:
-                from serve import vision_ling32_plan as vplan
+            if self.l32 or self.m5:
+                if self.m5:
+                    from serve import vision_mistral5_plan as vplan
+                    vplan.require_cv2()                  # without OpenCV no picture could be resized as the release's
+                else:
+                    from serve import vision_ling32_plan as vplan
                 self.limits = vplan.processor_limits(cfg.get("model"))
                 self.max_n = int(cfg.get("max_tokens") or 0)
                 self.manifest = Path(os.path.abspath(cfg["mmproj"]))
@@ -2968,7 +2973,10 @@ class EngineVision(Vision):
                     continue
                 try:
                     data = self.normalize(raw)
-                    if self.l32:
+                    if self.m5:
+                        from serve import vision_mistral5_plan as m5plan
+                        patches, vh, vw = m5plan.patches_of(data, self.limits, self.max_n)
+                    elif self.l32:
                         from serve import vision_ling32_plan as lplan
                         patches, vh, vw = lplan.patches_of(data, self.limits, self.max_n)
                     elif self.ik:
@@ -2991,7 +2999,9 @@ class EngineVision(Vision):
                     out.append(err)
                     continue
                 svp = self.dir / f"{key}.svp"
-                if self.l32:
+                if self.m5:
+                    m5plan.write_patches(svp, patches, vh, vw)
+                elif self.l32:
                     lplan.write_patches(svp, patches, vh, vw)
                 elif self.ik:
                     iplan.write_patches(svp, patches, vh, vw)
@@ -4648,7 +4658,21 @@ class Service:
                         drop = len(out) % 4 if self.family.image_lead_pads else 0   # DeepSeek-V4.1's records: no lead pads
                         # (moex, §56: the rows to skip ride along; the combined file drops them, a manifest says so)
                         trimmed.append((encoded[k][0], encoded[k][1] - drop, drop))
-                        out += [pad] * (encoded[k][1] - drop)
+                        if getattr(self.family, "key", None) == "mistral5":
+                            # Pixtral grid layout: ([IMG] * nx + [IMG_BREAK]) * ny, replacing last [IMG_BREAK] with [IMG_END]
+                            import struct as _struct
+                            with open(encoded[k][0], "rb") as _sf:
+                                _hdr = _struct.unpack("<5i", _sf.read(20))
+                            _nx, _ny = _hdr[2], _hdr[3]
+                            if _nx < 1 or _ny < 1 or _nx * _ny != encoded[k][1]:
+                                raise ValueError("Pixtral SVE1 grid dimensions disagree with image row count")
+                            _brk = self.family.image_marker_ids["image_break"]
+                            _end = self.family.image_marker_ids["image_end"]
+                            _grid = ([pad] * _nx + [_brk]) * _ny
+                            _grid[-1] = _end
+                            out += _grid
+                        else:
+                            out += [pad] * (encoded[k][1] - drop)
                         k += 1
                     else:
                         out.append(t)
@@ -7711,6 +7735,17 @@ def check_request_sampling(req) -> None:
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
 
 
+def is_tekken(family) -> bool:
+    """moex: a family whose tokenizer is Tekken (Mistral 5): its folder may hold tekken.json alone."""
+    return family is not None and getattr(family, "pre", "") == "tekken"
+
+
+def tokenizer_present(tpath: Path, family) -> bool:
+    """The model's tokenizer files are there: vocab.json, or for a Tekken family tekken.json - every other tokenizer
+    (the Qwen default among them) is the vocab.json one, as before."""
+    return (tpath / "vocab.json").exists() or (is_tekken(family) and (tpath / "tekken.json").exists())
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "strata"], default="mock")
@@ -7781,9 +7816,11 @@ def main() -> int:
         a.tokenizer = str(family.tokenizer_path())
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
-        ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if family is not None and (tpath / "vocab.json").exists():
+    has_tok = tokenizer_present(tpath, family)
+    if a.engine == "strata" and not has_tok:
+        also = f" or {tpath / 'tekken.json'}" if is_tekken(family) else ""
+        ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}{also}); run setup again")
+    if family is not None and has_tok:
         tok = family.load_tokenizer(tpath)                  # tools/strata_tokenizer_families.py: the family's pre-tokenizer
     elif (tpath / "vocab.json").exists():
         import strata_tokenizer as ST

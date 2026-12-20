@@ -564,11 +564,11 @@ int main(int argc, char** argv) {
         so.pack = opt.pack;
         if (opt.conv_cache_mib > 0) {   // moex (§57): the server's Monitor card reads these (the Qwen engine's names)
             if (eng.hparams().arch == strata::x::Arch::dsv4 || eng.hparams().arch == strata::x::Arch::inkling2 ||
-                eng.hparams().arch == strata::x::Arch::bailingmoe3)
+                eng.hparams().arch == strata::x::Arch::bailingmoe3 || eng.hparams().arch == strata::x::Arch::mistral5)
                 so.info += "conversation_cache_mib=" + std::to_string(opt.conv_cache_mib) +
                            " conversation_cache_slots=" + std::to_string(opt.conv_cache_slots);
             else
-                fprintf(stderr, "strata-x: --conversation-cache-mib parks DeepSeek-V4 / V4.1, Inkling 2 and BailingMoE3 conversations only: off\n");
+                fprintf(stderr, "strata-x: --conversation-cache-mib parks DeepSeek-V4 / V4.1, Inkling 2, BailingMoE3 and Mistral 5 conversations only: off\n");
         }
         if (so.eos.empty() && eng.hparams().eos_id >= 0) so.eos.push_back((int32_t) eng.hparams().eos_id);   // the GGUF's own
         return strata::x::serve(eng, so);

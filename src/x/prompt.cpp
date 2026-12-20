@@ -20,6 +20,7 @@
 // - their per-token buffers are ~10x Qwen's (a 64 x 512 absorbed query per token) - only the MoE needs the chunk.
 #include "engine_impl.hpp"
 #include "strata/x/dsv41_kernels.hpp"
+#include "strata/x/mistral5_kernels.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
 
@@ -56,6 +57,7 @@ bool moe_alias() {
 /// down output lies in gu's row r, consumed (its group's SwiGLU quantized) before its group's down product writes there and
 /// past every earlier group's: R x 2 nf floats less a chunk (1.04 GB at 9,439 rows), the same arithmetic at other addresses
 int64_t gu_ld(const Hparams& hp) {
+    if (hp.arch == Arch::mistral5) return std::max<int64_t>(hp.n_ff_exp, hp.ex());
     static const bool wide = ssd_policy::ssd_env("DM_ALIAS") && ssd_policy::ssd_env("DM_ALIAS")[0] == '1';
     const int64_t g = 2 * hp.n_ff_exp;
     return wide && moe_alias() ? std::max<int64_t>(g, hp.n_embd) : g;
@@ -495,12 +497,30 @@ bool Stage::lend(int rows, int sub, int ring_slots, std::string& err) {
     }
     uint8_t* base = nullptr;
     lent = 0;
+    wcache = nullptr;   // (moex, WCACHE: this loan's, if any - below)
+    wcache_cap = wcache_used = 0;
+    wcache_ent.clear();
     static const bool no_lend = std::getenv("STRATA_X_NO_LEND") && std::getenv("STRATA_X_NO_LEND")[0] == '1';   // A/B, debugging
+    // moex (STRATA_DSV41_WCACHE): a layer-major DeepSeek-V4.1 read's BF16 weight copies, carved last - only where the lendable
+    // slots hold the loan with it (a loan without it is the loan as before), and only with STRATA_X_TC3 on: its GEMMs are the
+    // copies' only reader (without TC3 the region would only take slots from the read)
+    static const size_t wc_bytes = [] {
+        if (!ssd_policy::ssd_env_flag("WCACHE", true)) return (size_t) 0;
+        const char* e = ssd_policy::ssd_env("WCACHE_MIB");
+        return (size_t) (e && *e ? std::max(0, std::atoi(e)) : 384) << 20;
+    }();
+    size_t wc_take = 0;
+    if (n_slots > 0 && m.slot_bytes > 0 && !no_lend && lmk > 0 && hp.v41 && wc_bytes > 0 && !tail_batch && tc_planes_env() > 0 &&
+        lend_bytes(lendable_lm()) >= need + wc_bytes + 256) {
+        wc_take = wc_bytes;
+        need += wc_take + 256;
+    }
     if (n_slots > 0 && m.slot_bytes > 0 && !no_lend) {
         bool failed = false;
         base = lend_top(need, (lmk > 0 || (tail_batch && tail_lend_lm_on())) ? lendable_lm() : lendable(), failed, err);   // (moex, §28: a layer-major read may lend more)
         if (failed) return false;
     }
+    if (!base) wc_take = 0;   // (the own buffers: no cache in them)
     if (!base) {   // nothing to lend (no tier, or it is too small): the prompt path's own buffers
         if (own_prompt_bytes < need) {
             if (own_prompt) cudaFree(own_prompt);
@@ -579,6 +599,13 @@ bool Stage::lend(int rows, int sub, int ring_slots, std::string& err) {
         if (hp.arch == Arch::inkling2 && ik_blk_cap() > 0)
             w.ik_blk = c.take<float>((size_t) rows * (size_t) ik_blk_cap() * (size_t) hp.n_embd);
     }
+    if (wc_take > 0) {   // (moex, WCACHE: the last of the loan)
+        c.off = (c.off + 255) & ~(size_t) 255;
+        if (c.off + wc_take <= need) {
+            wcache = c.take<uint8_t>(wc_take);
+            wcache_cap = wc_take;
+        }
+    }
     mmq::iota(mb.ident, n_ident + 512, s);   // (the pad too: ids MMQ may read, never uses)
     if (m.sync_check) {   // debugging: where everything of the loan lies
         auto rel = [&](const void* p) { return (long long) ((const uint8_t*) p - (const uint8_t*) base); };
@@ -625,6 +652,9 @@ void Stage::give_back_slots() {
 /// give_back_slots' first half: the lent slots' copies queued on this stage's stream (moex: Engine::Impl::prompt queues
 /// every stage's before it waits for any, so the two GPUs' refills share the time instead of running one after the other).
 void Stage::refill_issue() {
+    wcache = nullptr;   // (moex, WCACHE: the copies lived in the loan, which the refill takes back - none of them from here on)
+    wcache_cap = wcache_used = 0;
+    wcache_ent.clear();
     refilled.clear();
     if (lent == 0) return;
     static const bool refill_async = [] {   // moex (DSV41_PLAN §45), opt-in STRATA_DSV41_REFILL_ASYNC=1
@@ -1931,19 +1961,20 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             for (cudaEvent_t& e : ssd_sh_ev)
                 if (cudaEventCreate(&e) != cudaSuccess) return m.fail(err, "the SSD CPU-share's timing events");
     }
+    const float* r_in = (hp.arch == Arch::mistral5 && l.m5_sc_norm) ? m5_sc_x : cur;
     if (str.pre_ids) {   // moex: a gated window's routing pass routed the chunk - its ids and weights
         // (`router` then holds the window's last chunk's logits, not this chunk's: nothing below reads it here)
         cudaMemcpyAsync(ids, str.pre_ids, (size_t) R * sizeof(int32_t), cudaMemcpyDeviceToDevice, s);
         cudaMemcpyAsync(wts, str.pre_wts, (size_t) R * sizeof(float), cudaMemcpyDeviceToDevice, s);
     } else {
-        gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: 2 E logits)
+        gemv_dt(l.gate_inp, r_in, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: 2 E logits)
         route(il, T, d_toks, m.prompt_pen_for(il));   // DeepSeek-V4's hash layers: the chunk's tokens (prompt_chunk uploaded them)
         strong_mark(il, T);   // (moex: STRATA_DSV41_STRONG_LEARN; a gated window's pass marks its own)
     }
     if (!sync_check("MoE routing", il, err)) return false;
     cudaMemcpyAsync(h_ids, ids, (size_t) R * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
     cudaEventRecord(ev, s);
-    if (ssd_share && lat) hy4_moe_in(il, T);   // needed before the CPU-share D2H copy of hxl
+    if (ssd_share && lat) hy4_moe_in(il, T, r_in);   // needed before the CPU-share D2H copy of hxl
     if (ssd_share) {
         if (s2 && fork_ev) {
             cudaEventRecord(fork_ev, s);
@@ -1961,7 +1992,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
         swiglu_ffn(il, tn, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur + (size_t) b0 * n,
                    shared + (size_t) b0 * n);
     }
-    if (!ssd_share && lat) hy4_moe_in(il, T);   // ... and the experts' latent input, meanwhile too
+    if (!ssd_share && lat) hy4_moe_in(il, T, r_in);   // ... and the experts' latent input, meanwhile too
     const auto tw = clk::now();
     if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "the routing's readback failed");
     st.ms_prefill_wait += ms_since(tw);
@@ -2378,6 +2409,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     }
     // the walk: the routed experts in id order; resident from their slots, streamed from the ring
     const bool mix = f.mixed_gu();
+    const bool ng = f.non_gated;
     const size_t gu_half = mmq::matrix_bytes(f.gu_type, nf, nx);
     const size_t up_half = mix ? mmq::matrix_bytes(f.up_type(), nf, nx) : gu_half;
     const size_t d_bytes = mmq::matrix_bytes(f.d_type, nx, nf);
@@ -2385,7 +2417,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     // mixed GGUF's largest matrices (gub_max: MiMo's IQ3_XXS gate+up, 6,422,528 B) are no whole number of another type's blocks
     // (Q2_K's 84 B) - the stride truncated, every expert after a group's first read at a misaligned offset (NaN scales); the
     // group buffers are sized for the largest layer, so this layer's exact matrices always fit
-    const size_t gub = 2 * gu_half, db = d_bytes;
+    const size_t gub = ng ? gu_half : 2 * gu_half, db = d_bytes;
     const size_t up_base = mix ? (((size_t) kGroup * gu_half + kMmqTail + 255) & ~(size_t) 255) : 0;
     const bool same_q8 = !mix || mmq_q8_layout(f.gu_type) == mmq_q8_layout(f.up_type());
     const size_t kend = str.start[(size_t) il + 1];
@@ -2397,7 +2429,14 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
         if (gn > 0) cudaStreamWaitEvent(s, copied[(size_t) gslots[gn - 1]], 0);   // the copies land in order
         if (str.have || str.ram_ahead || str.lm_route_ahead)   // moex (§33 / RAM_AHEAD / LM_ROUTE_AHEAD): slots may have landed out of order
             for (int i = 0; i + 1 < gn; ++i) cudaStreamWaitEvent(s, copied[(size_t) gslots[i]], 0);
-        if (mix) {
+        if (ng) {
+            if (!mmq::gather_native_group_nongated(gg, gu_half, f.down_off, d_bytes, mb.grp_gu, gub, mb.grp_d, db, s))
+                for (int i = gg.first; i < gg.n; ++i) {
+                    const uint8_t* b = gg.blob[i];
+                    mmq::gather_native_nongated(b, gu_half, b + f.down_off, d_bytes, mb.grp_gu + (size_t) i * gub,
+                                                mb.grp_d + (size_t) i * db, s);
+                }
+        } else if (mix) {
             bailingmoe3_gather_mixed_group(gg.blob, gg.first, gg.n, f.up_off, gu_half, up_half, f.down_off, d_bytes,
                                            mb.grp_gu, mb.grp_gu + up_base, mb.grp_d, s);
         } else if (!mmq::gather_native_group(gg, f.up_off, gu_half, f.down_off, d_bytes, mb.grp_gu, gub, mb.grp_d, db, s))
@@ -2464,7 +2503,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             mmq::Product gu;
             gu.w = mb.grp_gu;
             gu.type = f.gu_type;
-            gu.w_rows = 2 * nf;
+            gu.w_rows = ng ? nf : 2 * nf;
             gu.w_cols = nx;
             gu.expert_bytes = gub;
             gu.n = ngx;
@@ -2477,7 +2516,18 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             gu.ld_dst = mb.ld_gu;
             mq->run(gu, s);
         }
-        if (mb.hb) {   // STRATA_X_MOE_ALIAS=0
+        if (ng) {   // (Mistral 5's non-gated experts: the decode path's activation kernel, the exact tanhf - the MMQ library is
+                    // built with -use_fast_math)
+            float* dst_act = mb.hb ? (mb.hb + (size_t) r0 * nf) : (mb.gu + (size_t) r0 * mb.ld_gu);
+            if (mb.ld_gu == nf) {
+                m5_clamped_relu2(mb.gu + (size_t) r0 * mb.ld_gu, dst_act, (int64_t) nr * nf, f.relu2_clamp, s);
+            } else {
+                for (int r = 0; r < nr; ++r)
+                    m5_clamped_relu2(mb.gu + (size_t) (r0 + r) * mb.ld_gu, dst_act + (size_t) r * (mb.hb ? nf : mb.ld_gu),
+                                       nf, f.relu2_clamp, s);
+            }
+            mmq::quantize(dst_act, nullptr, mb.hq, f.d_type, nf, mb.hb ? nf : mb.ld_gu, nr, s);
+        } else if (mb.hb) {   // STRATA_X_MOE_ALIAS=0
             if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
                 bailingmoe3_swiglu_clamp_split(mb.gu + (size_t) r0 * mb.ld_gu, mb.hb + (size_t) r0 * nf, nr, nf, f.swiglu_limit, s);
             else
@@ -2618,11 +2668,12 @@ bool Stage::moe_prompt_cpu(int il, int T, std::string& err) {
         if (!(h_cdm = static_cast<float*>(host_buf((size_t) R * n * sizeof(float))))) return m.fail(err, "CPU expert rows (out of memory)");
         h_cdm_rows = R;
     }
-    gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: 2 E logits)
+    const float* r_in = (hp.arch == Arch::mistral5 && l.m5_sc_norm) ? m5_sc_x : cur;
+    gemv_dt(l.gate_inp, r_in, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: 2 E logits)
     route(il, T, d_toks, m.prompt_pen_for(il));
     if (!sync_check("MoE routing", il, err)) return false;
     cudaMemcpyAsync(h_ids, ids, (size_t) R * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
-    if (lat) hy4_moe_in(il, T);
+    if (lat) hy4_moe_in(il, T, r_in);
     cudaMemcpyAsync(h_cx, lat ? hxl : cur, (size_t) T * nx * sizeof(float), cudaMemcpyDeviceToHost, s);
     cudaEventRecord(ev, s);
     for (int b0 = 0; hp.shexp && b0 < T; b0 += SB) {   // the shared expert while the host waits for the routing
@@ -2676,19 +2727,27 @@ bool Stage::moe_prompt_cpu(int il, int T, std::string& err) {
     // 1. the GPU's part, queued: the resident experts as MMQ groups from their slots (moe_prompt's walk without the ring)
     if (nu > 0) {
         const bool mix = f.mixed_gu();
+        const bool ng = f.non_gated;
         const bool same_q8 = !mix || mmq_q8_layout(f.gu_type) == mmq_q8_layout(f.up_type());
         if (same_q8) mmq::quantize(lat ? hxl : cur, d_src, mb.xq, f.gu_type, nx, nx, R_gpu, s);
         const size_t gu_half = mmq::matrix_bytes(f.gu_type, nf, nx);
         const size_t up_half = mix ? mmq::matrix_bytes(f.up_type(), nf, nx) : gu_half;
         const size_t d_bytes = mmq::matrix_bytes(f.d_type, nx, nf);
-        const size_t gub = 2 * gu_half, db = d_bytes;
+        const size_t gub = ng ? gu_half : 2 * gu_half, db = d_bytes;
         const size_t up_base = mix ? (((size_t) kGroup * gu_half + kMmqTail + 255) & ~(size_t) 255) : 0;
         for (int gi = 0; gi < ngr; ++gi) {
             const int j0 = gi * kGroup, ngx = std::min(kGroup, nu - j0);
             mmq::GatherGroup gg;
             for (int qi = 0; qi < ngx; ++qi) gg.blob[qi] = m.slot_ptr(m.resident[(size_t) il * E + gpu_order[(size_t) (j0 + qi)]]);
             gg.n = ngx;
-            if (mix) {
+            if (ng) {
+                if (!mmq::gather_native_group_nongated(gg, gu_half, f.down_off, d_bytes, mb.grp_gu, gub, mb.grp_d, db, s))
+                    for (int i = 0; i < ngx; ++i) {
+                        const uint8_t* b = gg.blob[i];
+                        mmq::gather_native_nongated(b, gu_half, b + f.down_off, d_bytes, mb.grp_gu + (size_t) i * gub,
+                                                    mb.grp_d + (size_t) i * db, s);
+                    }
+            } else if (mix) {
                 bailingmoe3_gather_mixed_group(gg.blob, 0, ngx, f.up_off, gu_half, up_half, f.down_off, d_bytes,
                                                mb.grp_gu, mb.grp_gu + up_base, mb.grp_d, s);
             } else if (!mmq::gather_native_group(gg, f.up_off, gu_half, f.down_off, d_bytes, mb.grp_gu, gub, mb.grp_d, db, s))
@@ -2746,7 +2805,7 @@ bool Stage::moe_prompt_cpu(int il, int T, std::string& err) {
                 mmq::Product gu;
                 gu.w = mb.grp_gu;
                 gu.type = f.gu_type;
-                gu.w_rows = 2 * nf;
+                gu.w_rows = ng ? nf : 2 * nf;
                 gu.w_cols = nx;
                 gu.expert_bytes = gub;
                 gu.n = ngx;
@@ -2759,7 +2818,17 @@ bool Stage::moe_prompt_cpu(int il, int T, std::string& err) {
                 gu.ld_dst = mb.ld_gu;
                 mq->run(gu, s);
             }
-            if (mb.hb) {   // STRATA_X_MOE_ALIAS=0
+            if (ng) {
+                float* dst_act = mb.hb ? (mb.hb + (size_t) r0 * nf) : (mb.gu + (size_t) r0 * mb.ld_gu);
+                if (mb.ld_gu == nf) {
+                    m5_clamped_relu2(mb.gu + (size_t) r0 * mb.ld_gu, dst_act, (int64_t) nr * nf, f.relu2_clamp, s);
+                } else {
+                    for (int r = 0; r < nr; ++r)
+                        m5_clamped_relu2(mb.gu + (size_t) (r0 + r) * mb.ld_gu, dst_act + (size_t) r * (mb.hb ? nf : mb.ld_gu),
+                                           nf, f.relu2_clamp, s);
+                }
+                mmq::quantize(dst_act, nullptr, mb.hq, f.d_type, nf, mb.hb ? nf : mb.ld_gu, nr, s);
+            } else if (mb.hb) {   // STRATA_X_MOE_ALIAS=0
                 if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
                     bailingmoe3_swiglu_clamp_split(mb.gu + (size_t) r0 * mb.ld_gu, mb.hb + (size_t) r0 * nf, nr, nf, f.swiglu_limit, s);
                 else
@@ -2878,12 +2947,13 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
     if (!sh_ev[0])
         for (cudaEvent_t& e : sh_ev)
             if (cudaEventCreate(&e) != cudaSuccess) return m.fail(err, "the share's events");
-    gemv_dt(l.gate_inp, cur, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: 2 E logits)
+    const float* r_in = (hp.arch == Arch::mistral5 && l.m5_sc_norm) ? m5_sc_x : cur;
+    gemv_dt(l.gate_inp, r_in, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: 2 E logits)
     route(il, T, d_toks, m.prompt_pen_for(il));
     if (!sync_check("MoE routing", il, err)) return false;
     cudaMemcpyAsync(h_ids, ids, (size_t) R * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
     cudaEventRecord(ev, s);
-    if (lat) hy4_moe_in(il, T);
+    if (lat) hy4_moe_in(il, T, r_in);
     cudaMemcpyAsync(h_cx, lat ? hxl : cur, (size_t) T * nx * sizeof(float), cudaMemcpyDeviceToHost, s);   // the pool's inputs
     cudaEventRecord(sh_ev[2], s);
     for (int b0 = 0; hp.shexp && b0 < T; b0 += SB) {   // the shared expert while the host waits for the routing
@@ -3053,7 +3123,8 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
         const size_t gu_half = mmq::matrix_bytes(f.gu_type, nf, nx);
         const size_t up_half = mix ? mmq::matrix_bytes(f.up_type(), nf, nx) : gu_half;
         const size_t d_bytes = mmq::matrix_bytes(f.d_type, nx, nf);
-        const size_t gub = 2 * gu_half, db = d_bytes;   // THIS layer's stride (moe_prompt's note)
+        const bool ng = f.non_gated;
+        const size_t gub = ng ? gu_half : 2 * gu_half, db = d_bytes;   // THIS layer's stride (moe_prompt's note)
         const size_t up_base = mix ? (((size_t) kGroup * gu_half + kMmqTail + 255) & ~(size_t) 255) : 0;
         mmq::GatherGroup gg;
         int gslots[kGroup];
@@ -3063,7 +3134,14 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
             if (gn > 0) cudaStreamWaitEvent(s, copied[(size_t) gslots[gn - 1]], 0);   // the copies land in order
             if (str.have)   // moex (§33): ... but a kept ring's were issued by different chunks
                 for (int i = 0; i + 1 < gn; ++i) cudaStreamWaitEvent(s, copied[(size_t) gslots[i]], 0);
-            if (mix) {
+            if (ng) {
+                if (!mmq::gather_native_group_nongated(gg, gu_half, f.down_off, d_bytes, mb.grp_gu, gub, mb.grp_d, db, s))
+                    for (int i = gg.first; i < gg.n; ++i) {
+                        const uint8_t* b = gg.blob[i];
+                        mmq::gather_native_nongated(b, gu_half, b + f.down_off, d_bytes, mb.grp_gu + (size_t) i * gub,
+                                                    mb.grp_d + (size_t) i * db, s);
+                    }
+            } else if (mix) {
                 bailingmoe3_gather_mixed_group(gg.blob, gg.first, gg.n, f.up_off, gu_half, up_half, f.down_off, d_bytes,
                                                mb.grp_gu, mb.grp_gu + up_base, mb.grp_d, s);
             } else if (!mmq::gather_native_group(gg, f.up_off, gu_half, f.down_off, d_bytes, mb.grp_gu, gub, mb.grp_d, db, s))
@@ -3150,7 +3228,7 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
                     mmq::Product gu;
                     gu.w = mb.grp_gu;
                     gu.type = f.gu_type;
-                    gu.w_rows = 2 * nf;
+                    gu.w_rows = ng ? nf : 2 * nf;
                     gu.w_cols = nx;
                     gu.expert_bytes = gub;
                     gu.n = ngx;
@@ -3163,7 +3241,17 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
                     gu.ld_dst = mb.ld_gu;
                     mq->run(gu, s);
                 }
-                if (mb.hb) {   // STRATA_X_MOE_ALIAS=0
+                if (ng) {
+                    float* dst_act = mb.hb ? (mb.hb + (size_t) r0 * nf) : (mb.gu + (size_t) r0 * mb.ld_gu);
+                    if (mb.ld_gu == nf) {
+                        m5_clamped_relu2(mb.gu + (size_t) r0 * mb.ld_gu, dst_act, (int64_t) nr * nf, f.relu2_clamp, s);
+                    } else {
+                        for (int r = 0; r < nr; ++r)
+                            m5_clamped_relu2(mb.gu + (size_t) (r0 + r) * mb.ld_gu, dst_act + (size_t) r * (mb.hb ? nf : mb.ld_gu),
+                                               nf, f.relu2_clamp, s);
+                    }
+                    mmq::quantize(dst_act, nullptr, mb.hq, f.d_type, nf, mb.hb ? nf : mb.ld_gu, nr, s);
+                } else if (mb.hb) {   // STRATA_X_MOE_ALIAS=0
                     if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
                         bailingmoe3_swiglu_clamp_split(mb.gu + (size_t) r0 * mb.ld_gu, mb.hb + (size_t) r0 * nf, nr, nf, f.swiglu_limit, s);
                     else
@@ -3345,6 +3433,11 @@ bool Stage::prompt_layer(int il, int T, int64_t pos0, Stream& str, std::string& 
             if (const int j = m.hy4_eg_index(il); j >= 0 && m.heg)   // Hy4-flash's Engram (hy4_eg_chunk uploaded the rows)
                 hy4_engram(il, j - hy_egp_j0, b0, tn, hy_egp_rows, hy_egp_valid, hy_egp_cap);   // (this stage's slots alone)
             mix_in(il, tn, Rr, cr, co, true);
+            if (hp.arch == Arch::mistral5 && hp.is_moe(il)) {
+                const Layer& l = L[(size_t) il];
+                m5_wide_read_rms(Rr, l.m5_sc_wr_read.f(), l.m5_sc_norm.f(), m5_sc_x + (size_t) b0 * n,
+                                 tn, n, (int) hp.hc, hp.rms_eps, s);
+            }
             if (!sync_check("attention norm", il, err) || !nan_check("attention norm", il, cr, (size_t) tn * n, err)) return false;
             attention(il, pos0 + b0, tn, cr, orr, false);
             if (!sync_check("attention", il, err)) return false;
@@ -3366,6 +3459,7 @@ bool Stage::prompt_layer(int il, int T, int64_t pos0, Stream& str, std::string& 
         }
     }
     if (half == 1) return true;
+    if (hp.arch == Arch::mistral5 && hp.m5_ffn(il) == 0) return true;
     if (m.last_ring_only(il)) return true;   // moex (§59 P1): the last layer's ring rows are in; its output is never read
     // the FFN half: the reads in sub-batches, the routed experts over the whole chunk (moex: a gated window's routing pass,
     // prompt_window's route_window, runs this front and moe_prompt's routing for every chunk first - keep them alike)
@@ -4640,7 +4734,9 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
 bool Stage::prompt_nextn(int T, int n_next, int64_t pos0, const int32_t* next_toks, Stream& str, std::string& err) {
     const int n = (int) hp.n_embd, il = (int) hp.n_layer;
     const Layer& l = L[(size_t) il];
-    if (hp.hc > 1) {
+    if (hp.arch == Arch::mistral5) {
+        m5_wide_read_rms(R, m.m5_wide_readout.f(), m.output_norm.f(), h, T, n, (int) hp.hc, hp.rms_eps, s);
+    } else if (hp.hc > 1) {
         mhc_mean_w(R, h, n, T, s);
         rms_norm(h, m.output_norm.f(), h, T, n, hp.rms_eps, s);
     } else {
@@ -4662,6 +4758,17 @@ bool Stage::prompt_nextn(int T, int n_next, int64_t pos0, const int32_t* next_to
                           (size_t) n * sizeof(float), (size_t) tn, cudaMemcpyDeviceToDevice, s);
         quant(flat, xq, 2 * n, tn);
         pj(m.eh_proj, flat, xq, z + (size_t) b0 * n, tn);
+    }
+    if (hp.arch == Arch::mistral5) {
+        // Mistral 5's NextN block keeps only its positional Sparse MQA KV and DSA indexer K caches across prompt
+        // chunks, so populate them directly without running full sparse attention or MoE.
+        for (int b0 = 0; b0 < Tm; b0 += SB) {
+            const int tn = std::min(SB, Tm - b0);
+            float* cr = cur + (size_t) b0 * n;
+            rms_norm(z + (size_t) b0 * n, l.attn_norm.f(), cr, tn, n, hp.rms_eps, s);
+            mistral5_mqa_kv_only(il, pos0 + b0, tn, cr);
+        }
+        return true;
     }
     if (hp.arch == Arch::bailingmoe3) {
         // BailingMoE3's NextN block keeps only its MLA KV cache across prompt chunks (no KDA/conv state, no logits
@@ -4938,7 +5045,8 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         eg_fill_end.store(pos0 + n, std::memory_order_relaxed);
     }
     // moex (STRATA_HY4_KV_GROW): the sparse/global layers' caches mapped through the read (before any slot is lent)
-    if ((hp.arch == Arch::hy4 || hp.arch == Arch::ernie || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3) && kv_grow &&
+    if ((hp.arch == Arch::hy4 || hp.arch == Arch::ernie || hp.arch == Arch::inkling2 ||
+         hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5) && kv_grow &&
         !hy4_kv_ensure(pos0 + n + kTmax + 16, err))
         return false;
     prompt_end = pos0 + n;
@@ -6018,7 +6126,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         {   // the experts in neither VRAM nor RAM (read from the GGUF when used), and the exchange blobs left
             int64_t file_only = 0;
             for (int64_t key = hp.n_dense * hp.n_expert; key < n_xl * hp.n_expert; ++key)
-                if (resident[(size_t) key] < 0 && (ram_off.empty() || ram_off[(size_t) key] < 0)) ++file_only;
+                if (hp.is_moe(key / hp.n_expert) && resident[(size_t) key] < 0 && (ram_off.empty() || ram_off[(size_t) key] < 0)) ++file_only;
             fprintf(stderr, "strata-x: experts in neither VRAM nor RAM: %lld; exchange blobs free: %zu\n", (long long) file_only,
                     xpool.size());
         }

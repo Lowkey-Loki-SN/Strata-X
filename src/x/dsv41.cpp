@@ -104,6 +104,7 @@ bool Engine::Impl::load_hparams_dsv41(std::string& err) {
     Hparams& h = hp;
     h.arch = Arch::dsv4;
     h.v41 = true;
+    gemv_fp8_pipe_default(true);   // moex: its FP8 projections' per-shape kernel choice (the same bits; STRATA_X_FP8_PIPE=0: off)
     int64_t idx_heads = 0, n_shared = 0, cand_src = -1, cand_blocks = 0, cand_bsize = 0;
     if (!u("embedding_length", h.n_embd) || !u("block_count", h.n_layer_all) || !u("attention.head_count", h.n_head) ||
         !u("attention.key_length", h.hd_k) || !u("attention.value_length", h.hd_v) || !u("rope.dimension_count", h.n_rot) ||
@@ -776,7 +777,10 @@ void Engine::Impl::save_draft_exps_cache(const char* path, uint64_t src_hash, in
 bool Engine::Impl::init_draft_q4_head(std::string& err) {
     const char* e = std::getenv("STRATA_DSV41_DRAFT_Q4_HEAD");
     if (!e || e[0] != '1') return true;
-    if (!((hp.v41 && dsp) || (hp.arch == Arch::ernie && dsp) || (hp.arch == Arch::bailingmoe3 && mtp_on))) return true;
+    // (moex: Mistral 5's built-in MTP drafts through lm_head_draft as Ling-3's does - the verify keeps the BF16 head: the
+    // outputs are the same, only the drafts' cost changes)
+    if (!((hp.v41 && dsp) || (hp.arch == Arch::ernie && dsp) || ((hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5) && mtp_on)))
+        return true;
     size_t shd = 0;
     const strata::TensorInfo* ti = gm->find("output.weight", &shd);
     if (!ti || ti->shape.size() < 2 || (int64_t) ti->shape[0] != hp.n_embd || (int64_t) ti->shape[1] != hp.n_vocab)
@@ -834,7 +838,14 @@ bool Engine::Impl::init_draft_q4_head(std::string& err) {
         return e && e[0] == '1';
     }();
     if (!draft_unsplit && head_lo > 0 && stages.size() == 2) {
-        const int64_t V0 = head_lo, V1 = V - V0;
+        // moex (STRATA_DSV41_DRAFT_HEAD_SPLIT=P, P% of the rows on the first GPU; unset: the verify head's split): each row's
+        // logit is its own dot product, so any split gives the same logits
+        int64_t V0 = head_lo;
+        if (const char* ds = ssd_policy::ssd_env("DRAFT_HEAD_SPLIT"); ds && *ds) {
+            const int64_t pct = std::clamp<int64_t>(std::atoll(ds), 1, 99);
+            V0 = std::clamp<int64_t>((V * pct / 100) & ~int64_t(63), 64, V - 64);
+        }
+        const int64_t V1 = V - V0;
         const size_t b0 = (size_t) V0 * q4_row, b1 = (size_t) V1 * q4_row;
         Stage& g0 = *stages[0];
         Stage& g1 = *stages[1];
@@ -861,9 +872,27 @@ bool Engine::Impl::init_draft_q4_head(std::string& err) {
         draft_q4_hi.ne[0] = n;
         draft_q4_hi.ne[1] = V1;
         draft_q4_hi.bytes = b1;
+        // (its logits' buffers where the verify head's are too small: Stage::lm_head_draft)
+        if (V0 > head_lo) {
+            set_dev(g0.dev);
+            if (!(draft_lo_dev = g0.dalloc<float>((size_t) kTmax * V0, err))) return false;
+            if (cudaHostAlloc((void**) &draft_lo_h, (size_t) kTmax * V0 * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
+                    cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &draft_lo_d, draft_lo_h, 0) != cudaSuccess) {
+                cudaGetLastError();
+                return fail(err, "STRATA_DSV41_DRAFT_HEAD_SPLIT: the draft head's mapped block");
+            }
+        }
+        if (V1 > V - head_lo) {
+            set_dev(g1.dev);
+            if (!(draft_hi_dev = g1.dalloc<float>((size_t) kTmax * V1, err))) return false;
+        }
+        reset_dev_cache();
         if (opt.verbose)
-            fprintf(stderr, "strata-x: Q4_0 draft LM head (STRATA_DSV41_DRAFT_Q4_HEAD=1): %.0f MiB GPU %d + %.0f MiB GPU %d in %.2f s\n",
-                    b0 / 1048576.0, g0.dev, b1 / 1048576.0, g1.dev, ms_since(t0) / 1000.0);
+            fprintf(stderr, "strata-x: Q4_0 draft LM head (STRATA_DSV41_DRAFT_Q4_HEAD=1): %.0f MiB GPU %d + %.0f MiB GPU %d in %.2f s "
+                            "(rows 0-%lld on GPU %d%s)\n",
+                    b0 / 1048576.0, g0.dev, b1 / 1048576.0, g1.dev, ms_since(t0) / 1000.0, (long long) V0 - 1, g0.dev,
+                    V0 != head_lo ? ", STRATA_DSV41_DRAFT_HEAD_SPLIT" : ": the verify head's split");
     } else {
         Stage& lg = last_stage();
         const size_t b = (size_t) V * q4_row;
@@ -3055,6 +3084,9 @@ void Stage::ahead_compute(int il, int T) {
         bailingmoe3_route_w(apred_logits, nl.probs_b ? nl.probs_b.f() : nullptr, E, k,
                             (int) hp.n_exp_group, (int) hp.n_exp_group_used, hp.ew_norm, hp.ew_scale,
                             apred_ids, apred_wts, T, s, m.route_pen_for(t));
+    } else if (hp.arch == Arch::mistral5) {
+        m5_route(apred_logits, nl.probs_b ? nl.probs_b.f() : nullptr, m.route_pen_for(t),
+                 apred_ids, apred_wts, E, k, T, hp.ew_scale, hp.m5_bias_on_logits, s);
     } else if (hp.arch == Arch::inkling2) {
         inkling2_route(apred_logits, nl.probs_b ? nl.probs_b.f() : nullptr, E, k, hp.ew_scale,
                        apred_ids, apred_wts, T, s, m.route_pen_for(t));
@@ -3422,6 +3454,35 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
 /// strides (V4: every compressed layer, the indexer's rows at ratio 4; V4.1: the KV sources, packed or F16) - the positional
 /// state a conversation of `len` positions holds; a block still pooling is in the compressor's ring (the running state)
 void Stage::positional_regions(int64_t len, std::vector<std::pair<void*, size_t>>& out) const {
+    if (hp.arch == Arch::mistral5) {
+        const int64_t n_pos = std::max<int64_t>(0, len);
+        if (n_pos == 0) return;
+        auto add_mqa = [&](int64_t il) {
+            const Layer& l = L[(size_t) il];
+            if (!hp.is_m5_mqa(il)) return;
+            const int64_t rows = std::min<int64_t>(l.kv_rows, n_pos);
+            if (rows <= 0) return;
+            if (hp.m5_layer_fp8_kv(il)) {
+                if (l.m5_k_u8) out.push_back({l.m5_k_u8, (size_t) rows * (size_t) hp.hd_k});
+                if (l.m5_v_u8) out.push_back({l.m5_v_u8, (size_t) rows * (size_t) hp.hd_v});
+                if (l.m5_k_sc) out.push_back({l.m5_k_sc, (size_t) rows * (size_t) (hp.hd_k / 128) * sizeof(float)});
+                if (l.m5_v_sc) out.push_back({l.m5_v_sc, (size_t) rows * (size_t) (hp.hd_v / 128) * sizeof(float)});
+            } else {
+                if (l.k_cache) out.push_back({l.k_cache, (size_t) rows * (size_t) hp.hd_k * sizeof(uint16_t)});
+                if (l.v_cache) out.push_back({l.v_cache, (size_t) rows * (size_t) hp.hd_v * sizeof(uint16_t)});
+            }
+            if (hp.m5_layer_fp8_idx(il)) {
+                if (l.m5_ik_u8) out.push_back({l.m5_ik_u8, (size_t) rows * (size_t) hp.idx_dim});
+                if (l.m5_ik_sc) out.push_back({l.m5_ik_sc, (size_t) rows * sizeof(float)});
+            } else {
+                if (l.lcache) out.push_back({l.lcache, (size_t) rows * (size_t) hp.idx_dim * sizeof(uint16_t)});
+            }
+        };
+        for (int64_t il = lb; il < le; ++il) add_mqa(il);
+        if (last && m.mtp_on)
+            for (int64_t il = hp.n_layer; il < m.n_load; ++il) add_mqa(il);
+        return;
+    }
     if (hp.arch == Arch::bailingmoe3) {
         const int64_t n_pos = std::max<int64_t>(0, len);
         if (n_pos == 0) return;

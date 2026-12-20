@@ -192,6 +192,77 @@ void Stage::release_gpu_waits() {
 void Stage::layer_graph_body(int il, int T, bool keep, bool& flat_ok) {
     const Layer& l = L[(size_t) il];
     const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used, nf = (int) hp.n_ff_exp;
+    if (hp.arch == Arch::mistral5) {
+        if (hp.is_moe(il)) {
+            // Shortcut MoE: route + latent down-proj + doorbell publish BEFORE the mixer so CPU expert misses
+            // overlap with the entire GDP / Sparse MQA mixer, shared expert, and VRAM-resident MXFP4 hits.
+            const int nx = (int) hp.ex();
+            m5_wide_read_rms(R, l.m5_sc_wr_read.f(), l.m5_sc_norm.f(), m5_sc_x, T, n, (int) hp.hc, hp.rms_eps, s);
+            // (moex, the hill-climb: the router and the latent down-projection of m5_sc_x in one launch - pj_multi, each row by
+            // its own call's kernel, the same bits; T <= SB: hy4_moe_in's one sub-batch)
+            if (T > SB || !pj_multi(T, m5_sc_x, {{&l.gate_inp, router}, {&l.r_down, hxl}})) {
+                gemv_dt(l.gate_inp, m5_sc_x, router, n, E, T);
+                hy4_moe_in(il, T, m5_sc_x);
+            }
+            route_publish(il, T, in_tok_d, m.route_pen_win(il), false);
+            strong_pub_ok[(size_t) il] = 0;
+
+            mix_in(il, T, R, cur, coef, true, false);
+            attention(il, 0, T, cur, out, keep);
+            mix_out(il, T, out, R, coef, true);
+
+            mix_in(il, T, R, cur, coef, false, false);
+            if (hp.shexp) m5_relu2_ffn(il, T, l.sh_up, l.sh_down, hp.m5_relu2_clamp, cur, shared);
+            quant(hxl, xq, nx, T);
+            const kc::NativeFmt& f = l.fmt;
+            const bool hits = n_slots > 0 && kn::native_mmvq_grouped_supported(f.gu_type, nx) &&
+                              kn::native_mmvq_grouped_supported(f.d_type, nf);
+            hit_ok[(size_t) il] = hits ? 1 : 0;
+            if (hits) {
+                hit_slots(ids, d_res + (size_t) il * E, d_hslot, T * k, s);
+                const size_t sstride = m.slot_sized ? Engine::Impl::kSlotUnit : m.slot_bytes;
+                const bool fuse_act_q = fast_grouped_on() && (nf & 31) == 0;
+                if (fast_grouped_on() && T >= 2 && T * k <= 128 && d_cslot && d_ccnt && d_cpairs) {
+                    kn::native_mmvq_coalesce_slots(d_hslot, T * k, d_cslot, d_ccnt, d_cpairs, s);
+                    kn::native_mmvq_grouped_coalesced(f.gu_type, slots, sstride, 0, 0, d_cslot, d_ccnt, d_cpairs,
+                                                      xq, k, hit_g, (size_t) nf, nullptr, 0, nx, nf, T * k, s);
+                    if (fuse_act_q) {
+                        m5_clamped_relu2_quant_masked(hit_g, hit_xq, d_hslot, T * k, nf, f.relu2_clamp, s);
+                    } else {
+                        m5_clamped_relu2(hit_g, hit_g, (int64_t) T * k * nf, f.relu2_clamp, s);
+                        quant(hit_g, hit_xq, T * k * nf, 1);
+                    }
+                    kn::native_mmvq_grouped_coalesced(f.d_type, slots, sstride, f.down_off, 0, d_cslot, d_ccnt, d_cpairs,
+                                                      hit_xq, 1, hit_parts, (size_t) nx, nullptr, 0, nf, nx, T * k, s);
+                } else {
+                    kn::native_mmvq_grouped(f.gu_type, slots, sstride, 0, 0, d_hslot, xq, k, hit_g, (size_t) nf, nullptr, 0,
+                                            nx, nf, T * k, s);
+                    if (fuse_act_q) {
+                        m5_clamped_relu2_quant_masked(hit_g, hit_xq, d_hslot, T * k, nf, f.relu2_clamp, s);
+                    } else {
+                        m5_clamped_relu2(hit_g, hit_g, (int64_t) T * k * nf, f.relu2_clamp, s);
+                        quant(hit_g, hit_xq, T * k * nf, 1);
+                    }
+                    kn::native_mmvq_grouped(f.d_type, slots, sstride, f.down_off, 0, d_hslot, hit_xq, 1, hit_parts, (size_t) nx,
+                                            nullptr, 0, nf, nx, T * k, s);
+                }
+            }
+            doorbell_wait(dd_flag, dd_abort, d_wait_cnt, s);
+            moe_combine_pairs(hit_parts, dd_rows, dd_mask, wts, nullptr, hml, nx, k, T, s);
+            hy4_moe_out(il, T, out);
+            mix_out(il, T, out, R, coef, false);
+        } else {
+            mix_in(il, T, R, cur, coef, true, false);
+            attention(il, 0, T, cur, out, keep);
+            mix_out(il, T, out, R, coef, true);
+            if (hp.m5_ffn(il) == 1) {
+                mix_in(il, T, R, cur, coef, false, false);
+                m5_relu2_ffn(il, T, l.ffn_up, l.ffn_down, hp.m5_relu2_clamp, cur, out);
+                mix_out(il, T, out, R, coef, false);
+            }
+        }
+        return;
+    }
     const bool f_ernie = ernie_fuse_on() && hp.arch == Arch::ernie && T <= kTmax && n <= 4096;
     dspark_capture(il, 0, T);   // DSpark: the streams' mean at a target layer's input (in the graph)
     dflash_capture(il, 0, T, false);   // DFlash: the residual there (an earlier stage's: into its mapped block)

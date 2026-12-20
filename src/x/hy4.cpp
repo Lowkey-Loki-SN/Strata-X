@@ -368,11 +368,13 @@ size_t Engine::Impl::vram_keep(const Stage& g) const {
 /// F16 row a position)
 size_t Engine::Impl::kvg_kv_bytes(int64_t rows, int64_t il) const {
     if (hp.arch == Arch::inkling2) return (size_t) rows * (size_t) hp.n_kv(il) * (size_t) hp.hd_k * 2;
+    if (hp.arch == Arch::mistral5) return (size_t) rows * (size_t) hp.hd_k * (hp.m5_layer_fp8_kv(il) ? 1u : 2u);
     return (size_t) rows * kRow * 2;
 }
 size_t Engine::Impl::kvg_pool_bytes(int64_t rows, int64_t il) const {
     if (hp.arch == Arch::bailingmoe3) return 0;
     if (hp.arch == Arch::inkling2) return (size_t) rows * (size_t) hp.n_kv(il) * (size_t) hp.hd_v * 2;
+    if (hp.arch == Arch::mistral5) return (size_t) rows * (size_t) hp.hd_v * (hp.m5_layer_fp8_kv(il) ? 1u : 2u);
     return hp.arch == Arch::ernie ? (size_t) rows * hp.idx_dim * 2 : (size_t) (rows / hp.kpool + 1) * hp.idx_dim * 4;
 }
 
@@ -391,13 +393,25 @@ bool Engine::Impl::hy4_kv_ensure(int64_t pos_end, std::string& err) {
     for (auto& gp : stages) {
         Stage& g = *gp;
         size_t need = 0;
-        for (int64_t il = g.lb; il < g.le && il < (int64_t) kv_vmm.size(); ++il)
+        // (Mistral 5: every loaded layer on this stage's device, its MTP layer's caches with the trunk's; the other families
+        // count the stage's trunk layers, as before)
+        const bool m5_all = hp.arch == Arch::mistral5;
+        for (int64_t il = m5_all ? 0 : g.lb; il < (m5_all ? n_load : g.le) && il < (int64_t) kv_vmm.size(); ++il) {
+            if (m5_all && ldev[(size_t) il] != g.di) continue;
             if (kv_vmm[(size_t) il].va) {
                 const size_t kb = rnd(kvg_kv_bytes(rows, il));
                 const size_t pb = pool_vmm[(size_t) il].va ? rnd(kvg_pool_bytes(rows, il)) : 0;
                 need += (kb > kv_vmm[(size_t) il].mapped ? kb - kv_vmm[(size_t) il].mapped : 0) +
                         (pb > pool_vmm[(size_t) il].mapped ? pb - pool_vmm[(size_t) il].mapped : 0);
             }
+            if (hp.arch == Arch::mistral5) {
+                for (int k = 0; k < 4; ++k)
+                    if (il < (int64_t) m5_vmm[k].size() && m5_vmm[k][(size_t) il].va) {
+                        const size_t mb = rnd(m5_vmm_bytes(k, rows, il));
+                        if (mb > m5_vmm[k][(size_t) il].mapped) need += mb - m5_vmm[k][(size_t) il].mapped;
+                    }
+            }
+        }
         if (g.last && ik_dsp) {
             const size_t ik_b = (size_t) std::min<int64_t>(opt.n_ctx + 2 * kTmax, rows + 2 * kTmax) *
                                 (size_t) (ik_dsp->nkv * ik_dsp->hd) * sizeof(uint16_t);
@@ -434,6 +448,10 @@ bool Engine::Impl::hy4_kv_ensure(int64_t pos_end, std::string& err) {
             if (!kv_vmm[(size_t) il].va) continue;
             vmm_unmap_from(kv_vmm[(size_t) il], prev > 0 ? kvg_kv_bytes(prev, il) : 0);
             if (pool_vmm[(size_t) il].va) vmm_unmap_from(pool_vmm[(size_t) il], prev > 0 ? kvg_pool_bytes(prev, il) : 0);
+            if (hp.arch == Arch::mistral5)
+                for (int k = 0; k < 4; ++k)
+                    if (il < (int64_t) m5_vmm[k].size() && m5_vmm[k][(size_t) il].va)
+                        vmm_unmap_from(m5_vmm[k][(size_t) il], prev > 0 ? m5_vmm_bytes(k, prev, il) : 0);
         }
         if (ik_dsp) {
             const size_t prev_ik_b = prev > 0 ? (size_t) std::min<int64_t>(opt.n_ctx + 2 * kTmax, prev + 2 * kTmax) *
@@ -452,6 +470,14 @@ bool Engine::Impl::hy4_kv_ensure(int64_t pos_end, std::string& err) {
             (pool_vmm[(size_t) il].va && !vmm_map_to(pool_vmm[(size_t) il], kvg_pool_bytes(rows, il), err))) {
             rollback();
             return fail(err, "the cache's growth to " + std::to_string(rows) + " positions: " + err);
+        }
+        if (hp.arch == Arch::mistral5) {
+            for (int k = 0; k < 4; ++k)
+                if (il < (int64_t) m5_vmm[k].size() && m5_vmm[k][(size_t) il].va &&
+                    !vmm_map_to(m5_vmm[k][(size_t) il], m5_vmm_bytes(k, rows, il), err)) {
+                    rollback();
+                    return fail(err, "mistral5 cache growth to " + std::to_string(rows) + " positions: " + err);
+                }
         }
     }
     if (ik_dsp) {
@@ -493,6 +519,10 @@ bool Engine::Impl::hy4_kv_release(int64_t pos_end, std::string& err) {
         if (!kv_vmm[(size_t) il].va) continue;
         vmm_unmap_from(kv_vmm[(size_t) il], kvg_kv_bytes(rows, il));
         if (pool_vmm[(size_t) il].va) vmm_unmap_from(pool_vmm[(size_t) il], kvg_pool_bytes(rows, il));
+        if (hp.arch == Arch::mistral5)
+            for (int k = 0; k < 4; ++k)
+                if (il < (int64_t) m5_vmm[k].size() && m5_vmm[k][(size_t) il].va)
+                    vmm_unmap_from(m5_vmm[k][(size_t) il], m5_vmm_bytes(k, rows, il));
     }
     if (ik_dsp) {
         const size_t ik_b = (size_t) std::min<int64_t>(opt.n_ctx + 2 * kTmax, rows + 2 * kTmax) *
@@ -563,6 +593,17 @@ void Engine::Impl::vmm_unmap_from(VmmArr& a, size_t bytes) {
         cuMemRelease((CUmemGenericAllocationHandle) a.h.back());
         a.h.pop_back();
     }
+}
+
+void Engine::Impl::vmm_free(VmmArr& a) {
+    if (!a.va) return;
+    if (a.mapped > 0) vmm_unmap_from(a, 0);
+    if (a.reserved > 0) cuMemAddressFree((CUdeviceptr) a.va, a.reserved);
+    a.va = 0;
+    a.reserved = 0;
+    a.mapped = 0;
+    a.dev = -1;
+    a.h.clear();
 }
 
 /// moex (STRATA_HY4_KV_GROW): stage g's slots [new_n, n_slots) leave the tier for good, their memory to the caches - the
@@ -1332,15 +1373,16 @@ void Stage::hy4_attn(int il, int64_t pos0, int T, const float* in, float* out_r)
 
 // ------------------------------------------------------------------ the latent MoE's ends
 
-void Stage::hy4_moe_in(int il, int T) {
+void Stage::hy4_moe_in(int il, int T, const float* in_r) {
     const Layer& l = L[(size_t) il];
     const int n = (int) hp.n_embd, nx = (int) hp.ex();
     if (!l.r_down) return;   // (no latent: the experts read cur)
+    const float* src = in_r ? in_r : cur;
     const bool q_dn = dt_needs_q(l.r_down);
     for (int b0 = 0; b0 < T; b0 += SB) {   // (one sub-batch in a decode window)
         const int tn = std::min(SB, T - b0);
-        if (q_dn) quant(cur + (size_t) b0 * n, xq, n, tn);
-        pj(l.r_down, cur + (size_t) b0 * n, xq, hxl + (size_t) b0 * nx, tn);
+        if (q_dn) quant(src + (size_t) b0 * n, xq, n, tn);
+        pj(l.r_down, src + (size_t) b0 * n, xq, hxl + (size_t) b0 * nx, tn);
     }
 }
 
@@ -1360,7 +1402,7 @@ void Stage::hy4_moe_out(int il, int T, float* out_r, bool skip_shared_add) {
         pj(l.r_up, hml + (size_t) b0 * nx, xq2, out_r + (size_t) b0 * n, tn);
     }
     probe("ffn_shexp", il, shared, n);
-    if (!skip_shared_add) add_f32(out_r, shared, out_r, T * n, s);
+    if (!skip_shared_add && hp.shexp) add_f32(out_r, shared, out_r, T * n, s);
     if (l.ffn_post_norm) rms_norm(out_r, l.ffn_post_norm.f(), out_r, T, n, hp.rms_eps, s);   // (Hy4-flash's; ERNIE-5.5 has none)
     probe("ffn_out", il, out_r, n);
 }

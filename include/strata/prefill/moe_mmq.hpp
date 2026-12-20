@@ -79,6 +79,12 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
 /// Q2_0 blocks: gate/up [1280, 2560] at `gu_dst` (rows stay interleaved), down [2560, 640] at `d_dst`.  Same values.
 void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream);
 
+/// Non-gated 2-matrix [w1 | w2] gather (Mistral 5): w1 -> gu_dst, w2 -> d_dst.
+void gather_native_nongated(const void* w1, size_t w1_bytes, const void* w2, size_t w2_bytes,
+                            void* gu_dst, void* d_dst, void* stream);
+bool gather_native_group_nongated(const GatherGroup& g, size_t w1_bytes, size_t down_off, size_t d_bytes,
+                                  void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream);
+
 /// h[r, k] = silu(gate) * up of GU rows [2 n_ff wide]: interleaved (gate 2k, up 2k+1: the Strata pack) or split
 /// (gate k, up n_ff + k: GGUF).  FP32 out (the down product's quantizer reads floats).
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream);

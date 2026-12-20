@@ -1702,6 +1702,128 @@ __global__ void native_mmvq_grouped_kernel(const Q81Block* __restrict__ x, float
     }
 }
 
+// moex (Mistral 5's latent experts): two rows side by side for SHORT rows - blocks_per_row * F::T <= 64, where the kernel
+// above keeps its threads 64-127 idle (kbx = tid / F::T >= blocks_per_row) and its warps 2 and 3 add exact zeros. Half h
+// (warps 2h, 2h + 1) takes rows as that kernel's warps 0 and 1 take one: the same thread a block (tid = 32 wy + lane, the
+// same kbx and kqs), the same order of terms, warp 1's partial added to warp 0's, then the warp sum. The dropped + 0.0 terms
+// are identities (a partial sum started at +0.0f is never -0.0), so every output is bitwise that kernel's.
+template<typename F, bool PAIR, int RS>
+__launch_bounds__(WARPS * WARP, 4)
+__global__ void native_mmvq_grouped_pk2_kernel(const Q81Block* __restrict__ x, float* __restrict__ y, int n_in, int n_out,
+                                               GroupArgs ga) {
+    static_assert(WARPS == 4, "two halves of two warps");
+    const int p = int(blockIdx.y);
+    const int sl = ga.slot[p];
+    if (sl < 0) return;           // the whole block, before any __syncthreads
+    int bxi = int(blockIdx.x);
+    const int nb = (n_out + 2 * RS - 1) / (2 * RS);   // blocks a matrix: 2 RS rows a block
+    const uint8_t* wb = ga.base + std::size_t(sl) * ga.slot_bytes;
+    const typename F::Block* w = reinterpret_cast<const typename F::Block*>(wb + ga.off_w);
+    float* yo = y + std::size_t(p) * ga.y_pair;
+    if constexpr (PAIR) {
+        if (bxi >= nb) {
+            bxi -= nb;
+            w = reinterpret_cast<const typename F::Block*>(wb + ga.off_w2);
+            yo = ga.y2 + std::size_t(p) * ga.y2_pair;
+        }
+    }
+    const int h = int(threadIdx.y) >> 1, wy = int(threadIdx.y) & 1;
+    const int tid = WARP * wy + int(threadIdx.x);
+    const int row0 = (bxi * 2 + h) * RS;
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    x += std::size_t(p / ga.pairs_per_col) * x_stride;
+    float tmp[RS];
+#pragma unroll
+    for (int r = 0; r < RS; ++r) tmp[r] = 0.0f;
+    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+        const int kby = kbx * F::KBY;
+        const int kqs = F::kqs(tid);
+#pragma unroll
+        for (int r = 0; r < RS; ++r) {
+            if (row0 + r >= n_out) break;
+            const std::size_t block = std::size_t(row0 + r) * blocks_per_row + kbx;
+            const typename F::W wv = F::load(w + block, kqs);
+            tmp[r] += F::apply(wv, x + kby, kqs);
+        }
+    }
+    __shared__ float partial[2][RS][WARP];
+    if (wy == 1)
+#pragma unroll
+        for (int r = 0; r < RS; ++r) partial[h][r][threadIdx.x] = tmp[r];
+    __syncthreads();
+    if (wy == 1) return;
+#pragma unroll
+    for (int r = 0; r < RS; ++r) {
+        float t = tmp[r];
+        t += partial[h][r][threadIdx.x];
+        t = warp_sum(t);
+        if (threadIdx.x == 0 && row0 + r < n_out) yo[row0 + r] = t;
+    }
+}
+
+// moex (the Mistral 5 hill-climb, STRATA_MMVQ_GROUPED_WARP): SHORT rows one WARP a row - native_mmvq_grouped_pk2_kernel's half
+// (its warps 2h and 2h + 1: threads tid = 32 wy + lane) in one warp.  A short row (blocks_per_row * F::T <= 64) gives each of
+// that half's threads at most one block (kbx = tid / F::T, one step: BPI >= 64 / F::T), so lane l takes the terms of threads
+// l and 32 + l - each from 0.0f as there (tmp += apply) - then adds the second to the first (warp 1's partial onto warp 0's
+// sum) and warp_sum: every output that kernel's bits, without its shared memory and __syncthreads.  8 warps a block, R rows
+// a warp
+template<typename F, bool PAIR, int R>
+__launch_bounds__(256)
+__global__ void native_mmvq_grouped_w_kernel(const Q81Block* __restrict__ x, float* __restrict__ y, int n_in, int n_out,
+                                             GroupArgs ga) {
+    const int p = int(blockIdx.y);
+    const int sl = ga.slot[p];
+    if (sl < 0) return;           // the whole block
+    int bxi = int(blockIdx.x);
+    const int nb = (n_out + 8 * R - 1) / (8 * R);   // blocks a matrix: 8 R rows a block
+    const uint8_t* wb = ga.base + std::size_t(sl) * ga.slot_bytes;
+    const typename F::Block* w = reinterpret_cast<const typename F::Block*>(wb + ga.off_w);
+    float* yo = y + std::size_t(p) * ga.y_pair;
+    if constexpr (PAIR) {
+        if (bxi >= nb) {
+            bxi -= nb;
+            w = reinterpret_cast<const typename F::Block*>(wb + ga.off_w2);
+            yo = ga.y2 + std::size_t(p) * ga.y2_pair;
+        }
+    }
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const int row0 = (bxi * 8 + (int(threadIdx.x) >> 5)) * R;
+    if (row0 >= n_out) return;    // the whole warp
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    x += std::size_t(p / ga.pairs_per_col) * x_stride;
+    const int kb0 = lane / F::T, kb1 = (WARP + lane) / F::T;   // (the pk2 half's threads lane and 32 + lane)
+    const int kq0 = F::kqs(lane), kq1 = F::kqs(WARP + lane);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (row0 + r >= n_out) break;
+        const typename F::Block* wr = w + std::size_t(row0 + r) * blocks_per_row;
+        float t0 = 0.0f, t1 = 0.0f;
+        if (kb0 < blocks_per_row) {
+            const typename F::W wv = F::load(wr + kb0, kq0);
+            t0 += F::apply(wv, x + kb0 * F::KBY, kq0);
+        }
+        if (kb1 < blocks_per_row) {
+            const typename F::W wv = F::load(wr + kb1, kq1);
+            t1 += F::apply(wv, x + kb1 * F::KBY, kq1);
+        }
+        float t = t0;
+        t += t1;
+        t = warp_sum(t);
+        if (lane == 0) yo[row0 + r] = t;
+    }
+}
+
+int grouped_warp_rows() {   // 0: off (the pk2 kernel); STRATA_MMVQ_GROUPED_WARP=1|2|4: rows a warp
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_MMVQ_GROUPED_WARP");
+        const int r = e ? std::atoi(e) : 0;
+        return r == 1 || r == 2 || r == 4 ? r : 0;
+    }();
+    return v;
+}
+
 template<typename F>
 bool grouped_ok(int n_in) { return n_in > 0 && n_in % F::DIV == 0 && n_in / F::DIV >= F::BPI; }
 
@@ -1724,9 +1846,42 @@ int grouped_rows() {
     return v;
 }
 
+namespace {
+int g_grouped_pack = 0;   // moex: an engine's default for the short rows' two-rows-a-block variant (Mistral 5: on)
+int g_grouped_short = 0;  // moex: an engine's default for MXFP4 rows below one full iteration of blocks (Mistral 5: on)
+}
+/// moex: MXFP4 matrices whose rows are shorter than one full iteration of blocks (Mistral 5's 768-wide latent experts) in
+/// the grouped kernel - an engine's default (the other families' sets keep the rule as it was: their narrow MXFP4 rows go
+/// to the CPU); STRATA_MMVQ_GROUPED_SHORT=0/1 overrides
+static bool grouped_short_on() {
+    static const int env = [] { const char* e = std::getenv("STRATA_MMVQ_GROUPED_SHORT"); return e ? (e[0] == '1' ? 1 : 0) : -1; }();
+    return env >= 0 ? env == 1 : g_grouped_short == 1;
+}
+bool grouped_pack_on() {
+    static const int env = [] { const char* e = std::getenv("STRATA_MMVQ_GROUPED_PACK"); return e ? (e[0] == '1' ? 1 : 0) : -1; }();
+    return env >= 0 ? env == 1 : g_grouped_pack == 1;
+}
+
 template<typename F>
 void launch_grouped(const GroupArgs& ga, const void* x_q8_1, float* y, int n_in, int n_out, int n_pairs, cudaStream_t s) {
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    // moex (STRATA_MMVQ_GROUPED_WARP): those short rows one warp a row instead (native_mmvq_grouped_w_kernel - the same bits)
+    if (const int wr = grouped_warp_rows(); wr > 0 && grouped_rows() == 8 && n_in / F::DIV * F::T <= 64 && grouped_pack_on()) {
+        const unsigned nb = unsigned((n_out + 8 * wr - 1) / (8 * wr));
+        const dim3 g(ga.y2 ? 2 * nb : nb, unsigned(n_pairs));
+        if (wr == 1) { if (ga.y2) native_mmvq_grouped_w_kernel<F, true, 1><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); else native_mmvq_grouped_w_kernel<F, false, 1><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); }
+        else if (wr == 2) { if (ga.y2) native_mmvq_grouped_w_kernel<F, true, 2><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); else native_mmvq_grouped_w_kernel<F, false, 2><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); }
+        else { if (ga.y2) native_mmvq_grouped_w_kernel<F, true, 4><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); else native_mmvq_grouped_w_kernel<F, false, 4><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); }
+        return;
+    }
+    // short rows at 8 rows a block: two rows side by side (native_mmvq_grouped_pk2_kernel - the same bits)
+    if (grouped_rows() == 8 && n_in / F::DIV * F::T <= 64 && grouped_pack_on()) {
+        const dim3 threads(WARP, WARPS);
+        const unsigned nb = unsigned((n_out + 15) / 16);
+        if (ga.y2) native_mmvq_grouped_pk2_kernel<F, true, 8><<<dim3(2 * nb, unsigned(n_pairs)), threads, 0, s>>>(x, y, n_in, n_out, ga);
+        else native_mmvq_grouped_pk2_kernel<F, false, 8><<<dim3(nb, unsigned(n_pairs)), threads, 0, s>>>(x, y, n_in, n_out, ga);
+        return;
+    }
     switch (grouped_rows()) {
     case 2: launch_grouped_rs<F, 2>(ga, x, y, n_in, n_out, n_pairs, s); break;
     case 4: launch_grouped_rs<F, 4>(ga, x, y, n_in, n_out, n_pairs, s); break;
@@ -3212,6 +3367,9 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     return row_bytes * std::size_t(n_out);
 }
 
+void native_mmvq_grouped_pack_default(bool on) noexcept { g_grouped_pack = on ? 1 : 0; }
+void native_mmvq_grouped_short_default(bool on) noexcept { g_grouped_short = on ? 1 : 0; }
+
 bool native_mmvq_grouped_supported(int ggml_type, int n_in) noexcept {
     switch (ggml_type) {
     // moex (BailingMoE3 NextN MTP: Q4_0 down rows are 1,280 wide, below one full iteration of blocks): the grouped
@@ -3231,7 +3389,10 @@ bool native_mmvq_grouped_supported(int ggml_type, int n_in) noexcept {
     // moex: IQ4_XS also below one full iteration of blocks (GLM's IQ4_XS down rows are 2048 wide): the grouped kernel's
     // per-row work and reduction are native_iq4_xs_mmvq_kernel<SmallK>'s, so the outputs stay bitwise equal (parity-checked)
     case 23: return n_in > 0 && n_in % IQ4XSTraits::DIV == 0;
-    case 39: return grouped_ok<SmallTraits<MXFP4Block, 4>>(n_in);
+    // moex (Mistral 5 latent MXFP4 experts: n_ex = 768 / 1024, below BPI=64): the grouped and coalesced kernels loop
+    // `kbx < blocks_per_row` cleanly for any n_in % 32 == 0, identically to Q4_0 above.
+    case 39: return grouped_short_on() ? n_in > 0 && n_in % SmallTraits<MXFP4Block, 4>::DIV == 0
+                                       : grouped_ok<SmallTraits<MXFP4Block, 4>>(n_in);
     case 40: return n_in > 0 && n_in % NVFP4Traits::DIV == 0;   // moex: native_nvfp4_mmvq's one layout at every width
     case 42: return grouped_ok<Q20Traits>(n_in);
     case 16: case 17: case 18: case 19: case 21: case 22: case 29: return iq_mmvq_grouped_supported(ggml_type, n_in);   // moex

@@ -226,24 +226,50 @@ bool Checkpoint::open(const std::string& dir, std::string& err, bool allow_parti
     dir_ = dir;
     files_.clear();
     t_.clear();
+    struct stat path_st {};
+    if (::stat(dir.c_str(), &path_st) == 0 && S_ISREG(path_st.st_mode)) {
+        // Single .safetensors file path (e.g. mistral5-vision.safetensors)
+        const size_t slash = dir.find_last_of('/');
+        if (slash == std::string::npos) {
+            dir_ = ".";
+            files_ = {dir};
+        } else {
+            dir_ = (slash == 0) ? "/" : dir.substr(0, slash);
+            files_ = {dir.substr(slash + 1)};
+        }
+        size_.assign(1, 0);
+        data_end_.assign(1, 0);
+        present_.assign(1, 0);
+        if (!read_header(0, err)) return false;
+        if (!allow_partial && !whole(0)) {   // (as the shards' check below: a file still arriving is refused at open)
+            err = files_[0] + " is not whole yet: the download is not complete";
+            return false;
+        }
+        return true;
+    }
     std::string idx;
     std::vector<std::pair<std::string, std::string>> wmap;   // (tensor, shard) from the index
     std::string ierr;
-    if (read_file(dir + "/model.safetensors.index.json", idx, ierr)) {
+    std::string idx_name = "model.safetensors.index.json";
+    if (!read_file(dir + "/" + idx_name, idx, ierr)) {
+        idx_name = "consolidated.safetensors.index.json";
+        if (!read_file(dir + "/" + idx_name, idx, ierr)) idx_name.clear();
+    }
+    if (!idx_name.empty()) {
         json::Value v;
         if (!json::parse(idx.data(), idx.size(), v, err)) {
-            err = "model.safetensors.index.json: " + err;
+            err = idx_name + ": " + err;
             return false;
         }
         const json::Value* wm = v.find("weight_map");
         if (!wm || !wm->is_obj() || wm->obj.empty()) {
-            err = "model.safetensors.index.json: no weight_map";
+            err = idx_name + ": no weight_map";
             return false;
         }
         std::set<std::string> fs;
         for (const auto& [name, f] : wm->obj) {
             if (!f.is_str() || f.str.empty() || f.str.find('/') != std::string::npos || f.str.find("..") != std::string::npos) {
-                err = "model.safetensors.index.json: tensor " + name + ": a bad shard name";
+                err = idx_name + ": tensor " + name + ": a bad shard name";
                 return false;
             }
             fs.insert(f.str);
@@ -252,11 +278,14 @@ bool Checkpoint::open(const std::string& dir, std::string& err, bool allow_parti
         files_.assign(fs.begin(), fs.end());
     } else {
         struct stat st {};
-        if (::stat((dir + "/model.safetensors").c_str(), &st) != 0) {
-            err = dir + ": neither model.safetensors.index.json nor model.safetensors";
+        if (::stat((dir + "/model.safetensors").c_str(), &st) == 0) {
+            files_ = {"model.safetensors"};
+        } else if (::stat((dir + "/consolidated.safetensors").c_str(), &st) == 0) {
+            files_ = {"consolidated.safetensors"};
+        } else {
+            err = dir + ": neither model.safetensors.index.json, consolidated.safetensors.index.json, nor single safetensors";
             return false;
         }
-        files_ = {"model.safetensors"};
     }
     size_.assign(files_.size(), 0);
     data_end_.assign(files_.size(), 0);

@@ -49,11 +49,15 @@ __device__ __forceinline__ float warp_sum(float v) {
 constexpr int kPackComp = 288;   ///< a compressed row's bytes: 256 of codes, 32 E4M3 scales (one per 16 values)
 constexpr int kPackLid = 80;     ///< an index key's: 64 of codes, 4 UE8M0 scales (one per 32), 12 of padding
 
-static __constant__ float kE2M1Lut[16] = {
-    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
-};
-__device__ __forceinline__ float e2m1_val(uint32_t c) { return kE2M1Lut[c & 15u]; }
+/// An E2M1 code's value (0, 0.5, 1, 1.5, 2, 3, 4, 6 and their negatives) from its bits - moex: the 16-entry __constant__
+/// table it replaces gave the same floats for every code (checked exhaustively), but a warp's lanes read different entries
+/// of it and the constant cache serves those one after another, which made the packed rows' decode a large part of the
+/// attention's time
+__device__ __forceinline__ float e2m1_val(uint32_t c) {
+    const uint32_t mag = c & 7u;
+    const uint32_t m = mag >= 2u ? ((126u + (mag >> 1)) << 23) | ((mag & 1u) << 22) : (mag == 1u ? 0x3F000000u : 0u);
+    return __uint_as_float(m | ((c & 8u) << 28));
+}
 __device__ __forceinline__ float e4m3_val(uint32_t b) {
     const uint32_t ab = b & 0x7Fu;
     const uint32_t sign = (b & 0x80u) << 24;
@@ -71,8 +75,8 @@ __device__ __forceinline__ uint4 unpack8(uint32_t codes, float sc) {
     uint32_t w[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const __half2 h = __floats2half2_rn(kE2M1Lut[(codes >> (8 * j)) & 15u] * sc,
-                                            kE2M1Lut[(codes >> (8 * j + 4)) & 15u] * sc);
+        const __half2 h = __floats2half2_rn(e2m1_val((codes >> (8 * j)) & 15u) * sc,
+                                            e2m1_val((codes >> (8 * j + 4)) & 15u) * sc);
         w[j] = *reinterpret_cast<const uint32_t*>(&h);
     }
     return make_uint4(w[0], w[1], w[2], w[3]);
@@ -1585,7 +1589,14 @@ __device__ __forceinline__ void ldsm_x4_t(uint32_t* r, const void* p) {
 #endif
 }
 
-template <bool PK = false>   // moex (#104): the compressed rows packed - decoded as they are staged (the raw ring by cp.async)
+/// moex (STRATA_DSV41_ATTN_PF): an address into L2 ahead of its cp.async (no data, no order changes)
+__device__ __forceinline__ void prefetch_l2(const void* p) {
+    asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p));
+}
+
+/// PF (moex, STRATA_DSV41_ATTN_PF): each chunk's rows asked into L2 at the start of the chunk before them, so the gather
+/// at that chunk's end finds them there - the same rows, the same staging and arithmetic
+template <bool PK = false, bool PF = false>   // moex (#104): the compressed rows packed - decoded as they are staged (the raw ring by cp.async)
 __global__ void __launch_bounds__(kAmThreads, 2) attn_mma_kernel(const float* __restrict__ q, const __half* __restrict__ raw,
                                                                  int raw_rows, const __half* __restrict__ comp, int ratio,
                                                                  const int32_t* __restrict__ sel, int top_k,
@@ -1678,6 +1689,24 @@ __global__ void __launch_bounds__(kAmThreads, 2) attn_mma_kernel(const float* __
 
     for (int ci = c_begin; ci < c_end; ++ci) {
         const int k0 = ci * kAmCh;
+        const __half* nrow = nullptr;   // (PF: the next chunk's row of this lane, asked into L2 now, gathered at the end)
+        if constexpr (PF) {
+            if (ci + 1 < c_end) {
+                const int kn = (ci + 1) * kAmCh + lane;
+                nrow = row_of(kn);
+                if (nrow != nullptr) {
+                    const uint8_t* b = reinterpret_cast<const uint8_t*>(nrow);
+                    if (PK && kn >= n_raw) {   // a packed row: all of its kPackComp bytes (the warps decode their dims from it)
+                        prefetch_l2(b);
+                        prefetch_l2(b + 128);
+                        prefetch_l2(b + kPackComp - 1);
+                    } else {   // an F16 row: this warp's 128 dims
+                        prefetch_l2(b + (size_t) dim0 * 2);
+                        prefetch_l2(b + (size_t) dim0 * 2 + 128);
+                    }
+                }
+            }
+        }
         cp_wait<0>();
         __syncwarp();
         // q.k over this warp's dims: 4 n-tiles of 8 keys, 8 k-steps (two per ldmatrix.x4), hi + lo
@@ -1784,7 +1813,7 @@ __global__ void __launch_bounds__(kAmThreads, 2) attn_mma_kernel(const float* __
             }
         }
         __syncwarp();   // this warp is done with its slice: the next chunk's
-        if (ci + 1 < c_end) issue(row_of((ci + 1) * kAmCh + lane), (ci + 1) * kAmCh);
+        if (ci + 1 < c_end) issue(PF ? nrow : row_of((ci + 1) * kAmCh + lane), (ci + 1) * kAmCh);
     }
     __syncthreads();
     // rows gid and gid + 8 of this thread: one split folds the sink in (log2 domain) and writes the output; several leave
@@ -2425,6 +2454,21 @@ void dsv4_attn(const float* q, const uint16_t* raw, int raw_rows, const uint16_t
     }
 }
 
+namespace {
+int g_attn_pf = -1;   ///< (moex: dsv4_attn_pf_set; -1: STRATA_DSV41_ATTN_PF's)
+}  // namespace
+void dsv4_attn_pf_set(int on) { g_attn_pf = on; }
+static bool attn_pf(bool packed) {
+    // (moex) STRATA_DSV41_ATTN_PF: 1 on, 0 off; unset: on for packed compressed rows (their staging decodes each row: the
+    // next chunk's rows already in L2 shorten a call), off for F16 rows (no measurable change there)
+    static const int env = [] {
+        const char* e = std::getenv("STRATA_DSV41_ATTN_PF");
+        return e && *e ? (e[0] == '1' ? 1 : 0) : -1;
+    }();
+    if (g_attn_pf >= 0) return g_attn_pf == 1;
+    return env >= 0 ? env == 1 : packed;
+}
+
 bool dsv4_attn_mma(const float* q, const uint16_t* raw, int raw_rows, const uint16_t* comp, int ratio, const int32_t* sel,
                    int top_k, const float* sinks, float scale, float* out, float* scratch, int64_t pos0, int T, void* stream,
                    const int64_t* pos_dev, int noncausal, bool packed) {
@@ -2439,7 +2483,9 @@ bool dsv4_attn_mma(const float* q, const uint16_t* raw, int raw_rows, const uint
     if (T <= 0) return true;
     const int n_split = dsv4_attn_splits(T);
     if (n_split > 1 && scratch == nullptr) throw std::runtime_error("dsv4_attn_mma: no split-K scratch");
-    (packed ? attn_mma_kernel<true> : attn_mma_kernel<false>)<<<dim3(n_split, kAttnHeads / 16, T), kAmThreads, 0, st(stream)>>>(
+    const bool pf = attn_pf(packed);
+    (packed ? (pf ? attn_mma_kernel<true, true> : attn_mma_kernel<true>) : (pf ? attn_mma_kernel<false, true> : attn_mma_kernel<false>))
+        <<<dim3(n_split, kAttnHeads / 16, T), kAmThreads, 0, st(stream)>>>(
         q, reinterpret_cast<const __half*>(raw), raw_rows, reinterpret_cast<const __half*>(comp), ratio, sel, top_k, sinks,
         scale, out, n_split > 1 ? scratch : nullptr, n_split, pos0, pos_dev, noncausal);
     check_launch("dsv4_attn_mma");

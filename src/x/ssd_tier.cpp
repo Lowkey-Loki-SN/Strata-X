@@ -2381,11 +2381,152 @@ void Engine::Impl::rio_bounce_unlend() {
 
 // moex (DSV41_PLAN §44, Impl::swap_cache): a VRAM-only victim's record into a cache slot of its own - the least recently used,
 // held and unpublished until the copy lands (ssd_publish); the incoming record's slot freed once its VRAM copy has landed
+namespace {
+bool take_batch_on() {   // opt-in STRATA_DSV41_TAKE_BATCH=1 / STRATA_SSD_TAKE_BATCH=1
+    // (off unless asked: a slot that turns eligible mid-round other than by being freed - a hold or a pin released - is not
+    // in the lists until the next pass, so a pick can differ from ssd_victim's; which records the cache keeps, and with the
+    // route bias the routing that follows them - STRATA_X_TAKE_CHECK=1 counts any difference)
+    static const bool on = ssd_policy::ssd_env_flag("TAKE_BATCH", false);
+    return on;
+}
+bool take_check_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_X_TAKE_CHECK"); return e && e[0] == '1'; }();
+    return on;
+}
+std::atomic<long long> g_take_batched{0}, g_take_diff{0};
+struct TakeCheckReport {
+    ~TakeCheckReport() {
+        if (take_check_on() && g_take_batched > 0)
+            std::fprintf(stderr, "strata-x: STRATA_X_TAKE_CHECK: %lld batched victim picks, %lld differed from ssd_victim\n",
+                         g_take_batched.load(), g_take_diff.load());
+    }
+} g_take_report;
+}  // namespace
+
+int Engine::Impl::take_victim_batched(int64_t key) {
+    RecordIo& r = *rio;
+    // the case batched: a swap round's copy-out (pinned_only, its own pool), ssd_victim's probation path, no FREE_HINT, no
+    // long prompt's prefer_ge, no elastic reserve (its parking demotes records to probation: a slot outside the lists could
+    // turn the coldest); anything else scans as before
+    if (!take_round || !take_batch_on() || !keep_own_pool() || ssd_free_hint_on() || r.prefer_ge >= 0 || strong_prob_pct() <= 0 ||
+        r.elastic_on)
+        return -2;
+    const int64_t il_k = key / hp.n_expert;
+    const uint64_t need = L[(size_t) il_k].rec_stride;
+    const size_t pi0 = (size_t) r.layer_pool[(size_t) il_k];
+    if (pi0 >= r.pool_stride.size() || r.pool_stride[pi0] < need) return -2;
+    if (take_batch.size() < r.pool_stride.size()) take_batch.resize(r.pool_stride.size());
+    TakeBatch& b = take_batch[pi0];
+    const bool strong = strong_cache_on();
+    const bool pcg = prompt_cache_guard();
+    constexpr int kTakeK = 24;   // a round takes at most its budget's victims (17 here) from a pool: the coldest 24 a segment
+    auto colder = [&](const RecordIo::Slot& a, const RecordIo::Slot& c) {   // ssd_victim's
+        if (strong) return a.strong_tick != c.strong_tick ? a.strong_tick < c.strong_tick : a.tick < c.tick;
+        return a.tick < c.tick;
+    };
+    auto eligible = [&](int i) {   // ssd_victim's filters (pinned_only, below < 0)
+        const RecordIo::Slot& c = r.cs[(size_t) i];
+        if (c.eblock >= 0) return false;
+        if (c.pin == r.epoch || r.ppin[(size_t) i] || r.dpin[(size_t) i] || r.hold[(size_t) i] || r.lent[(size_t) i]) return false;
+        if (c.h && !c.h->done.load(std::memory_order_acquire)) return false;
+        return true;
+    };
+    auto build = [&] {
+        b = TakeBatch{};
+        b.round = take_round;
+        b.freed = r.freed_seq.load(std::memory_order_relaxed);
+        int n_prob_all = 0, n_prot_all = 0, n_empty_all = 0;
+        for (const int i : r.pool_slots[pi0]) {
+            const RecordIo::Slot& c = r.cs[(size_t) i];
+            if (!eligible(i)) continue;
+            ++(c.key < 0 ? n_empty_all : c.strong_tick == 0 ? n_prob_all : n_prot_all);
+            if (c.key < 0) {
+                if ((int) b.empties.size() < kTakeK) b.empties.push_back(i);
+                continue;
+            }
+            // the coldest kTakeK of each segment, in order: a later slot goes after the ones it does not beat (ties: scan order)
+            if (c.strong_tick == 0) {
+                if ((int) b.probs.size() == kTakeK && !(c.tick < r.cs[(size_t) b.probs.back()].tick)) continue;
+                auto at = std::upper_bound(b.probs.begin(), b.probs.end(), i, [&](int x, int y) { return r.cs[(size_t) x].tick < r.cs[(size_t) y].tick; });
+                b.probs.insert(at, i);
+                if ((int) b.probs.size() > kTakeK) b.probs.pop_back();
+            } else {
+                if ((int) b.prots.size() == kTakeK && !colder(c, r.cs[(size_t) b.prots.back()])) continue;
+                auto at = std::upper_bound(b.prots.begin(), b.prots.end(), i, [&](int x, int y) { return colder(r.cs[(size_t) x], r.cs[(size_t) y]); });
+                b.prots.insert(at, i);
+                if ((int) b.prots.size() > kTakeK) b.prots.pop_back();
+            }
+        }
+        b.probs_full = n_prob_all > (int) b.probs.size();
+        b.prots_full = n_prot_all > (int) b.prots.size();
+        b.empties_full = n_empty_all > (int) b.empties.size();
+        for (const int i : b.probs) b.p_tick.push_back(r.cs[(size_t) i].tick);
+        for (const int i : b.prots) {
+            b.q_tick.push_back(r.cs[(size_t) i].tick);
+            b.q_stick.push_back(r.cs[(size_t) i].strong_tick);
+        }
+    };
+    if (b.round != take_round || b.freed != r.freed_seq.load(std::memory_order_relaxed)) build();   // (a slot freed since: in the empties)
+    for (int pass = 0; pass < 2; ++pass) {
+        // ssd_victim: the first eligible empty slot in scan order wins at once
+        while (b.ie < b.empties.size() && !(eligible(b.empties[b.ie]) && r.cs[(size_t) b.empties[b.ie]].key < 0)) ++b.ie;
+        if (b.ie < b.empties.size()) return b.empties[b.ie];
+        bool stale = false;
+        while (b.ip < b.probs.size()) {
+            const int i = b.probs[b.ip];
+            const RecordIo::Slot& c = r.cs[(size_t) i];
+            if (!eligible(i) || c.key < 0) { ++b.ip; continue; }
+            if (c.tick != b.p_tick[b.ip] || c.strong_tick != 0) stale = true;
+            break;
+        }
+        while (!stale && b.iq < b.prots.size()) {
+            const int i = b.prots[b.iq];
+            const RecordIo::Slot& c = r.cs[(size_t) i];
+            if (!eligible(i) || c.key < 0) { ++b.iq; continue; }
+            if (c.tick != b.q_tick[b.iq] || c.strong_tick != b.q_stick[b.iq]) stale = true;
+            break;
+        }
+        if (stale) {   // (a candidate changed since the pass: a new pass, as ssd_victim would see it)
+            build();
+            continue;
+        }
+        if ((b.ip >= b.probs.size() && b.probs_full) || (b.iq >= b.prots.size() && b.prots_full) ||
+            (b.ie >= b.empties.size() && b.empties_full)) {   // (a truncated list used up: the slots past it unknown - a new pass)
+            if (pass == 0) {
+                build();
+                continue;
+            }
+            return -2;
+        }
+        const int best_prob = b.ip < b.probs.size() ? b.probs[b.ip] : -1;
+        const int best_prot = b.iq < b.prots.size() ? b.prots[b.iq] : -1;
+        // the probation count and its target as ssd_victim counts them now - a record a reader inserted since the pass (a new
+        // record: never colder than the lists, but in the count) moves them; one plain pass over the pool's slots
+        int prob_now = 0, active_now = 0;
+        for (const int i : r.pool_slots[pi0]) {
+            const RecordIo::Slot& c = r.cs[(size_t) i];
+            const bool parked = c.eblock >= 0 && r.elastic_parked[(size_t) c.eblock];
+            if (pcg && !parked && !r.lent[(size_t) i]) ++active_now;
+            if (c.key >= 0 && c.strong_tick == 0) ++prob_now;
+        }
+        const size_t denom = pcg ? (size_t) std::max(1, active_now) : r.pool_slots[pi0].size();
+        const int target_now = std::max(1, (int) (denom * (size_t) strong_prob_pct() / 100));
+        const bool evict_prob = prob_now >= target_now;
+        return (best_prob >= 0 && (evict_prob || best_prot < 0)) ? best_prob : best_prot;
+    }
+    return -2;
+}
+
 int Engine::Impl::ssd_take_for(int64_t key) {
     RecordIo& r = *rio;
     std::lock_guard<std::mutex> lk(r.mu);
     if (r.where.count(key)) return -1;   // (cached already: nothing to copy)
-    const int v = ssd_victim(key, -1, true, keep_own_pool());   // pinned Tier-2a only: D2H swap victim copy
+    int v = take_victim_batched(key);
+    if (v == -2) v = ssd_victim(key, -1, true, keep_own_pool());   // pinned Tier-2a only: D2H swap victim copy
+    else if (take_check_on()) {
+        ++g_take_batched;
+        if (ssd_victim(key, -1, true, keep_own_pool()) != v) ++g_take_diff;
+    }
     if (v < 0) return -1;
     RecordIo::Slot& c = r.cs[(size_t) v];
     if (r.cached.empty()) r.cached.assign((size_t) n_xl * hp.n_expert, 0);
@@ -2889,7 +3030,113 @@ bool Engine::Impl::route_bias_init(std::string& err) {
     return true;
 }
 
+static bool pen_fast_on(bool v41) {   // STRATA_DSV41_PEN_FAST / STRATA_SSD_PEN_FAST: 0 off, else on; unset: DeepSeek-V4.1's
+    static const int env = [] {
+        const char* v = ssd_policy::ssd_env("PEN_FAST");
+        return v ? (v[0] != '0' ? 1 : 0) : -1;
+    }();
+    return env >= 0 ? env == 1 : v41;
+}
+
 void Engine::Impl::route_pen_update() { route_pen_update_range(0, hp.n_layer); }
+
+namespace {
+/// moex: route_pen_update_range's per-layer work (the caller holds its locks), so the idle pool can run layer ranges at once
+struct PenCtx {
+    int64_t NE;
+    float* sh_base;
+    float* rp_base;
+    const Layer* L;
+    const int32_t* res_p;
+    size_t res_sz;
+    const int64_t* ram_p;
+    const uint8_t* lend_p;
+    size_t lend_sz;
+    const uint8_t* cch_p;
+    size_t cch_sz;
+    float mg;
+    int64_t l0, l1, per;   ///< (the parallel run: layers [l0 + i * per, ...) for task i)
+    bool fast = false;     ///< PEN_FAST (pen_fast_on)
+};
+void pen_layer(const PenCtx& cx, int64_t il) {
+    const int64_t NE = cx.NE;
+    float* const sh_base = cx.sh_base;
+    float* const rp_base = cx.rp_base;
+    const Layer* const L = cx.L;
+    const int32_t* const res_p = cx.res_p;
+    const size_t res_sz = cx.res_sz;
+    const int64_t* const ram_p = cx.ram_p;
+    const uint8_t* const lend_p = cx.lend_p;
+    const size_t lend_sz = cx.lend_sz;
+    const uint8_t* const cch_p = cx.cch_p;
+    const size_t cch_sz = cx.cch_sz;
+    const float mg = cx.mg;
+    const size_t base = (size_t) il * (size_t) NE;
+    float* __restrict__ sh = sh_base + base;
+    float* __restrict__ rp = rp_base + base;
+    if (!L[(size_t) il].rec_stride) {
+        for (int64_t e = 0; e < NE; ++e) {
+            if (sh[e] != 0.0f) {
+                sh[e] = 0.0f;
+                rp[e] = 0.0f;
+            }
+        }
+        return;
+    }
+    const bool has_res = base + (size_t) NE <= res_sz;
+    const bool has_lend = lend_p && base + (size_t) NE <= lend_sz;
+    const bool has_cch = cch_p && base + (size_t) NE <= cch_sz;
+    // moex (STRATA_DSV41_PEN_FAST, on by default for DeepSeek-V4.1): the layer's held-somewhere mask first (branch-free, vectorizable),
+    // then the table's changes - the loop below's values without its per-key branches (what remains of the table's time is
+    // memory the swaps' copies keep busy, which STRATA_DSV41_PEN_PAR spreads)
+    if (cx.fast && NE <= 512 && has_res && has_cch && (!lend_p || has_lend)) {
+        alignas(64) uint8_t keep[512];
+        const int32_t* __restrict__ r = res_p + base;
+        const uint8_t* __restrict__ c = cch_p + base;
+        for (int64_t e = 0; e < NE; ++e) keep[e] = (uint8_t) ((r[e] >= 0) | (c[e] != 0));
+        if (ram_p) {
+            const int64_t* __restrict__ rm = ram_p + base;
+            for (int64_t e = 0; e < NE; ++e) keep[e] |= (uint8_t) (rm[e] >= 0);
+        }
+        if (lend_p) {
+            const uint8_t* __restrict__ ld = lend_p + base;
+            for (int64_t e = 0; e < NE; ++e) keep[e] |= (uint8_t) (ld[e] != 0);
+        }
+        for (int64_t e = 0; e < NE; ++e) {
+            const float val = keep[e] ? 0.0f : mg;
+            if (sh[e] != val) {
+                sh[e] = val;
+                rp[e] = val;
+            }
+        }
+        return;
+    }
+    for (int64_t e = 0; e < NE; ++e) {
+        const size_t key = base + (size_t) e;
+        const bool in_res = has_res ? (res_p[key] >= 0) : (key < res_sz && res_p[key] >= 0);
+        const bool in_ram = ram_p != nullptr && ram_p[key] >= 0;
+        const bool in_lend = has_lend ? (lend_p[key] != 0) : (lend_p != nullptr && key < lend_sz && lend_p[key] != 0);
+        const bool in_cch = has_cch ? (cch_p[key] != 0) : (cch_p != nullptr && key < cch_sz && cch_p[key] != 0);
+        const float val = (in_res || in_ram || in_lend || in_cch) ? 0.0f : mg;
+        if (sh[e] != val) {
+            sh[e] = val;
+            rp[e] = val;
+        }
+    }
+}
+void pen_layers_task(void* a, int i) {
+    const PenCtx& cx = *static_cast<const PenCtx*>(a);
+    const int64_t b = cx.l0 + (int64_t) i * cx.per, e = std::min(cx.l1, b + cx.per);
+    for (int64_t il = b; il < e; ++il) pen_layer(cx, il);
+}
+bool pen_par_on(bool v41) {   // STRATA_DSV41_PEN_PAR / STRATA_SSD_PEN_PAR: 0 off, else on; unset: DeepSeek-V4.1's
+    static const int env = [] {
+        const char* v = ssd_policy::ssd_env("PEN_PAR");
+        return v ? (v[0] != '0' ? 1 : 0) : -1;
+    }();
+    return env >= 0 ? env == 1 : v41;
+}
+}  // namespace
 
 void Engine::Impl::route_pen_update_range(int64_t l0, int64_t l1) {
     if (!route_pen) return;
@@ -2927,35 +3174,21 @@ void Engine::Impl::route_pen_update_range(int64_t l0, int64_t l1) {
     const size_t lend_sz = use_lend ? lend_in_buf.size() : 0;
     const uint8_t* const cch_p = (rio && !rio->cached.empty()) ? rio->cached.data() : nullptr;
     const size_t cch_sz = (rio && !rio->cached.empty()) ? rio->cached.size() : 0;
-    for (int64_t il = l0; il < l1; ++il) {
-        const size_t base = (size_t) il * (size_t) NE;
-        float* __restrict__ sh = sh_base + base;
-        float* __restrict__ rp = rp_base + base;
-        if (!L[(size_t) il].rec_stride) {
-            for (int64_t e = 0; e < NE; ++e) {
-                if (sh[e] != 0.0f) {
-                    sh[e] = 0.0f;
-                    rp[e] = 0.0f;
-                }
-            }
-            continue;
-        }
-        const bool has_res = base + (size_t) NE <= res_sz;
-        const bool has_lend = lend_p && base + (size_t) NE <= lend_sz;
-        const bool has_cch = cch_p && base + (size_t) NE <= cch_sz;
-        for (int64_t e = 0; e < NE; ++e) {
-            const size_t key = base + (size_t) e;
-            const bool in_res = has_res ? (res_p[key] >= 0) : (key < res_sz && res_p[key] >= 0);
-            const bool in_ram = ram_p != nullptr && ram_p[key] >= 0;
-            const bool in_lend = has_lend ? (lend_p[key] != 0) : (lend_p != nullptr && key < lend_sz && lend_p[key] != 0);
-            const bool in_cch = has_cch ? (cch_p[key] != 0) : (cch_p != nullptr && key < cch_sz && cch_p[key] != 0);
-            const float val = (in_res || in_ram || in_lend || in_cch) ? 0.0f : mg;
-            if (sh[e] != val) {
-                sh[e] = val;
-                rp[e] = val;
-            }
-        }
+    PenCtx cx{NE, sh_base, rp_base, L.data(), res_p, res_sz, ram_p, lend_p, lend_sz, cch_p, cch_sz, mg, l0, l1, 0};
+    cx.fast = pen_fast_on(hp.v41);
+    // moex (STRATA_DSV41_PEN_PAR, on by default for DeepSeek-V4.1): between windows the CPU pool is idle - its workers take
+    // the layers in ranges under the locks held here (the same table: each layer's keys are written by one task). The loop
+    // waits on memory the swaps' copies keep busy; the pool's threads share that wait instead of the host thread alone. The
+    // pool only while no other user holds it (pool_mu, never waited for: the loop below then, the same table)
+    std::unique_lock<std::mutex> plk;
+    if (pen_par_on(hp.v41) && upkeep_pool_free && pool && l1 - l0 >= 8) plk = std::unique_lock<std::mutex>(pool_mu, std::try_to_lock);
+    if (plk.owns_lock()) {
+        constexpr int kTasks = 8;
+        cx.per = (l1 - l0 + kTasks - 1) / kTasks;
+        pool->run_tasks(pen_layers_task, &cx, (int) ((l1 - l0 + cx.per - 1) / cx.per));
+        return;
     }
+    for (int64_t il = l0; il < l1; ++il) pen_layer(cx, il);
 }
 
 const uint8_t* Engine::Impl::ssd_cached(int64_t key, bool use, bool* unpinned_out, int* hold_slot_out) {

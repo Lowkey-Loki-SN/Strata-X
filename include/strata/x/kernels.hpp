@@ -219,6 +219,16 @@ void gemv_bf16_w(const uint16_t* W, const float* x, float* y, int n_in, int n_ou
 /// warp sums and warp order - the same bits; STRATA_DSV41_PRELOAD=0/1 still decides when set).  Hy4-flash turns it on: its
 /// BF16 head (3,072 x 120,832) 2,615 -> 1,031 us a token on an RTX 3080.
 void gemv_bf16_w_preload_default(bool on);
+/// moex: an engine's default for the FP8 warp kernels' inline decode of every weight (for matrices whose blocks mostly hold an
+/// exponent-0 code - Mistral 5's exact zeros; the same values). Off: the kernels as before. STRATA_X_FP8_INLINE=0/1 overrides.
+void gemv_fp8_marked_inline_default(bool on);
+/// moex (Mistral 5): BF16 matrices with rows of at most 2,048 values one warp a row (gemv_bf16_warp_t_kernel: the preload
+/// kernels' bits) - an engine's default; STRATA_X_BF16_WARP_SHORT=0/1 overrides
+void gemv_bf16_warp_short_default(bool on);
+/// moex: an engine's default for the FP8 GEMVs' per-shape kernel choice - the window kernels with their loads a chunk ahead
+/// (gemv_fp8_fast_f32_pipe_kernel) and rows a warp per shape, one row a warp for one column; the same bits for every choice.
+/// Off: the kernels as before. STRATA_X_FP8_PIPE=0/1 overrides.
+void gemv_fp8_pipe_default(bool on);
 /// moex (2026-11-19): the same for gemv_f32_w's one-column preload (gemv_f32_w1_pre_kernel: the general kernel's per-thread order,
 /// warp sums and warp order - the same bits); STRATA_DSV41_PRELOAD wins when set
 void gemv_f32_w_preload_default(bool on);
@@ -234,6 +244,20 @@ void gemv_fp8_w(const uint8_t* W, const uint8_t* S, const float* x, float* y, in
 /// of its own (another order of the sums - not the two calls' bits)
 bool gemv_pair_w(const void* Wa, const uint8_t* Sa, bool a_fp8, float* ya, int na, const void* Wb, const uint8_t* Sb, bool b_fp8,
                  float* yb, int nb, const float* x, int n_in, int T, void* stream);
+/// moex (the Mistral 5 hill-climb): y_k = W_k x for 2 .. kMultiMax matrices of one input (T columns of n_in) in ONE launch,
+/// each segment's rows by the code of the kernel its own gemv_bf16_w / gemv_fp8_w call would run - the same bits; false
+/// (nothing launched) where that kernel is another (BF16: no preload, STRATA_DSV41_SPEC_OPT, n_in past the preload's; FP8:
+/// T > 2, an FP8_MMA mode, the row kernels, no inline decode) or STRATA_X_MULTI=0: the caller runs the calls
+constexpr int kMultiMax = 6;
+struct MultiSeg {
+    const void* W;      ///< BF16 values or FP8 codes, n_out x n_in row-major
+    const uint8_t* S;   ///< FP8: the scales (one a 32 values); BF16: unused
+    float* y;           ///< T rows of ldy floats, the first n_out of each written
+    int n_out;
+    int ldy = 0;        ///< floats between two tokens' outputs (0: n_out)
+};
+bool gemv_bf16_multi(const MultiSeg* sg, int n, const float* x, int n_in, int T, void* stream);
+bool gemv_fp8_multi(const MultiSeg* sg, int n, const float* x, int n_in, int T, void* stream);
 /// moex (DSV41_BACKLOG #138): H groups of the above in one launch - group h takes W / S / x / y at its own offset
 /// (n_out x n_in weights, T x n_in input, T x n_out output), each group's rows bitwise its own call's (not under
 /// STRATA_X_FP8_MMA=4's one-row kernels).  T 1..8.  Optional `gate` (T == 1 only, length H * n_out): multiplies each output
@@ -287,6 +311,8 @@ void window_load(const int64_t* m_pos, const float* m_rows, const int32_t* m_res
                  float* dst, int rows, int width, int src_width, void* stream);
 /// m_out[0, count) <- x: a stage's residual rows into mapped memory for the next GPU (fenced: visible once the kernel is done).
 void store_mapped(const float* x, float* m_out, size_t count, void* stream);
+/// moex (check modes): bad[0] += the 32-bit words of a and b that differ over n_words, bad[1] += n_words
+void words_diff(const void* a, const void* b, int64_t n_words, unsigned long long* bad, void* stream);
 /// moex (DSV41_PLAN §76): T rows of `width` values copied from rows of src_ld to rows of dst_ld
 void rows_copy_ld(const float* src, int src_ld, float* dst, int dst_ld, int width, int T, void* stream);
 /// The drafter's token and probability into mapped memory (the host reads them after the stream's work is done).

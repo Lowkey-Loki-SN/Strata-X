@@ -45,6 +45,17 @@ __global__ void copy16_group_kernel(GroupArgs ga, int first, int64_t na, int64_t
     else if (i < 2 * na) ab[i] = src[ga.up_off + (i - na)];
     else if (i < 2 * na + nc) cd[i - 2 * na] = src[ga.down_off + (i - 2 * na)];
 }
+__global__ void copy16_group_nongated_kernel(GroupArgs ga, int first, int64_t na, int64_t nc, uint4* __restrict__ gu_dst,
+                                             uint4* __restrict__ d_dst) {
+    const int q = first + (int) blockIdx.y;
+    const uint4* src = (const uint4*) ga.blob[q];
+    uint4* ab = gu_dst + (int64_t) q * ga.gu_stride;
+    uint4* cd = d_dst + (int64_t) q * ga.d_stride;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < na) ab[i] = src[i];
+    else if (i < na + nc) cd[i - na] = src[ga.down_off + (i - na)];
+}
+
 __global__ void copy1_kernel(const uint8_t* __restrict__ a, int64_t na, const uint8_t* __restrict__ b, int64_t nb,
                              uint8_t* __restrict__ ab_dst, const uint8_t* __restrict__ c, int64_t nc, uint8_t* __restrict__ c_dst) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -298,6 +309,41 @@ void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stre
     strata_q2_kernel<<<blocks(1280LL * 40 + 2560LL * 10), 256, 0, (cudaStream_t) stream>>>(blob, (uint16_t*) gu_dst,
                                                                                          (uint16_t*) d_dst);
     ck(cudaGetLastError(), "gather_strata_q2");
+}
+
+void gather_native_nongated(const void* w1, size_t w1_bytes, const void* w2, size_t w2_bytes,
+                            void* gu_dst, void* d_dst, void* stream) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    const bool a16 = ((uintptr_t) w1 | (uintptr_t) w2 | (uintptr_t) gu_dst | (uintptr_t) d_dst | w1_bytes | w2_bytes) % 16 == 0;
+    if (a16) {
+        const int64_t na = (int64_t) w1_bytes / 16, nc = (int64_t) w2_bytes / 16;
+        copy16_kernel<<<blocks(na + nc), 256, 0, s>>>((const uint4*) w1, na, nullptr, 0, (uint4*) gu_dst,
+                                                      (const uint4*) w2, nc, (uint4*) d_dst);
+    } else {
+        const int64_t na = (int64_t) w1_bytes, nc = (int64_t) w2_bytes;
+        copy1_kernel<<<blocks(na + nc), 256, 0, s>>>((const uint8_t*) w1, na, nullptr, 0, (uint8_t*) gu_dst,
+                                                     (const uint8_t*) w2, nc, (uint8_t*) d_dst);
+    }
+    ck(cudaGetLastError(), "gather_native_nongated");
+}
+
+bool gather_native_group_nongated(const GatherGroup& g, size_t w1_bytes, size_t down_off, size_t d_bytes,
+                                  void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream) {
+    if (g.first < 0 || g.n <= g.first || g.n > kGatherGroupMax) return false;
+    uintptr_t a = (uintptr_t) gu_dst | (uintptr_t) d_dst | w1_bytes | down_off | d_bytes | gu_stride | d_stride;
+    for (int q = g.first; q < g.n; ++q) a |= (uintptr_t) g.blob[q];
+    if (a % 16 != 0) return false;
+    GroupArgs ga{};
+    for (int q = g.first; q < g.n; ++q) ga.blob[q] = g.blob[q];
+    ga.up_off = 0;
+    ga.down_off = (int64_t) down_off / 16;
+    ga.gu_stride = (int64_t) gu_stride / 16;
+    ga.d_stride = (int64_t) d_stride / 16;
+    const int64_t na = (int64_t) w1_bytes / 16, nc = (int64_t) d_bytes / 16;
+    copy16_group_nongated_kernel<<<dim3(blocks(na + nc), (unsigned) (g.n - g.first)), 256, 0, (cudaStream_t) stream>>>(
+        ga, g.first, na, nc, (uint4*) gu_dst, (uint4*) d_dst);
+    ck(cudaGetLastError(), "gather_native_group_nongated");
+    return true;
 }
 
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream) {

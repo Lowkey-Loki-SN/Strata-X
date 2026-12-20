@@ -162,6 +162,40 @@ https://github.com/sgl-project/sglang - Apache License 2.0 (`LICENSES/Apache-2.0
   head gate update in Inkling 2's DSpark/DFlare drafter follows SGLang's Apache-2.0 `RNNHead` (`_rnn_step` in
   `python/sglang/srt/models/dspark.py`, commit `f4284f2`).
 
+## Mistral AI (Mistral 5 / NemoChonk & mistral-common)
+
+https://github.com/mistralai/mistral-common - Apache License 2.0 (`LICENSES/Apache-2.0.txt`):
+
+    Copyright 2024 Mistral AI
+
+https://github.com/mistral/Mistral5-NemoChonk-Preview (Mistral's vLLM fork, with the model code) - Apache License 2.0
+(`LICENSES/Apache-2.0.txt`):
+
+    Copyright contributors to the vLLM project
+
+The model itself (https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview: its weights, `params.json` and
+`tekken.json`) is under the Mistral 5 Ecosystem Open-Weight License, not Apache-2.0, and no part of it is in this
+repository: the converter and the tokenizer export read a user's own download (the tests' small Tekken fixtures use
+llama.cpp's GPT-4o pre-tokenizer pattern, already in `tools/strata_tokenizer_families.py`, and a shortened form of the
+Tekken v3 pattern of `mistral-common`'s `data/tekken_240718.json` - llama.cpp's `tekken` pre-tokenizer).
+
+- `tools/strata_tokenizer_families.py`: `TekkenTokenizer` and `extract_tekken` follow `mistral-common`'s Tekken v15
+  special-token numbering, byte-level BPE rank table, and regex splitting (`tekken.py`).
+- `serve/family_templates/mistral5.jinja` and `serve/family_parsers.py` (`Mistral5Syntax`, `Mistral5Parser`): follow
+  `mistral-common` v15 chat/thinking/tool-call token syntax (`[SYSTEM_PROMPT]`, `[INST]`, `[THINK]`, `[TOOL_CALLS]`,
+  `[ARGS]`, `[TOOL_RESULTS]`); `Mistral5Parser`'s streaming also follows the vLLM fork's Rust parser
+  (`rust/src/parser/src/{reasoning,tool}/mistral.rs`, Apache-2.0, below).  `serve/families.py`'s `_mistral_tools_json`
+  and `serve/frontend.py`'s `_coalesce_parts` / `_v15_user_messages` write the tools and take the user messages as
+  `mistral-common`'s `Tool.from_openai`, `InstructRequestNormalizerV15` and `encode_user_content` (`force_img_first`,
+  `_maybe_put_image_first`) do in 1.11.7.
+- `serve/vision_mistral5_plan.py`: Pixtral image resizing, CLIP normalization, and patch packing follow
+  `mistral-common`'s `ImageEncoder` (`image.py`).
+- `src/x/mistral5.cpp`, `include/strata/x/mistral5_kernels.hpp`, `src/x/mistral5_kernels.cu`,
+  `include/strata/x/mistral5_vision.hpp`, `src/x/mistral5_vision.cu`, `moex/tools/mistral5/convert_gguf.cpp`,
+  `moex/tools/mistral5/ref/model.py`: Mistral 5 architecture (3-stream Wide Residual, Gated DeltaProduct, NoPE Sparse
+  MQA + FP8 DSA Lightning Indexer, clamped squared-ReLU FFNs, Shortcut Latent MXFP4 MoE, 3-token MTP, and Pixtral
+  vision encoder) following `mistral/Mistral5-NemoChonk-Preview` (Apache-2.0).
+
 ## Xolotl and Delta
 
 https://github.com/Indras-Mirror/Xolotl - MIT License, as its LICENSE read when the fixes below were taken from it:

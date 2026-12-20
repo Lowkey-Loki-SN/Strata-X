@@ -8,6 +8,7 @@
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/mx_avx2.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/glu_act.hpp"
 
 #include "ggml.h"
@@ -583,6 +584,91 @@ int check_pack_cache(std::mt19937& rng) {
     return bad;
 }
 
+int check_nongated_mxfp4(std::mt19937& rng, int n_embd, int n_ff, float clamp_scale) {
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt_nongated(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, n_embd, n_ff, clamp_scale, f, err)) {
+        std::fprintf(stderr, "native_fmt_nongated failed: %s\n", err.c_str());
+        return 1;
+    }
+    if (!f.non_gated || f.up_off != 0 || f.down_off != f.gu_row * (size_t) n_ff ||
+        f.bytes != f.down_off + f.d_row * (size_t) n_embd) {
+        std::fprintf(stderr, "native_fmt_nongated layout mismatch\n");
+        return 1;
+    }
+    const auto w1 = random_mx_rows(rng, n_ff, n_embd, false);
+    const auto w2 = random_mx_rows(rng, n_embd, n_ff, false);
+    std::vector<uint8_t> blob(f.bytes);
+    std::memcpy(blob.data(), w1.data(), w1.size());
+    std::memcpy(blob.data() + f.down_off, w2.data(), w2.size());
+
+    const auto* tm = ggml_get_type_traits_cpu(GGML_TYPE_MXFP4);
+    int bad = 0;
+    for (int nt = 1; nt <= 8; ++nt) {
+        const auto a = q8_0_rows(rng, nt, n_embd);
+        const size_t arb = ggml_row_size(GGML_TYPE_Q8_0, n_embd);
+        std::vector<const void*> ap(nt);
+        std::vector<std::vector<float>> ff_b(nt, std::vector<float>((size_t) n_ff));
+        std::vector<std::vector<float>> ff_s(nt, std::vector<float>((size_t) n_ff));
+        std::vector<float*> fbp(nt), fsp(nt);
+        for (int t = 0; t < nt; ++t) {
+            ap[t] = a.data() + (size_t) t * arb;
+            fbp[t] = ff_b[t].data();
+            fsp[t] = ff_s[t].data();
+        }
+        cpu::native_gu_rows(f, blob.data(), ap.data(), nt, fbp.data(), 0, n_ff);
+        cpu::native_gu_rows_split(f, w1.data(), w1.data(), ap.data(), nt, fsp.data(), 0, n_ff);
+        const float inv = clamp_scale > 0.0f ? (1.0f / clamp_scale) : 0.0f;
+        for (int t = 0; t < nt; ++t) {
+            for (int r = 0; r < n_ff; ++r) {
+                float d = 0.f;
+                tm->vec_dot(n_embd, &d, 0, w1.data() + (size_t) r * f.gu_row, 0, ap[t], 0, 1);
+                const float c = clamp_scale > 0.0f ? clamp_scale * std::tanh(d * inv) : d;
+                const float v = c > 0.0f ? c : 0.0f;
+                const float ref = v * v;
+                if (std::memcmp(&ref, &ff_b[t][r], 4) != 0 || std::memcmp(&ref, &ff_s[t][r], 4) != 0) ++bad;
+            }
+        }
+        // Also verify down projection with n_ff = 4096 (exercises kNativeHBytes = 8192)
+        std::vector<uint8_t> hq((size_t) nt * cpu::kNativeHBytes);
+        std::vector<const void*> hp(nt);
+        std::vector<std::vector<float>> ob(nt, std::vector<float>((size_t) n_embd));
+        std::vector<float*> obp(nt);
+        for (int t = 0; t < nt; ++t) {
+            cpu::native_quant_h(f, ff_b[t].data(), hq.data() + (size_t) t * cpu::kNativeHBytes);
+            hp[t] = hq.data() + (size_t) t * cpu::kNativeHBytes;
+            obp[t] = ob[t].data();
+        }
+        cpu::native_down_rows(f, blob.data(), hp.data(), nt, obp.data(), 0, n_embd);
+        for (int t = 0; t < nt; ++t) {
+            for (int r = 0; r < n_embd; ++r) {
+                float ref = 0.f;
+                tm->vec_dot(n_ff, &ref, 0, w2.data() + (size_t) r * f.d_row, 0, hp[t], 0, 1);
+                if (std::memcmp(&ref, &ob[t][r], 4) != 0) ++bad;
+            }
+        }
+        // Exercise ExpertPool::run_split_multi_native (verifies kPoolMaxFF >= n_ff and full pool pipeline)
+        if (nt == 1 || nt == 4) {
+            cpu::ExpertPool pool(2, false, true);
+            std::vector<std::vector<float>> po(nt, std::vector<float>((size_t) n_embd, 0.f));
+            cpu::ExpertJobMulti jb{};
+            jb.blob = blob.data();
+            jb.nt = nt;
+            for (int t = 0; t < nt; ++t) {
+                jb.nact[t] = ap[t];
+                jb.out[t] = po[t].data();
+            }
+            pool.run_split_multi_native(f, &jb, 1);
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < n_embd; ++r)
+                    if (std::memcmp(&ob[t][r], &po[t][r], 4) != 0) ++bad;
+        }
+    }
+    std::printf("non-gated MXFP4 %d x %d clamp %.1f (blob + split + down + ExpertPool): %s\n", n_embd, n_ff, clamp_scale,
+                bad ? "FAILED" : "bitwise equal for nt 1..8");
+    return bad;
+}
+
 void bench(std::mt19937& rng) {
     const int n = 4096, rows = 2048 * 24;   // 24 experts' gate rows (~107 MB): from DRAM
     const auto* tm = ggml_get_type_traits_cpu(GGML_TYPE_MXFP4);
@@ -692,6 +778,8 @@ int main(int argc, char** argv) {
     bad += check_q3k_native(rng, 512, 256, 0.0f, false);
     bad += check_q3k_native(rng, 512, 256, 7.0f, true);
     bad += check_pack_cache(rng);
+    bad += check_nongated_mxfp4(rng, 768, 4096, 16.0f);
+    bad += check_nongated_mxfp4(rng, 1024, 7168, 16.0f);
     std::printf("mx_avx2_parity: %s\n", bad ? "FAILED" : "all bitwise equal");
     return bad ? 1 : 0;
 }

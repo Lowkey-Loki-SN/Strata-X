@@ -497,8 +497,11 @@ class FamilyTokenizer(Tokenizer):
 
     @classmethod
     def from_dir(cls, path) -> "FamilyTokenizer":
-        """Read an exported `tokenizer/` directory (vocab.json, merges.txt, token_type.json, tokenizer.json)."""
+        """Read an exported `tokenizer/` directory (vocab.json, merges.txt, token_type.json, tokenizer.json),
+        or a Tekken v15 directory containing `tekken.json`."""
         p = pathlib.Path(path)
+        if (p / "tekken.json").is_file():
+            return TekkenTokenizer.from_file(p / "tekken.json")
         vocab = json.loads((p / "vocab.json").read_text(encoding="utf-8"))
         tokens = [None] * len(vocab)
         for t, i in vocab.items():
@@ -681,19 +684,232 @@ def extract_hf(tokenizer_json, out_dir, pre: str, roles: dict[str, int], eog: li
     return cfg
 
 
+def extract_tekken(tekken_json, out_dir) -> dict:
+    """Export a Mistral Tekken tokenizer directory from tekken.json (copying tekken.json + writing tokenizer.json)."""
+    import shutil
+    src = pathlib.Path(tekken_json)
+    tk = TekkenTokenizer.from_file(src)
+    out = pathlib.Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    dst = out / "tekken.json"
+    if src.resolve() != dst.resolve():
+        shutil.copyfile(src, dst)
+    cfg = {
+        "model": "tekken",
+        "pre": "tekken",
+        "version": tk.version,
+        "vocab_size": tk.vocab_size,
+        "n_merges": len(tk.ranks),
+        "special_tokens": len(tk.special_tokens),
+        "meta": {"eog": tk.eog_ids, "ids": tk.role_ids},
+        "source": src.name,
+    }
+    (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+    return cfg
+
+
+class TekkenTokenizer(Tokenizer):
+    """Pure-Python Tekken (Mistral v15+) rank-ordered byte-level BPE tokenizer without tiktoken.
+
+    Follows mistralai/mistral-common's Tekkenizer (Apache-2.0): token IDs [0, num_special) are special tokens
+    and [num_special, vocab_size) are mergeable byte-sequence ranks offset by num_special.
+    """
+
+    CACHE_MAX = 65536
+    _INF = 1 << 30
+
+    def __init__(self, data: dict):
+        import base64
+        cfg = data["config"]
+        self.version = str(cfg.get("version", "v15"))
+        self.vocab_size = int(cfg["default_vocab_size"])
+        self.num_special = int(cfg["default_num_special_tokens"])
+        self.pattern_str = str(cfg["pattern"])
+        self._pat = regex.compile(self.pattern_str)
+
+        raw_specials = list(data.get("special_tokens") or [])
+        specials_by_rank: dict[int, dict] = {}
+        for s in raw_specials:
+            r = int(s["rank"])
+            if r < 0 or r >= self.num_special:
+                raise ValueError(f"tekken special token rank {r} out of range [0, {self.num_special})")
+            if r in specials_by_rank:
+                raise ValueError(f"duplicate tekken special token rank {r}")
+            specials_by_rank[r] = s
+        for r in range(self.num_special):
+            if r not in specials_by_rank:
+                specials_by_rank[r] = {"rank": r, "token_str": f"<SPECIAL_{r}>", "is_control": True}
+        specials = [specials_by_rank[r] for r in range(self.num_special)]
+
+        inner = self.vocab_size - self.num_special
+        vocab = data["vocab"][:inner]
+        ranks: dict[bytes, int] = {}
+        id_to_bytes: list[bytes] = [b""] * self.vocab_size
+        tokens: list[str] = [""] * self.vocab_size
+        for s in specials:
+            r = int(s["rank"])
+            t = str(s["token_str"])
+            tokens[r] = t
+            id_to_bytes[r] = t.encode("utf-8")
+        for x in vocab:
+            r = int(x["rank"])
+            b = base64.b64decode(x["token_bytes"])
+            ranks[b] = r
+            tid = r + self.num_special
+            id_to_bytes[tid] = b
+            tokens[tid] = x.get("token_str") or b.decode("utf-8", errors="replace")
+
+        self.ranks = ranks
+        self._id_to_bytes = id_to_bytes
+        self.tokens = tokens
+        # Populate regular vocab first, then special tokens on top so regular tokens never shadow special IDs.
+        self.ids = {tokens[i]: i for i in range(self.num_special, self.vocab_size) if tokens[i]}
+        for r in range(self.num_special):
+            self.ids[tokens[r]] = r
+        self.pre = "tekken"
+        self.add_bos = False
+        self.add_eos = False
+
+        # Special tokens sorted longest-first for greedy literal matching when parse_special=True
+        sp_list = [(int(s["rank"]), str(s["token_str"])) for s in specials]
+        sp_list.sort(key=lambda pair: (-len(pair[1].encode("utf-8")), pair[0]))
+        self.special_tokens: dict[str, int] = {t: i for i, t in sp_list}
+        self._special_re = regex.compile("|".join(regex.escape(t) for _, t in sp_list)) if sp_list else None
+        # Like mistral_common Tekkenizer.encode(), plain user text never parses special tokens
+        self._always_re = None
+        self.control_tokens = [t for _, t in sp_list]
+        self.role_ids = {
+            "unk": self.special_tokens.get("<unk>"),
+            "bos": self.special_tokens.get("<s>"),
+            "eos": self.special_tokens.get("</s>"),
+            "pad": self.special_tokens.get("<pad>"),
+        }
+        self.eog_ids = [i for i in (self.role_ids["eos"],) if i is not None]
+        self._cache: dict[str, tuple[int, ...]] = {}
+        self._bytes_cache: dict[int, bytes] = {}
+
+    @classmethod
+    def from_file(cls, path) -> "TekkenTokenizer":
+        data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+        return cls(data)
+
+    def _bpe_bytes(self, piece: bytes) -> tuple[int, ...]:
+        ranks = self.ranks
+        off = self.num_special
+        r = ranks.get(piece)
+        if r is not None:
+            return (r + off,)
+        n = len(piece)
+        if n <= 1:
+            return (ranks[piece] + off,) if n == 1 else ()
+        INF = self._INF
+        if n <= 64:
+            # Fast inline list merge for typical words (exact tiktoken byte_pair_merge tie-breaking: leftmost)
+            parts: list[list[int]] = [[i, INF] for i in range(n + 1)]
+            min_rank, min_idx = INF, -1
+            for i in range(n - 1):
+                rk = ranks.get(piece[i:i + 2], INF)
+                parts[i][1] = rk
+                if rk < min_rank:
+                    min_rank, min_idx = rk, i
+            while min_rank != INF:
+                i = min_idx
+                parts.pop(i + 1)
+                parts[i][1] = ranks.get(piece[parts[i][0]:parts[i + 2][0]], INF) if i + 2 < len(parts) else INF
+                if i > 0:
+                    parts[i - 1][1] = ranks.get(piece[parts[i - 1][0]:parts[i + 1][0]], INF)
+                min_rank, min_idx = INF, -1
+                for j in range(len(parts) - 2):
+                    rk = parts[j][1]
+                    if rk < min_rank:
+                        min_rank, min_idx = rk, j
+            return tuple(ranks[piece[parts[i][0]:parts[i + 1][0]]] + off for i in range(len(parts) - 1))
+
+        # O(L log L) doubly-linked list + min-heap for long unbroken pieces
+        import heapq
+        prev_i = list(range(-1, n - 1))
+        next_i = list(range(1, n + 1))
+        end_i = list(range(1, n + 1))
+        alive = [True] * n
+        heap: list[tuple[int, int, int]] = []
+        for i in range(n - 1):
+            rk = ranks.get(piece[i:i + 2], INF)
+            if rk < INF:
+                heapq.heappush(heap, (rk, i, i + 1))
+        while heap:
+            rk, left, right = heapq.heappop(heap)
+            if not alive[left] or next_i[left] != right or not alive[right]:
+                continue
+            merged = piece[left:end_i[right]]
+            if ranks.get(merged, INF) != rk:
+                continue
+            # Merge right into left
+            alive[right] = False
+            end_i[left] = end_i[right]
+            nxt = next_i[right]
+            next_i[left] = nxt
+            if nxt < n:
+                prev_i[nxt] = left
+                nrk = ranks.get(piece[left:end_i[nxt]], INF)
+                if nrk < INF:
+                    heapq.heappush(heap, (nrk, left, nxt))
+            prv = prev_i[left]
+            if prv >= 0:
+                prk = ranks.get(piece[prv:end_i[left]], INF)
+                if prk < INF:
+                    heapq.heappush(heap, (prk, prv, left))
+        out: list[int] = []
+        cur = 0
+        while cur < n:
+            out.append(ranks[piece[cur:end_i[cur]]] + off)
+            cur = next_i[cur]
+        return tuple(out)
+
+    def _encode_plain(self, text: str) -> list[int]:
+        out: list[int] = []
+        cache = self._cache
+        for m in self._pat.finditer(text):
+            piece = m.group(0)
+            hit = cache.get(piece)
+            if hit is None:
+                hit = self._bpe_bytes(piece.encode("utf-8", "surrogatepass"))
+                if len(cache) >= self.CACHE_MAX:
+                    cache.clear()
+                cache[piece] = hit
+            out.extend(hit)
+        return out
+
+    def encode(self, text: str, parse_special: bool = False, plain=(), add_special: bool = False) -> list[int]:
+        out: list[int] = []
+        if add_special and self.add_bos and self.role_ids.get("bos") is not None:
+            out.append(self.role_ids["bos"])
+        if text:
+            out += self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
+        if add_special and self.add_eos and self.role_ids.get("eos") is not None:
+            out.append(self.role_ids["eos"])
+        return out
+
+    def token_bytes(self, i: int) -> bytes:
+        if i < 0 or i >= self.vocab_size:
+            raise IndexError("token id %d is outside the vocabulary (%d)" % (i, self.vocab_size))
+        return self._id_to_bytes[i]
+
+
 def main() -> int:
     import argparse
-    ap = argparse.ArgumentParser(description="export a family's tokenizer from its GGUF, or from a release's HF "
-                                             "tokenizer.json when its GGUF carries no vocabulary (ERNIE-5.5)")
+    ap = argparse.ArgumentParser(description="export a family's tokenizer from its GGUF, HF tokenizer.json, or Mistral tekken.json")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--gguf", help="the model's (first) GGUF file")
     src.add_argument("--hf-json", help="the release's tokenizer.json (with --pre, --roles and --eog)")
+    src.add_argument("--tekken", help="Mistral tekken.json (v15+)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--pre", help="--hf-json: the family's pre-tokenizer (FAMILY_PRE), e.g. ernie55")
     ap.add_argument("--roles", default="", help="--hf-json: special ids by role, e.g. bos=2,eos=8,unk=0,pad=0")
     ap.add_argument("--eog", default="", help="--hf-json: the ids that end generation, e.g. 2,8")
     a = ap.parse_args()
-    if a.hf_json:
+    if a.tekken:
+        cfg = extract_tekken(a.tekken, a.out)
+    elif a.hf_json:
         if not a.pre or a.pre not in FAMILY_PRE:
             ap.error("--hf-json needs --pre, one of " + ", ".join(sorted(FAMILY_PRE)))
         roles = {k: int(v) for k, v in (x.split("=") for x in a.roles.split(",") if x)}

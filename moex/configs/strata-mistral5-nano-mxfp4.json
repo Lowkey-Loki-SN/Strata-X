@@ -1,0 +1,73 @@
+{
+  "family": "mistral5",
+  "exe": "<STRATA_X_ROOT>/build-dsv41/strata-x",
+  "args": [
+    "-m",
+    "<STRATA_MODELS>/mistral5-nano/Mistral-5-Nano-MXFP4-00001-of-00002.gguf",
+    "--spec",
+    "2",
+    "--spec-min-p",
+    "0.30",
+    "--suffix-draft",
+    "3",
+    "--lookup-window",
+    "8",
+    "--expert-profile",
+    "<STRATA_X_DATA>/mistral5-nano-expert-profile.txt",
+    "--max-context",
+    "1048576",
+    "--threads",
+    "19",
+    "--short-read",
+    "256",
+    "--prompt-cache-every",
+    "65536",
+    "--prompt-cache-deep",
+    "16",
+    "--conversation-cache-mib",
+    "4096"
+  ],
+  "env": {
+    "STRATA_SSD_HEAD_SPLIT": "45",
+    "STRATA_SSD_KV_GROW": "1",
+    "STRATA_M5_KV_GROW_INIT": "16384",
+    "STRATA_MMVQ_GROUPED_ROWS": "8",
+    "STRATA_MMVQ_GROUPED_WARP": "4",
+    "STRATA_DSV41_DRAFT_Q4_HEAD": "1",
+    "STRATA_DSV41_DRAFT_HEAD_SPLIT": "52",
+    "STRATA_POOL_TASKS": "320",
+    "STRATA_POOL_SPREAD": "1",
+    "STRATA_POOL_PIPELINE": "1"
+  },
+  "call_loop_recovery": "stop",
+  "cwd": "<STRATA_X_ROOT>",
+  "tokenizer": "<STRATA_X_DATA>/tokenizers/mistral5",
+  "model_name": "mistral-5-nano",
+  "title": "Mistral 5 Nano (NemoChonk)",
+  "diagnostics": false,
+  "expert_profile_save": "<STRATA_X_DATA>/mistral5-nano-expert-profile.txt",
+  "expert_profile_save_every": 10,
+  "conversation_dir": "<STRATA_X_DATA>/mistral5-nano-conversations",
+  "log": "<STRATA_X_ROOT>/strata-mistral5-nano.log",
+  "host": "127.0.0.1",
+  "port": 1234,
+  "gpu": [
+    0,
+    1
+  ],
+  "layer_split": "auto",
+  "open_browser": false,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "min_p": 0.005
+  },
+  "reasoning_effort": "max",
+  "reasoning_loop_recovery": "stop",
+  "reasoning_loop_coverage": 1.0,
+  "vision": {
+    "mmproj": "<STRATA_MODELS>/mistral5-nano/mistral5-vision.safetensors",
+    "model": "<STRATA_MODELS>/HF/NemoChonk-Nano-95B-A7B-Preview/params.json",
+    "gpu": true
+  }
+}

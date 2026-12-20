@@ -16,18 +16,18 @@ namespace strata::kernels::cpu {
 /// Bytes of the largest quantized activation any native layer uses.  Upstream sized it for 2560 values as Q8_K
 /// (10 x 292 = 2920); moex: 8192 covers n_embd 4096 (GLM-5.3-Flash, DeepSeek-V4-Flash, MiMo-V2.6: 16 x 292 = 4672).
 inline constexpr size_t kNativeActBytes = 8192;
-/// Bytes of the largest quantized down activation.  Upstream: 640 values (Q8_0 20 x 34, Q8_K 3 x 292); moex: 4096
-/// covers n_ff 2048 (8 x 292 = 2336 as Q8_K, 64 x 34 = 2176 as Q8_0) and DeepSeek-V4.1's 2304 (2628 / 2448).
-inline constexpr size_t kNativeHBytes = 4096;
+/// Bytes of the largest quantized down activation.  Upstream: 640 values (Q8_0 20 x 34, Q8_K 3 x 292); moex: 8192
+/// covers n_ff up to 7168 (Mistral 5 Nano 4096 -> 4352 as Q8_0; Flash 7168 -> 7616 as Q8_0).
+inline constexpr size_t kNativeHBytes = 8192;
 
 /// One layer's native expert geometry.
 struct NativeFmt {
-    int gu_type = -1, d_type = -1;      ///< ggml types of gate (and up when u_type < 0) and of down
+    int gu_type = -1, d_type = -1;      ///< ggml types of gate (and up when u_type < 0; or w1 when non_gated) and of down
     int u_type = -1;                    ///< ggml type of up when distinct from gu_type (-1 -> same as gu_type)
     int gu_act = -1, d_act = -1;        ///< their vec_dot_type (the activation formats)
     int64_t n_embd = 0, n_ff = 0;
     size_t gu_row = 0, u_row = 0, d_row = 0;   ///< bytes per weight row (u_row == 0 -> same as gu_row)
-    size_t up_off = 0, down_off = 0;    ///< inside the blob
+    size_t up_off = 0, down_off = 0;    ///< inside the blob (non_gated: up_off == 0, down_off == gu_row * n_ff)
     size_t bytes = 0;                   ///< the whole blob
     size_t act_bytes = 0, h_bytes = 0;  ///< quantized activation sizes (n_embd of gu_act, n_ff of d_act)
     /// moex: the SwiGLU clamp of GLM-5.3-Flash / DeepSeek-V4 (`swiglu_clamp_exp`): silu(min(g, L)) * clamp(u, -L, L),
@@ -36,6 +36,10 @@ struct NativeFmt {
     float swiglu_limit = 0.0f;
     /// moex (BailingMoE3): clamp AFTER silu (`min(silu(g), L) * clamp(u, -L, L)`) rather than before silu.
     bool post_silu_clamp = false;
+    /// moex (Mistral 5): non-gated 2-matrix expert [w1 | w2] with clamped squared-ReLU activation
+    /// `relu(relu2_clamp * tanh(x / relu2_clamp))^2` (or plain `relu(x)^2` when `relu2_clamp <= 0`).
+    bool non_gated = false;
+    float relu2_clamp = 0.0f;
 
     int up_type() const noexcept { return u_type >= 0 ? u_type : gu_type; }
     size_t up_row() const noexcept { return u_row ? u_row : gu_row; }
@@ -48,6 +52,9 @@ bool native_experts_available() noexcept;
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 /// Fills `f` when gate and up use distinct ggml types sharing the same vec_dot activation type.
 bool native_fmt(int g_type, int u_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
+/// moex (Mistral 5): fills `f` for a non-gated 2-matrix expert [w1 | w2] with clamped squared-ReLU activation.
+bool native_fmt_nongated(int w1_type, int w2_type, int64_t n_embd, int64_t n_ff, float relu2_clamp,
+                         NativeFmt& f, std::string& err);
 
 /// x (n_embd floats) -> the gate/up activation (act_bytes).
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);

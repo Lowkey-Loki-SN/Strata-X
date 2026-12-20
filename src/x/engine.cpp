@@ -27,6 +27,7 @@ namespace strata::x {
 Engine::Impl::~Impl() {
     pipe_worker_stop();        // stop persistent pipeline worker before freeing stages or pool
     khash_stop();              // stop async swap-hash worker before freeing rio or khash
+    khash_cache_save(true);    // moex (STRATA_DSV41_KHASH_CACHE): the hashes so far, for the next start
     elastic_watchdog_stop();   // stop before freeing stages, rio, or lend_buf
     eg_help_stop();   // moex (DSV41_PLAN §42): the engram rows' helper (STRATA_DSV41_EG_LATE)
     if (eg && eg->pre.joinable()) {   // moex (DSV41_PLAN §18): the scale tables' pre-read ends first
@@ -50,6 +51,10 @@ Engine::Impl::~Impl() {
         cudaFree(draft_q4_hi_buf);
         draft_q4_hi_buf = nullptr;
     }
+    if (draft_lo_h) {   // (moex: STRATA_DSV41_DRAFT_HEAD_SPLIT's mapped block; its device buffers are the stages')
+        cudaFreeHost(draft_lo_h);
+        draft_lo_h = draft_lo_d = nullptr;
+    }
     if (ik_dsp && ik_dsp->dense) {
         if (!stages.empty()) set_dev(stages.back()->dev);
         cudaFree(ik_dsp->dense);
@@ -60,7 +65,22 @@ Engine::Impl::~Impl() {
     if (warm_submit.joinable()) warm_submit.join();   // (moex §73: a start stopped part way)
     if (rio && rio->pin_thr.joinable()) rio->pin_thr.join();
     if (rio) rio->io.reset();
+    const int last_dev = stages.empty() ? -1 : stages.back()->dev;
     stages.clear();
+    if (nx_base) {
+        if (last_dev >= 0) set_dev(last_dev);
+        cudaFree(nx_base);
+        nx_base = nullptr;
+    }
+    for (VmmArr& a : kv_vmm) vmm_free(a);
+    for (VmmArr& a : pool_vmm) vmm_free(a);
+    for (int k = 0; k < 4; ++k)
+        for (VmmArr& a : m5_vmm[k]) vmm_free(a);
+    for (VmmArr& a : slot_vmm) vmm_free(a);
+    if (ik_dsp) {
+        for (VmmArr& a : ik_dsp->gl_k_vmm) vmm_free(a);
+        for (VmmArr& a : ik_dsp->gl_v_vmm) vmm_free(a);
+    }
     if (eg) eg->fast.reset();   // stop persistent EG_FAST workers & io_uring before closing eg->gfd
     for (const auto& [p, len] : rec_maps) munmap(p, len);   // DeepSeek-V4.1's record files
     if (eg)   // ... its engram tables' O_DIRECT descriptors
@@ -114,9 +134,10 @@ bool Engine::Impl::load_hparams(std::string& err) {
     if (arch && arch->s == "ernie55") return load_hparams_ernie(err);      // ERNIE-5.5-Flash (ernie.cpp)
     if (arch && arch->s == "inkling2") return load_hparams_inkling2(err);  // Inkling 2 (inkling2.cpp)
     if (arch && arch->s == "bailingmoe3") return load_hparams_bailingmoe3(err);  // Ling-3 / BailingMoE3 (bailingmoe3.cpp)
+    if (arch && arch->s == "mistral5") return load_hparams_mistral5(err);        // Mistral 5 (mistral5.cpp)
     if (!arch || (arch->s != "glm5next" && arch->s != "glm5-next"))
         return fail(err, "not a GLM-5.3 (glm5next / glm5-next), MiMo-V2 (mimo2), DeepSeek-V4 (deepseek4), DeepSeek-V4.1 (deepseek41), "
-                         "Hy4-flash (hy_v4_flash), ERNIE-5.5-Flash (ernie55), Inkling 2 (inkling2) or BailingMoE3 (bailingmoe3) GGUF");
+                         "Hy4-flash (hy_v4_flash), ERNIE-5.5-Flash (ernie55), Inkling 2 (inkling2), BailingMoE3 (bailingmoe3) or Mistral 5 (mistral5) GGUF");
     const std::string pre = arch->s + ".";
     auto get = [&](const std::string& k) { return m.get(pre + k); };
     auto u = [&](const char* k, int64_t& dst) -> bool {
@@ -435,6 +456,19 @@ bool Engine::Impl::load_dense(std::string& err) {
             if (rest == t) return true;
         return false;
     };
+    // moex (Mistral 5): qscale_weight-backed dense matrices quantized to exact OCP E4M3FN-in-BF16 by convert_gguf_mistral5
+    auto mistral5_fp8 = [&](const std::string& n) -> bool {
+        if (n == "nextn.eh_proj.weight") return true;
+        if (n.rfind("blk.", 0) != 0) return false;
+        const size_t dot = n.find('.', 4);
+        if (dot == std::string::npos) return false;
+        const std::string rest = n.substr(dot + 1);
+        for (const char* t : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                              "idx_wq_b.weight", "ffn_up.weight", "ffn_down.weight",
+                              "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+            if (rest == t) return true;
+        return false;
+    };
     auto q8_of = [&](const strata::TensorInfo& ti) -> bool {
         if (!dense_q8 || !hp.v41 || (int) ti.type != GGML_TYPE_BF16 || ti.shape.size() < 2 || ti.shape[0] % 32) return false;
         return ti.name == "output.weight" || release_fp8(ti.name);
@@ -454,17 +488,23 @@ bool Engine::Impl::load_dense(std::string& err) {
     auto fp8_of = [&](const strata::TensorInfo& ti, size_t) -> bool {
         if (!dense_fp8 || (int) ti.type != GGML_TYPE_BF16 || ti.shape.size() < 2 || ti.shape[0] % 32) return false;
         if (hp.arch == Arch::ernie) return ernie_fp8(ti.name);
+        if (hp.arch == Arch::mistral5) return mistral5_fp8(ti.name);
         if (dense_q8 || !hp.v41) return false;
         return release_fp8(ti.name);
     };
-    if (dense_fp8 && ((!dense_q8 && hp.v41) || hp.arch == Arch::ernie))   // (moex §70: the conversion reads them through the mapping: the kernel reads ahead;
-        for (size_t sh = 0; sh < gm->size(); ++sh) {   //  O_DIRECT reads of them were slower, 22-26 s against 16.8)
+    if (dense_fp8 && ((!dense_q8 && hp.v41) || hp.arch == Arch::ernie || hp.arch == Arch::mistral5))
+        for (size_t sh = 0; sh < gm->size(); ++sh) {
             const int fd = open(gm->shard(sh).path().c_str(), O_RDONLY);
             if (fd < 0) continue;
-            for (const auto& ti : gm->shard(sh).tensors())
-                if ((int) ti.type == GGML_TYPE_BF16 && (hp.arch == Arch::ernie ? ernie_fp8(ti.name) : release_fp8(ti.name)))
+            for (const auto& ti : gm->shard(sh).tensors()) {
+                const bool hit = (int) ti.type == GGML_TYPE_BF16 &&
+                                 (hp.arch == Arch::ernie     ? ernie_fp8(ti.name)
+                                  : hp.arch == Arch::mistral5 ? mistral5_fp8(ti.name)
+                                                              : release_fp8(ti.name));
+                if (hit)
                     posix_fadvise(fd, (off_t) (gm->shard(sh).data_start() + ti.offset), (off_t) strata::tensor_payload_bytes(ti),
                                   POSIX_FADV_WILLNEED);
+            }
             close(fd);
         }
     std::vector<uint64_t> totals(stages.size(), 0);
@@ -483,9 +523,9 @@ bool Engine::Impl::load_dense(std::string& err) {
         return b && b[0] == '1';
     }();
     int64_t head_pct = 0;
-    if ((hp.v41 || hp.arch == Arch::ernie || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3) && stages.size() == 2 &&
-        (hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || opt.dspark.empty() || ((hp.v41 || hp.arch == Arch::ernie) && dsp_split_head)) &&
-        (hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || !mtp_on || ((hp.v41 || hp.arch == Arch::ernie) && dsp_split_head && !opt.dspark.empty())) && !dfl) {
+    if ((hp.v41 || hp.arch == Arch::ernie || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5) && stages.size() == 2 &&
+        (hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5 || opt.dspark.empty() || ((hp.v41 || hp.arch == Arch::ernie) && dsp_split_head)) &&
+        (hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5 || !mtp_on || ((hp.v41 || hp.arch == Arch::ernie) && dsp_split_head && !opt.dspark.empty())) && !dfl) {
         const char* e = ssd_policy::ssd_env("HEAD_SPLIT");
         head_pct = e && *e ? std::clamp<int64_t>(std::atoll(e), 0, 90) : (hp.arch == Arch::bailingmoe3 ? 0 : 45);
     }
@@ -503,7 +543,10 @@ bool Engine::Impl::load_dense(std::string& err) {
             // moex (the GGUF set): the engram's table stays in its file (load_engram maps it; 203 GB)
             if (n == "per_layer_token_embd.weight") continue;
             // the GGUF's own MTP blocks only when they draft (MiMo with --draft-dflash leaves them on the disk)
-            if ((!mtp_on || dfl || dfy || ik_dsp) && n.rfind("blk.", 0) == 0 && std::strtoll(n.c_str() + 4, nullptr, 10) >= hp.n_layer) continue;
+            if ((!mtp_on || dfl || dfy || ik_dsp) &&
+                ((n.rfind("blk.", 0) == 0 && std::strtoll(n.c_str() + 4, nullptr, 10) >= hp.n_layer) ||
+                 n.rfind("nextn.", 0) == 0))
+                continue;
             const uint64_t fb = strata::tensor_payload_bytes(ti);
             if (!fb || !gm->in_bounds(ti, sh)) return fail(err, "tensor " + n + ": unknown size or out of bounds");
             // moex (DSV41_BACKLOG #140, DSV41_PLAN §76; STRATA_DSV41_HEAD_SPLIT=P: P% of the rows on the first GPU, 0: off):
@@ -886,6 +929,7 @@ bool Engine::Impl::bind_layers(std::string& err) {
     if (hp.arch == Arch::ernie) return bind_layers_ernie(err);
     if (hp.arch == Arch::inkling2) return bind_layers_inkling2(err);
     if (hp.arch == Arch::bailingmoe3) return bind_layers_bailingmoe3(err);
+    if (hp.arch == Arch::mistral5) return bind_layers_mistral5(err);
     if (!get("output_norm.weight", output_norm, true) || !get("output.weight", output, true)) return false;
     if (!proj_ok(output, "output.weight")) return false;
     L.resize((size_t) n_load);
@@ -1022,6 +1066,7 @@ bool Engine::Impl::alloc_state(std::string& err) {
     if (hp.arch == Arch::ernie) return alloc_state_ernie(err);
     if (hp.arch == Arch::inkling2) return alloc_state_inkling2(err);
     if (hp.arch == Arch::bailingmoe3) return alloc_state_bailingmoe3(err);
+    if (hp.arch == Arch::mistral5) return alloc_state_mistral5(err);
     if (hp.arch == Arch::dsv4 && hp.v41) return alloc_state_dsv41(err);   // its score stride: dsv41_score_rows()
     if (hp.arch == Arch::dsv4) {
         lid_rows = (int) (opt.n_ctx / 4 + 1);   // carve_into's score stride
@@ -1106,7 +1151,7 @@ void Engine::Impl::sync_residency() {
         Stage& g = *gp;
         if (!g.in_res_h) continue;
         for (int64_t il = hp.n_dense; il < n_load; ++il) {
-            if (ldev[(size_t) il] != g.di) continue;
+            if (!hp.is_moe(il) || ldev[(size_t) il] != g.di) continue;
             for (int64_t e = 0; e < E; ++e) {
                 const int32_t slot = resident[(size_t) (il * E + e)];
                 g.in_res_h[il * E + e] = slot < 0 || slot_dev[(size_t) slot] != g.di ? -1
@@ -1124,7 +1169,8 @@ void Engine::Impl::push_static_res() {
     const int64_t E = hp.n_expert;
     sync_residency();
     res_dirty = true;   // the windows' slices still go through window_load
-    if (!mtp_on || (hp.arch != Arch::glm5 && hp.arch != Arch::bailingmoe3)) return;
+    if (!mtp_on || (hp.arch != Arch::glm5 && hp.arch != Arch::bailingmoe3 && hp.arch != Arch::mistral5)) return;
+    if (!hp.is_moe(hp.n_layer)) return;
     Stage& lg = last_stage();
     set_dev(lg.dev);
     cudaMemcpy(lg.d_res + hp.n_layer * E, lg.in_res_h + hp.n_layer * E, (size_t) E * sizeof(int32_t), cudaMemcpyHostToDevice);
@@ -1268,7 +1314,7 @@ bool Engine::Impl::spec_pipe_eligible(int T, int64_t pos0, bool keep) const {
     if (pipe_alloc_failed || stages.size() != 2 || !graphs_on || rec) return false;
     if (dsv41_fast_off.load(std::memory_order_relaxed)) return false;   // (moex: the trunk's graphs hold a refused kernel; forward goes eager)
     if (T < 4 || T > kTmax || pos0 + T > opt.n_ctx) return false;
-    if (heg || dfy || hp.arch == Arch::glm5 || hp.arch == Arch::bailingmoe3) return false;
+    if (heg || dfy || hp.arch == Arch::glm5 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5) return false;
     if (hp.arch == Arch::inkling2 && !img.empty()) {
         for (int t = 0; t < T; ++t)
             if (image_row(pos0 + t) != nullptr) return false;
@@ -1329,7 +1375,7 @@ bool Engine::Impl::spec_pipe_verify(const SamplingParams& sp, const int32_t* win
     Stage& g0 = *stages[0];
     Stage& g1 = *stages[1];
     const auto t0 = clk::now();
-    if ((hp.arch == Arch::hy4 || hp.arch == Arch::ernie || hp.arch == Arch::inkling2) && kv_grow &&
+    if ((hp.arch == Arch::hy4 || hp.arch == Arch::ernie || hp.arch == Arch::inkling2 || hp.arch == Arch::mistral5) && kv_grow &&
         pos0 + T + kTmax + 16 > kv_rows_mapped && !hy4_kv_ensure(pos0 + T + kTmax + 16, err))
         return false;
     for (int t = 0; t < T; ++t)
@@ -1606,12 +1652,13 @@ bool Engine::Impl::forward(const int32_t* toks, int T, int64_t pos0, bool keep, 
     if (rec && T != 1) return fail(err, "probe mode checks one token at a time");
     if (pos0 + T > opt.n_ctx) return fail(err, "position past the context");
     // moex (STRATA_HY4_KV_GROW): the sparse/global layers' caches mapped through this window (and drafter's block after it)
-    if ((hp.arch == Arch::hy4 || hp.arch == Arch::ernie || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3) && kv_grow &&
+    if ((hp.arch == Arch::hy4 || hp.arch == Arch::ernie || hp.arch == Arch::inkling2 ||
+         hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5) && kv_grow &&
         pos0 + T + kTmax + 16 > kv_rows_mapped && !hy4_kv_ensure(pos0 + T + kTmax + 16, err))
         return false;
-    // only GLM-5.3's / BailingMoE3's KDA layers and Inkling 2's short-conv layers keep per-row snapshots for a rollback
+    // only GLM-5.3's / BailingMoE3's KDA layers, Mistral 5's GDP layers and Inkling 2's short-conv layers keep per-row snapshots for a rollback
     if (keep && T > snap_T && hp.arch == Arch::glm5) return fail(err, "an MTP window longer than the rollback snapshots");
-    if (keep && T > std::max(snap_T, lookup_S) && (hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3))
+    if (keep && T > std::max(snap_T, lookup_S) && (hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5))
         return fail(err, "a speculative window longer than the rollback snapshots");
     for (int t = 0; t < T; ++t)
         if (toks[t] < 0 || toks[t] >= hp.n_vocab) return fail(err, "token out of range");
@@ -1866,6 +1913,7 @@ int64_t Engine::Impl::choose_split(const std::vector<int>& devs) {
         else if (hp.arch == Arch::ernie) state[(size_t) il] = ernie_state_bytes(il);
         else if (hp.arch == Arch::inkling2) state[(size_t) il] = inkling2_state_bytes(il);
         else if (hp.arch == Arch::bailingmoe3) state[(size_t) il] = bailingmoe3_state_bytes(il);
+        else if (hp.arch == Arch::mistral5) state[(size_t) il] = mistral5_state_bytes(il);
         else if (hp.arch == Arch::hy4)   // the MLA cache rows of 576 (the context, or the sliding-window ring), the indexer's state
             state[(size_t) il] = (uint64_t) (hp.is_swa(il) ? swa_r : opt.n_ctx) * 576 * 2 + (hp.is_swa(il) ? 0 : (uint64_t) (2 * rr + mp) * ID * 4);
         else if (hp.is_dsa(il)) state[(size_t) il] = (uint64_t) opt.n_ctx * Lkv * 2 + (uint64_t) (2 * rr + mp) * ID * 4;
@@ -1875,6 +1923,15 @@ int64_t Engine::Impl::choose_split(const std::vector<int>& devs) {
         }
         if (!hp.is_moe(il)) continue;
         size_t sg = 0, su = 0, sd = 0;
+        if (hp.arch == Arch::mistral5) {
+            const strata::TensorInfo* u = gm->find("blk." + std::to_string(il) + ".ffn_up_exps.weight", &su);
+            const strata::TensorInfo* d = gm->find("blk." + std::to_string(il) + ".ffn_down_exps.weight", &sd);
+            kc::NativeFmt f;
+            std::string ferr;
+            if (u && d && kc::native_fmt_nongated((int) u->type, (int) d->type, hp.ex(), hp.n_ff_exp, hp.m5_relu2_clamp, f, ferr))
+                blob[(size_t) il] = (f.bytes + 255) & ~(size_t) 255;
+            continue;
+        }
         const strata::TensorInfo* g = gm->find("blk." + std::to_string(il) + ".ffn_gate_exps.weight", &sg);
         const strata::TensorInfo* u = g ? gm->find("blk." + std::to_string(il) + ".ffn_up_exps.weight", &su) : nullptr;
         if (!g) g = gm->find("blk." + std::to_string(il) + ".ffn_gate_up_exps.weight", &sg);
@@ -1885,20 +1942,29 @@ int64_t Engine::Impl::choose_split(const std::vector<int>& devs) {
             blob[(size_t) il] = (f.bytes + 255) & ~(size_t) 255;
     }
     const bool b3_mtp_cpu = std::getenv("STRATA_B3_MTP_CPU") && std::getenv("STRATA_B3_MTP_CPU")[0] == '1';
-    if (mtp_on && (hp.arch == Arch::glm5 || (hp.arch == Arch::bailingmoe3 && !b3_mtp_cpu))) {   // the drafter's region and its buffers ride on the last GPU
+    const bool m5_mtp_cpu = std::getenv("STRATA_M5_MTP_CPU") && std::getenv("STRATA_M5_MTP_CPU")[0] == '1';
+    if (mtp_on && (hp.arch == Arch::glm5 || (hp.arch == Arch::bailingmoe3 && !b3_mtp_cpu) ||
+                   (hp.arch == Arch::mistral5 && hp.is_moe(NL) && !m5_mtp_cpu))) {   // the drafter's region and its buffers ride on the last GPU
         size_t sg = 0, su = 0, sd = 0;
-        const strata::TensorInfo* g = gm->find("blk." + std::to_string(NL) + ".ffn_gate_exps.weight", &sg);
-        const strata::TensorInfo* u = g ? gm->find("blk." + std::to_string(NL) + ".ffn_up_exps.weight", &su) : nullptr;
-        const strata::TensorInfo* d = gm->find("blk." + std::to_string(NL) + ".ffn_down_exps.weight", &sd);
         kc::NativeFmt f;
         std::string ferr;
-        int dq_gu = -1, dq_d = -1;
-        const bool b3_dq = hp.arch == Arch::bailingmoe3 && parse_draft_exps_qtype(dq_gu, dq_d, ferr);
-        const int g_t = b3_dq ? dq_gu : (g ? (int) g->type : -1);
-        const int u_t = b3_dq ? dq_gu : (u ? (int) u->type : g_t);
-        const int d_t = b3_dq ? dq_d : (d ? (int) d->type : -1);
-        if (g && d && kc::native_fmt(g_t, u_t, d_t, hp.n_embd, hp.n_ff_exp, f, ferr))
-            head += (uint64_t) NE * ((f.bytes + 255) & ~(size_t) 255);
+        if (hp.arch == Arch::mistral5) {
+            const strata::TensorInfo* u = gm->find("blk." + std::to_string(NL) + ".ffn_up_exps.weight", &su);
+            const strata::TensorInfo* d = gm->find("blk." + std::to_string(NL) + ".ffn_down_exps.weight", &sd);
+            if (u && d && kc::native_fmt_nongated((int) u->type, (int) d->type, hp.ex(), hp.n_ff_exp, hp.m5_relu2_clamp, f, ferr))
+                head += (uint64_t) NE * ((f.bytes + 255) & ~(size_t) 255);
+        } else {
+            const strata::TensorInfo* g = gm->find("blk." + std::to_string(NL) + ".ffn_gate_exps.weight", &sg);
+            const strata::TensorInfo* u = g ? gm->find("blk." + std::to_string(NL) + ".ffn_up_exps.weight", &su) : nullptr;
+            const strata::TensorInfo* d = gm->find("blk." + std::to_string(NL) + ".ffn_down_exps.weight", &sd);
+            int dq_gu = -1, dq_d = -1;
+            const bool b3_dq = hp.arch == Arch::bailingmoe3 && parse_draft_exps_qtype(dq_gu, dq_d, ferr);
+            const int g_t = b3_dq ? dq_gu : (g ? (int) g->type : -1);
+            const int u_t = b3_dq ? dq_gu : (u ? (int) u->type : g_t);
+            const int d_t = b3_dq ? dq_d : (d ? (int) d->type : -1);
+            if (g && d && kc::native_fmt(g_t, u_t, d_t, hp.n_embd, hp.n_ff_exp, f, ferr))
+                head += (uint64_t) NE * ((f.bytes + 255) & ~(size_t) 255);
+        }
         head += (uint64_t) kTmax * hp.n_vocab * 4 * 2;   // the drafter's logits beside the head's
     }
     head += (uint64_t) kTmax * hp.n_vocab * 4;   // the head's logits
@@ -1906,10 +1972,10 @@ int64_t Engine::Impl::choose_split(const std::vector<int>& devs) {
     head += dfly_vram;                            // moex: Hy4-flash's DFly2 drafter, the same
     head += ik_dsp_vram;                          // Inkling 2 DSpark drafter on the last GPU
     uint64_t head0 = 0;
-    if (hp.arch == Arch::bailingmoe3 && devs.size() == 2 && !dfl && hp.n_vocab >= 1024) {
+    if ((hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5) && devs.size() == 2 && !dfl && hp.n_vocab >= 1024) {
         // Account for opt-in HEAD_SPLIT moving pct% of output.weight from GPU 1 to GPU 0 (match load_dense's exact guards)
         const char* hs = ssd_policy::ssd_env("HEAD_SPLIT");
-        const int64_t pct = hs && *hs ? std::clamp<int64_t>(std::atoll(hs), 0, 90) : 0;
+        const int64_t pct = hs && *hs ? std::clamp<int64_t>(std::atoll(hs), 0, 90) : (hp.arch == Arch::bailingmoe3 ? 0 : 45);
         if (pct > 0) {
             if (const strata::TensorInfo* out_ti = gm->find("output.weight");
                 out_ti && out_ti->shape.size() == 2 && (int64_t) out_ti->shape[0] == hp.n_embd &&
@@ -2034,7 +2100,9 @@ bool Engine::load(const std::string& gguf, const EngineOptions& o, std::string& 
         return m.fail(err, "hy_v4_flash: its MTP block does not draft yet - its DFly2 drafter does (--draft-dfly FILE with --spec N)");
     {
         const std::string l0 = "blk." + std::to_string(m.hp.n_dense) + ".";
-        const bool has_exps = m.gm->find(l0 + "ffn_gate_exps.weight") != nullptr || m.gm->find(l0 + "ffn_gate_up_exps.weight") != nullptr;
+        const bool has_exps = m.gm->find(l0 + "ffn_gate_exps.weight") != nullptr ||
+                              m.gm->find(l0 + "ffn_gate_up_exps.weight") != nullptr ||
+                              m.gm->find(l0 + "ffn_up_exps.weight") != nullptr;
         const bool ssd_family = m.hp.arch == Arch::inkling2 || m.hp.arch == Arch::bailingmoe3 || m.hp.arch == Arch::ernie;
         if ((m.hp.v41 || (ssd_family && m.opt.ssd_cache_gib > 0.0 && m.opt.pack.empty())) && m.opt.experts_gguf.empty() && has_exps)
             m.opt.experts_gguf = gguf;
@@ -2074,8 +2142,15 @@ bool Engine::load(const std::string& gguf, const EngineOptions& o, std::string& 
             m.policy = std::make_unique<strata::spec::DraftPolicy>(m.lookup_S);
         }
     }
-    m.n_load = m.hp.n_layer + (m.mtp_on && !m.dfl && !m.dfy && !m.ik_dsp ? ((m.hp.arch == Arch::glm5 || m.hp.arch == Arch::bailingmoe3) ? 1 : m.hp.n_layer_all - m.hp.n_layer) : 0);
-    m.n_xl = (m.hp.arch == Arch::glm5 || m.hp.arch == Arch::bailingmoe3) ? m.n_load : m.hp.n_layer;
+    m.n_load = m.hp.n_layer + (m.mtp_on && !m.dfl && !m.dfy && !m.ik_dsp
+                                   ? ((m.hp.arch == Arch::glm5 || m.hp.arch == Arch::bailingmoe3 || m.hp.arch == Arch::mistral5)
+                                          ? 1
+                                          : m.hp.n_layer_all - m.hp.n_layer)
+                                   : 0);
+    m.n_xl = (m.hp.arch == Arch::glm5 || m.hp.arch == Arch::bailingmoe3 ||
+              (m.hp.arch == Arch::mistral5 && m.n_load > m.hp.n_layer && m.hp.is_moe(m.hp.n_layer)))
+                 ? m.n_load
+                 : m.hp.n_layer;
     {
         std::vector<int> devs = o.devices;
         if (devs.empty()) {
@@ -2142,7 +2217,8 @@ bool Engine::load(const std::string& gguf, const EngineOptions& o, std::string& 
         fprintf(stderr, "strata-x: %s, %lld layers (+%lld NextN), n_embd %lld, %lld experts top-%lld, ctx %lld\n",
                 m.hp.arch == Arch::mimo2 ? "mimo2" : m.hp.v41 ? "deepseek41" : m.hp.arch == Arch::dsv4 ? "deepseek4"
                 : m.hp.arch == Arch::hy4 ? "hy_v4_flash" : m.hp.arch == Arch::ernie ? "ernie55"
-                : m.hp.arch == Arch::inkling2 ? "inkling2" : m.hp.arch == Arch::bailingmoe3 ? "bailingmoe3" : "glm5next",
+                : m.hp.arch == Arch::inkling2 ? "inkling2" : m.hp.arch == Arch::bailingmoe3 ? "bailingmoe3"
+                : m.hp.arch == Arch::mistral5 ? "mistral5" : "glm5next",
                 (long long) m.hp.n_layer,
                 (long long) (m.hp.n_layer_all - m.hp.n_layer),
                 (long long) m.hp.n_embd,
@@ -2170,7 +2246,7 @@ bool Engine::load(const std::string& gguf, const EngineOptions& o, std::string& 
         }
     }
     if (const char* e = std::getenv("STRATA_X_MTP_CHAIN_H")) m.mtp_chain_res = std::strcmp(e, "norm") != 0;
-    else m.mtp_chain_res = (m.hp.arch != Arch::bailingmoe3);
+    else m.mtp_chain_res = (m.hp.arch != Arch::bailingmoe3 && m.hp.arch != Arch::mistral5);
     if (o.warmup) m.warm_decode();
     m.eg_preload_start();   // moex (DSV41_PLAN §18): the engram's scale tables into the page cache, behind the load (opt-in)
     return true;
@@ -2186,6 +2262,21 @@ void Engine::reset() {
     for (int64_t il = 0; il < m.n_load; ++il) {
         Layer& l = m.L[(size_t) il];
         cudaSetDevice(m.stage_of(il).dev);
+        if (m.hp.arch == Arch::mistral5) {
+            if (l.conv) cudaMemset(l.conv, 0, (size_t) m.hp.gdp_conv_dim() * (size_t) (m.hp.d_conv - 1) * sizeof(float));
+            if (l.S) cudaMemset(l.S, 0, (size_t) m.hp.gdp_heads * (size_t) m.hp.gdp_dv * (size_t) m.hp.gdp_dk * sizeof(float));
+            const bool m5_grown = m.kv_grow && il < (int64_t) m.kv_vmm.size() && m.kv_vmm[(size_t) il].va;
+            if (l.m5_k_u8) cudaMemset(l.m5_k_u8, 0, m5_grown ? m.kv_vmm[(size_t) il].mapped : (size_t) l.kv_rows * (size_t) m.hp.hd_k);
+            if (l.m5_v_u8) cudaMemset(l.m5_v_u8, 0, m5_grown ? m.pool_vmm[(size_t) il].mapped : (size_t) l.kv_rows * (size_t) m.hp.hd_v);
+            if (l.k_cache) cudaMemset(l.k_cache, 0, m5_grown ? m.kv_vmm[(size_t) il].mapped : (size_t) l.kv_rows * (size_t) m.hp.hd_k * 2);
+            if (l.v_cache) cudaMemset(l.v_cache, 0, m5_grown ? m.pool_vmm[(size_t) il].mapped : (size_t) l.kv_rows * (size_t) m.hp.hd_v * 2);
+            if (l.m5_ik_u8) cudaMemset(l.m5_ik_u8, 0, m5_grown ? m.m5_vmm[0][(size_t) il].mapped : (size_t) l.kv_rows * (size_t) m.hp.idx_dim);
+            if (l.lcache) cudaMemset(l.lcache, 0, m5_grown ? m.m5_vmm[0][(size_t) il].mapped : (size_t) l.kv_rows * (size_t) m.hp.idx_dim * 2);
+            if (l.m5_k_sc) cudaMemset(l.m5_k_sc, 0, m5_grown ? m.m5_vmm[1][(size_t) il].mapped : (size_t) l.kv_rows * (size_t) (m.hp.hd_k / 128) * 4);
+            if (l.m5_v_sc) cudaMemset(l.m5_v_sc, 0, m5_grown ? m.m5_vmm[2][(size_t) il].mapped : (size_t) l.kv_rows * (size_t) (m.hp.hd_v / 128) * 4);
+            if (l.m5_ik_sc) cudaMemset(l.m5_ik_sc, 0, m5_grown ? m.m5_vmm[3][(size_t) il].mapped : (size_t) l.kv_rows * 4);
+            continue;
+        }
         if (l.conv) cudaMemset(l.conv, 0, (size_t) 3 * din * (m.hp.d_conv - 1) * sizeof(float));
         if (l.S) cudaMemset(l.S, 0, (size_t) m.hp.hd_kda * din * sizeof(float));
         // Hy4-flash: its rows are 576 wide and a sliding-window layer's a ring of kv_rows (n_ctx x kv_lora ran past the ring's
@@ -2385,6 +2476,12 @@ void Engine::Impl::rollback_to(int n_keep) {
     if (m.hp.arch == Arch::inkling2) {
         if (n_keep >= m.last_T || (m.snap_T <= 1 && m.lookup_S == 0)) return;
         m.inkling2_rollback(n_keep);
+        m.last_T = n_keep;
+        return;
+    }
+    if (m.hp.arch == Arch::mistral5) {
+        if (n_keep >= m.last_T || std::max(m.snap_T, m.lookup_S) <= 1) return;
+        m.mistral5_rollback(n_keep);
         m.last_T = n_keep;
         return;
     }

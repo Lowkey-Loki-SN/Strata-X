@@ -436,7 +436,9 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
         const float eff_cum = (drive_slow && slow_cum > 0.0f) ? std::max(cum_min, slow_cum) : cum_min;
         const bool eff_cut = dsp && dsp->has_conf && (eff_conf > 0.0f || eff_cum > 0.0f);
         if (use_mtp && have_draft) {
-            int cap = std::max(0, std::min({spec - 1, room - 1, hp.arch == Arch::glm5 || hp.arch == Arch::bailingmoe3 || dmtp ? kTmax : lg.mtp_heads()}));
+            int cap = std::max(0, std::min({spec - 1, room - 1,
+                                            hp.arch == Arch::glm5 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5 || dmtp
+                                                ? kTmax : lg.mtp_heads()}));
             if (dfy) cap = std::min(cap, lg.dfy_n);
             if (dsp) cap = std::min(cap, lg.dsp_n);
             if (dfl || ik_dsp) cap = std::min(cap, lg.df_n);
@@ -532,7 +534,7 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
         const double ssd0 = (spec_opt || miss_budget) ? ssd_st.ms_ssd_wait : 0.0;
         const int64_t ssd_reads0 = miss_budget ? ssd_st.cpu_ssd : 0;
         const auto tv = clk::now();
-        const bool keep_win = T > 1 && (hp.arch == Arch::glm5 || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3);
+        const bool keep_win = T > 1 && (hp.arch == Arch::glm5 || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5);
         const bool try_pipe = spec_pipe_env && spec_pipe_eligible(T, pos, keep_win) &&
                               spec_pipe_prepare(*stages[0], *stages[1], keep_win, err);
         const bool want_filter_tier = spec_filter && T > 1;
@@ -746,7 +748,7 @@ void Engine::Impl::warm_decode() {
     };
     go(1, false);
     // the verify windows the loop runs: with snapshots on GLM-5.3 / Inkling 2 / BailingMoE3 (run_window's keep), without on MiMo and DeepSeek-V4
-    const bool keep_w = hp.arch == Arch::glm5 || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3;
+    const bool keep_w = hp.arch == Arch::glm5 || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5;
     if (mtp_on && (dsp || dfl || dfy || ik_dsp)) {   // DSpark, DFlash, DFly2: the trunk's verify windows (+ T=7,8 for lookup chain)
         const int max_warm_T = (dsp && lookup_S > 0) ? kTmax : snap_T;
         for (int T = 2; T <= max_warm_T; ++T) go(T, keep_w);

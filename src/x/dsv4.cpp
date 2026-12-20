@@ -443,6 +443,11 @@ void Stage::route(int il, int T, const int32_t* tok_d, const float* pen) {
                             ids, wts, T, s, pen);
         return;
     }
+    if (hp.arch == Arch::mistral5) {
+        m5_route(router, l.probs_b ? l.probs_b.f() : nullptr, pen, ids, wts, E, k, T,
+                 hp.ew_scale, hp.m5_bias_on_logits, s);
+        return;
+    }
     if (hp.arch != Arch::dsv4) {
         moe_route_w(router, l.probs_b ? l.probs_b.f() : nullptr, E, k, hp.ew_norm, hp.ew_scale, ids, wts, T, s);
         return;
@@ -511,6 +516,16 @@ bool Stage::route_publish(int il, int T, const int32_t* tok_d, const float* pen,
                                          (int) hp.n_exp_group, (int) hp.n_exp_group_used, hp.ew_norm, hp.ew_scale,
                                          ids, wts, T, s, pen, cur, (int) hp.n_embd, dd_ids, dd_x, dd_seq, d_pub_cnt,
                                          strong_pub ? dd_strong : nullptr, strong_pub ? m.route_margin : 0.0f);
+    }
+    if (hp.arch == Arch::mistral5) {
+        const Layer& l = L[(size_t) il];
+        const bool lat = (bool) l.r_down;
+        const int nx = lat ? (int) hp.ex() : (int) hp.n_embd;
+        m5_route_publish(router, l.probs_b ? l.probs_b.f() : nullptr, pen, ids, wts,
+                         (int) hp.E_of(il), (int) hp.k_of(il), T, hp.ew_scale, hp.m5_bias_on_logits,
+                         skip_x ? nullptr : (lat ? hxl : cur), skip_x ? 0 : T * nx,
+                         dd_ids, skip_x ? nullptr : dd_x, dd_seq, d_pub_cnt, s);
+        return true;
     }
     if (!on || hp.arch != Arch::dsv4 || !hp.v41 || image_batch || img_mix || T > 16) return false;
     const Layer& l = L[(size_t) il];

@@ -25,7 +25,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <sys/stat.h>
 #include <map>
 #include <thread>
 
@@ -89,11 +91,31 @@ bool Engine::Impl::load_experts(std::string& err) {
         Layer& l = L[(size_t) il];
         auto n = [&](const char* sfx) { return "blk." + std::to_string(il) + "." + sfx; };
         size_t sg = 0, su = 0, sd = 0;
-        const strata::TensorInfo* gu = gm->find(n("ffn_gate_up_exps.weight"), &sg);
-        const strata::TensorInfo* g = gu ? nullptr : gm->find(n("ffn_gate_exps.weight"), &sg);
+        const strata::TensorInfo* gu = hp.arch == Arch::mistral5 ? nullptr : gm->find(n("ffn_gate_up_exps.weight"), &sg);
+        const strata::TensorInfo* g = (gu || hp.arch == Arch::mistral5) ? nullptr : gm->find(n("ffn_gate_exps.weight"), &sg);
         const strata::TensorInfo* u = gu ? nullptr : gm->find(n("ffn_up_exps.weight"), &su);
         const strata::TensorInfo* d = gm->find(n("ffn_down_exps.weight"), &sd);
-        if (gu) {
+        if (hp.arch == Arch::mistral5) {
+            if (!u || !d) return fail(err, n("ffn_{up,down}_exps.weight missing"));
+            if ((int64_t) u->shape[0] != hp.ex() || (int64_t) u->shape[1] != hp.n_ff_exp ||
+                (int64_t) u->shape[2] != hp.n_expert || (int64_t) d->shape[0] != hp.n_ff_exp ||
+                (int64_t) d->shape[1] != hp.ex() || (int64_t) d->shape[2] != hp.n_expert)
+                return fail(err, n("mistral5 non-gated expert shapes"));
+            if (!kc::native_fmt_nongated((int) u->type, (int) d->type, hp.ex(), hp.n_ff_exp, hp.m5_relu2_clamp, l.fmt, err))
+                return false;
+            l.eg = gm->shard(su).tensor_data(*u);
+            l.eu = l.eg;
+            l.ed = gm->shard(sd).tensor_data(*d);
+            l.sg = l.fmt.gu_row * (size_t) hp.n_ff_exp;
+            l.su = 0;
+            l.sd = l.fmt.d_row * (size_t) hp.ex();
+            l.rec_fused = false;
+            l.blob_contiguous = false;
+            l.f_shard[0] = l.f_shard[1] = su;
+            l.f_shard[2] = sd;
+            l.f_off[0] = l.f_off[1] = gm->shard(su).data_start() + u->offset;
+            l.f_off[2] = gm->shard(sd).data_start() + d->offset;
+        } else if (gu) {
             if (!d) return fail(err, n("ffn_down_exps.weight missing"));
             if ((int64_t) gu->shape[0] != hp.ex() || (int64_t) gu->shape[1] != 2 * hp.n_ff_exp ||
                 (int64_t) gu->shape[2] != hp.n_expert || (int64_t) d->shape[0] != hp.n_ff_exp ||
@@ -140,12 +162,14 @@ bool Engine::Impl::load_experts(std::string& err) {
             l.f_off[2] = gm->shard(sd).data_start() + d->offset;
         }
         blob_max = std::max(blob_max, l.fmt.bytes);
-        if (il < hp.n_layer || hp.arch == Arch::glm5) {
+        if (il < hp.n_layer || hp.arch == Arch::glm5 || hp.arch == Arch::mistral5) {
             if (mmq::built() && mmq::supported(l.fmt.gu_type) && mmq::supported(l.fmt.up_type()) && mmq::supported(l.fmt.d_type)) {
-                const size_t gu_need = l.fmt.mixed_gu()
-                                           ? mmq::matrix_bytes(l.fmt.gu_type, hp.n_ff_exp, hp.ex()) +
-                                                 mmq::matrix_bytes(l.fmt.up_type(), hp.n_ff_exp, hp.ex()) + 4096 + 256
-                                           : mmq::matrix_bytes(l.fmt.gu_type, 2 * hp.n_ff_exp, hp.ex());
+                const size_t gu_need = l.fmt.non_gated
+                                           ? mmq::matrix_bytes(l.fmt.gu_type, hp.n_ff_exp, hp.ex())
+                                           : l.fmt.mixed_gu()
+                                                 ? mmq::matrix_bytes(l.fmt.gu_type, hp.n_ff_exp, hp.ex()) +
+                                                       mmq::matrix_bytes(l.fmt.up_type(), hp.n_ff_exp, hp.ex()) + 4096 + 256
+                                                 : mmq::matrix_bytes(l.fmt.gu_type, 2 * hp.n_ff_exp, hp.ex());
                 gub_max = std::max(gub_max, gu_need);
                 db_max = std::max(db_max, mmq::matrix_bytes(l.fmt.d_type, hp.ex(), hp.n_ff_exp));
             } else {
@@ -189,8 +213,10 @@ bool Engine::Impl::save_profile(const std::string& path, std::string& err) const
     auto prk = [&](int64_t key) -> int64_t {
         return key < (int64_t) prior_rank.size() && prior_rank[(size_t) key] >= 0 ? (int64_t) prior_rank[(size_t) key] : INT64_MAX;
     };
-    std::vector<int64_t> keys((size_t) (k1 - k0));
-    for (int64_t key = k0; key < k1; ++key) keys[(size_t) (key - k0)] = key;
+    std::vector<int64_t> keys;
+    keys.reserve((size_t) (k1 - k0));
+    for (int64_t key = k0; key < k1; ++key)
+        if (hp.is_moe(key / NE)) keys.push_back(key);
     // moex (STRATA_DSV41_STRONG_LEARN): outside VRAM, the experts the prompts needed most first (Impl::strong_on); with the
     // learner off, a loaded profile's scores are written back unchanged (the frequency order as before), so a run without it
     // does not erase them
@@ -374,6 +400,7 @@ bool Engine::Impl::init_cache(std::string& err) {
     ram_cap.assign((size_t) NK, 0);
     khash.assign((size_t) NK * 3, 0);
     khash_ok.assign((size_t) NK, 0);
+    khash_cache_open();   // (moex: STRATA_DSV41_KHASH_CACHE - earlier runs' hashes, used at first fills only)
     xpool.clear();
     // THE SLOT SIZE: uniform slots (Strata's), sized to hold the most experts per byte of VRAM.  Strata's packs have one blob
     // size; a GGUF mixes them (unsloth's UD-IQ2_XXS: 7.2 MiB in 39 layers, 8.4-9.4 MiB in three): slots of the largest blob
@@ -383,6 +410,7 @@ bool Engine::Impl::init_cache(std::string& err) {
         std::map<size_t, int64_t> by_size;   // blob size -> trunk experts of that size (GPU-supported formats)
         int64_t all = 0;
         for (int64_t il = hp.n_dense; il < hp.n_layer; ++il) {
+            if (!hp.is_moe(il)) continue;
             const kc::NativeFmt& f = L[(size_t) il].fmt;
             if (!kn::native_mmvq_supported(f.gu_type) || !kn::native_mmvq_supported(f.up_type()) ||
                 !kn::native_mmvq_supported(f.d_type)) continue;   // CPU only
@@ -416,7 +444,10 @@ bool Engine::Impl::init_cache(std::string& err) {
     nx_requanted = false;
     if (mtp_on && hp.arch == Arch::mimo2) last_stage().mtp_resident = true;   // its MTP blocks have dense FFNs: nothing to place
     const bool b3_mtp_cpu = std::getenv("STRATA_B3_MTP_CPU") && std::getenv("STRATA_B3_MTP_CPU")[0] == '1';
-    if (mtp_on && (hp.arch == Arch::glm5 || (hp.arch == Arch::bailingmoe3 && !b3_mtp_cpu)) && opt.expert_slots != 0) {
+    const bool m5_mtp_cpu = std::getenv("STRATA_M5_MTP_CPU") && std::getenv("STRATA_M5_MTP_CPU")[0] == '1';
+    if (mtp_on && hp.arch == Arch::mistral5 && !hp.is_moe(hp.n_layer)) last_stage().mtp_resident = true;
+    if (mtp_on && (hp.arch == Arch::glm5 || (hp.arch == Arch::bailingmoe3 && !b3_mtp_cpu) ||
+                   (hp.arch == Arch::mistral5 && hp.is_moe(hp.n_layer) && !m5_mtp_cpu)) && opt.expert_slots != 0) {
         Stage& lg = last_stage();
         Layer& nl = L[(size_t) hp.n_layer];
         kc::NativeFmt f = nl.fmt;
@@ -434,8 +465,9 @@ bool Engine::Impl::init_cache(std::string& err) {
         } else if (!dq_err.empty()) {
             return fail(err, dq_err);
         }
-        const bool grouped = kn::native_mmvq_grouped_supported(f.gu_type, (int) hp.n_embd) &&
-                             kn::native_mmvq_grouped_supported(f.up_type(), (int) hp.n_embd) &&
+        const int nx_in = (int) hp.ex();
+        const bool grouped = kn::native_mmvq_grouped_supported(f.gu_type, nx_in) &&
+                             kn::native_mmvq_grouped_supported(f.up_type(), nx_in) &&
                              kn::native_mmvq_grouped_supported(f.d_type, (int) hp.n_ff_exp);
         cudaSetDevice(lg.dev);
         nx_bytes = (f.bytes + 255) & ~(size_t) 255;
@@ -578,6 +610,7 @@ bool Engine::Impl::init_cache(std::string& err) {
         // slot size even when wider than the uniform-slot density optimum. Keep DSV4.1's measured slot_bytes cap intact.
         if (!hp.v41) {
             for (int64_t il = hp.n_dense; il < hp.n_layer; ++il) {
+                if (!hp.is_moe(il)) continue;
                 const kc::NativeFmt& f = L[(size_t) il].fmt;
                 if (kn::native_mmvq_supported(f.gu_type) && kn::native_mmvq_supported(f.up_type()) &&
                     kn::native_mmvq_supported(f.d_type))
@@ -594,7 +627,7 @@ bool Engine::Impl::init_cache(std::string& err) {
                     long long il, e2;
                     double c;
                     if (line[0] == '#' || sscanf(line, "%lld %lld %lf", &il, &e2, &c) != 3) continue;
-                    if (il < hp.n_dense || il >= slot_xl || e2 < 0 || e2 >= NE) continue;
+                    if (il < hp.n_dense || il >= slot_xl || !hp.is_moe(il) || e2 < 0 || e2 >= NE) continue;
                     const int64_t key = il * NE + e2;
                     if (!seen[(size_t) key]) {
                         seen[(size_t) key] = 1;
@@ -605,7 +638,7 @@ bool Engine::Impl::init_cache(std::string& err) {
             }
         for (int64_t e2 = 0; e2 < NE; ++e2)
             for (int64_t il = hp.n_dense; il < slot_xl; ++il)
-                if (!seen[(size_t) (il * NE + e2)]) order.push_back(il * NE + e2);
+                if (hp.is_moe(il) && !seen[(size_t) (il * NE + e2)]) order.push_back(il * NE + e2);
         for (auto& gp : stages) {
             Stage& g = *gp;
             cudaSetDevice(g.dev);
@@ -641,11 +674,17 @@ bool Engine::Impl::init_cache(std::string& err) {
                     !vmm_map_to(slot_vmm[(size_t) g.di], tot_slot_b, err))
                     return fail(err, "the expert slots on GPU " + std::to_string(g.dev) + ": " + err);
                 g.slots = reinterpret_cast<uint8_t*>(slot_vmm[(size_t) g.di].va);
+                g.slots_is_vmm = true;
                 uint64_t later = 0;
-                for (int64_t il = 0; il < n_load && il < (int64_t) kv_vmm.size(); ++il)
+                for (int64_t il = 0; il < n_load && il < (int64_t) kv_vmm.size(); ++il) {
                     if (kv_vmm[(size_t) il].va && kv_vmm[(size_t) il].dev == g.dev)
                         later += (kv_vmm[(size_t) il].reserved - kv_vmm[(size_t) il].mapped) +
                                  (pool_vmm[(size_t) il].va ? (pool_vmm[(size_t) il].reserved - pool_vmm[(size_t) il].mapped) : 0);
+                    if (hp.arch == Arch::mistral5)
+                        for (int k = 0; k < 4; ++k)
+                            if (il < (int64_t) m5_vmm[k].size() && m5_vmm[k][(size_t) il].va && m5_vmm[k][(size_t) il].dev == g.dev)
+                                later += m5_vmm[k][(size_t) il].reserved - m5_vmm[k][(size_t) il].mapped;
+                }
                 if (g.last && ik_dsp)
                     for (size_t j = 0; j < ik_dsp->gl_k_vmm.size(); ++j)
                         if (ik_dsp->gl_k_vmm[j].va && ik_dsp->gl_k_vmm[j].dev == g.dev)
@@ -679,7 +718,7 @@ bool Engine::Impl::init_cache(std::string& err) {
             int64_t fit = free_b > (size_t) reserve ? (int64_t) ((free_b - (size_t) reserve) / slot_bytes) : 0;
             int64_t mine = 0;
             for (int64_t il = hp.n_dense; il < hp.n_layer; ++il)
-                if (ldev[(size_t) il] == g.di && L[(size_t) il].fmt.bytes <= slot_bytes) mine += NE;
+                if (hp.is_moe(il) && ldev[(size_t) il] == g.di && L[(size_t) il].fmt.bytes <= slot_bytes) mine += NE;
             int64_t want = std::min(fit, mine);
             if (opt.expert_slots > 0) want = std::min(want, std::max<int64_t>(0, opt.expert_slots - total));
             want = std::min(want, stage_cap((size_t) g.di));
@@ -694,11 +733,17 @@ bool Engine::Impl::init_cache(std::string& err) {
                     !vmm_map_to(slot_vmm[g.di], (size_t) want * slot_bytes, err))
                     return fail(err, "the expert slots on GPU " + std::to_string(g.dev) + ": " + err);
                 g.slots = reinterpret_cast<uint8_t*>(slot_vmm[g.di].va);
+                g.slots_is_vmm = true;
                 uint64_t later = 0;   // this stage's caches still to be mapped, at the whole context
-                for (int64_t il = 0; il < n_load && il < (int64_t) kv_vmm.size(); ++il)
+                for (int64_t il = 0; il < n_load && il < (int64_t) kv_vmm.size(); ++il) {
                     if (kv_vmm[(size_t) il].va && kv_vmm[(size_t) il].dev == g.dev)
                         later += (kv_vmm[(size_t) il].reserved - kv_vmm[(size_t) il].mapped) +
                                  (pool_vmm[(size_t) il].va ? (pool_vmm[(size_t) il].reserved - pool_vmm[(size_t) il].mapped) : 0);
+                    if (hp.arch == Arch::mistral5)
+                        for (int k = 0; k < 4; ++k)
+                            if (il < (int64_t) m5_vmm[k].size() && m5_vmm[k][(size_t) il].va && m5_vmm[k][(size_t) il].dev == g.dev)
+                                later += m5_vmm[k][(size_t) il].reserved - m5_vmm[k][(size_t) il].mapped;
+                }
                 if (g.last && ik_dsp)
                     for (size_t j = 0; j < ik_dsp->gl_k_vmm.size(); ++j)
                         if (ik_dsp->gl_k_vmm[j].va && ik_dsp->gl_k_vmm[j].dev == g.dev)
@@ -762,7 +807,7 @@ bool Engine::Impl::init_cache(std::string& err) {
                 if (line[0] == '#') continue;
                 const int nf = sscanf(line, "%lld %lld %lf %lf", &il, &e, &c, &sc);
                 if (nf < 3) continue;
-                if (il < hp.n_dense || il >= n_xl || e < 0 || e >= NE) continue;
+                if (il < hp.n_dense || il >= n_xl || !hp.is_moe(il) || e < 0 || e >= NE) continue;
                 const int64_t key = il * NE + e;
                 if (!ranked[(size_t) key]) {
                     ranked[(size_t) key] = 1;
@@ -798,7 +843,7 @@ bool Engine::Impl::init_cache(std::string& err) {
             fprintf(stderr, "strata-x: the strong-need learner: no expert profile - it starts from this run's own counts\n");
         }
         for (int64_t key = hp.n_dense * NE; key < NKX; ++key)
-            if (!ranked[(size_t) key]) rank.push_back(key);   // the rest in layer order
+            if (hp.is_moe(key / NE) && !ranked[(size_t) key]) rank.push_back(key);   // the rest in layer order
         // NO PROFILE (or a short one): the slots left are spread over the layers, expert 0 of every layer, then expert 1, ... -
         // nothing is known about the routing, but every slot holds an expert, so the RAM copy (the complement) is no bigger
         // than with a profile and fits as well; the adaptive tier then trades them for this run's hot ones (exchanges)
@@ -806,6 +851,7 @@ bool Engine::Impl::init_cache(std::string& err) {
         for (int64_t e = 0; any && n_slots > 0; ++e) {
             any = false;
             for (int64_t il = hp.n_dense; il < n_xl && e < NE; ++il) {
+                if (!hp.is_moe(il)) continue;
                 const int64_t key = il * NE + e;
                 const int di = ldev[(size_t) il];
                 Stage& g = *stages[(size_t) di];
@@ -827,7 +873,7 @@ bool Engine::Impl::init_cache(std::string& err) {
     const uint64_t xbytes = opt.experts_in_ram == 0 ? 0 : (uint64_t) std::max(0, opt.exchange_blobs) * xblob;
     uint64_t comp = 0;
     for (int64_t key = hp.n_dense * NE; key < NKX; ++key)
-        if (plan_slot[(size_t) key] < 0) comp += L[(size_t) (key / NE)].fmt.bytes;
+        if (hp.is_moe(key / NE) && plan_slot[(size_t) key] < 0) comp += L[(size_t) (key / NE)].fmt.bytes;
     const uint64_t avail_now = meminfo_kb("MemAvailable") * 1024ull,   // (moex §73: less the cache's bytes still being faulted in)
                    pend = rio ? rio->pin_pending.load(std::memory_order_acquire) : 0, avail = avail_now > pend ? avail_now - pend : 0;
     const double head_gib = opt.experts_in_ram == 1 ? std::min(opt.resident_headroom_gib, 4.0) : opt.resident_headroom_gib;
@@ -841,7 +887,7 @@ bool Engine::Impl::init_cache(std::string& err) {
     if (budget > 0 && comp + xbytes <= budget) {
         whole = true;   // (moex, PORT_AUDIT_ALL §6: the plan holds every expert outside VRAM)
         for (int64_t key = hp.n_dense * NE; key < NKX; ++key)
-            if (plan_slot[(size_t) key] < 0) in_ram[(size_t) key] = 1;
+            if (hp.is_moe(key / NE) && plan_slot[(size_t) key] < 0) in_ram[(size_t) key] = 1;
         want_ram = comp;
         // the lend region: from each stage's top slot down, alternating the stages, while it fits
         std::vector<int64_t> at(stages.size());
@@ -892,6 +938,7 @@ bool Engine::Impl::init_cache(std::string& err) {
     uint64_t off = 0;
     for (int64_t il = hp.n_dense; il < n_xl; ++il) {
         bounds.push_back(off);
+        if (!hp.is_moe(il)) continue;
         for (int64_t e = 0; e < NE; ++e)
             if (in_ram[(size_t) (il * NE + e)]) {
                 ram_off[(size_t) (il * NE + e)] = (int64_t) off;
@@ -975,6 +1022,7 @@ bool Engine::Impl::init_cache(std::string& err) {
                 return true;
             };
             for (int64_t il; !bad && my_turn() && (il = next_l.fetch_add(1)) < n_xl;) {
+                if (!hp.is_moe(il)) continue;
                 if (nx_requanted && il == hp.n_layer) continue;   // already loaded/requantized directly into nx_base
                 const Layer& l = L[(size_t) il];
                 const int di = ldev[(size_t) il];
@@ -990,16 +1038,17 @@ bool Engine::Impl::init_cache(std::string& err) {
                     cudaStreamCreateWithFlags(&cst[di], cudaStreamNonBlocking);
                     for (auto& ev : cev[di]) cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
                 }
-                // Pack record file: 1 role; fused GGUF gate_up/down: 2 roles; separate GGUF gate/up/down: 3 roles.
+                // Pack record file: 1 role; fused GGUF gate_up/down or non-gated w1/w2: 2 roles; separate gate/up/down: 3 roles.
                 const bool rec = l.rec_stride > 0 && !l.rec_gguf;
                 const bool fused = !rec && l.rec_fused;
-                const int n_roles = rec ? 1 : fused ? 2 : 3;
-                const int sh_idx[3] = {0, fused ? 2 : 1, 2};
+                const bool nongated = !rec && !fused && l.fmt.non_gated;
+                const int n_roles = rec ? 1 : (fused || nongated) ? 2 : 3;
+                const int sh_idx[3] = {0, (fused || nongated) ? 2 : 1, 2};
                 const size_t slice[3] = {rec ? (size_t) l.rec_stride : fused ? 2 * l.sg : l.sg,
-                                         fused ? l.sd : l.su, l.sd};
+                                         (fused || nongated) ? l.sd : l.su, l.sd};
                 const size_t clen[3] = {rec ? l.fmt.bytes : fused ? 2 * l.sg : l.sg,
-                                        fused ? l.sd : l.su, l.sd};
-                const size_t part[3] = {0, fused ? l.fmt.down_off : l.fmt.up_off, l.fmt.down_off};
+                                        (fused || nongated) ? l.sd : l.su, l.sd};
+                const size_t part[3] = {0, (fused || nongated) ? l.fmt.down_off : l.fmt.up_off, l.fmt.down_off};
                 for (int r = 0; r < n_roles && !bad; ++r) {
                     const int si = sh_idx[r];
                     const std::string path = rec ? opt.pack + "/" + hp.rec_file[(size_t) il]
@@ -1080,6 +1129,13 @@ bool Engine::Impl::init_cache(std::string& err) {
                                 if (r == 0) {
                                     khash[(size_t) (il * NE + e0 + i) * 3 + 0] = slices_hash_host(xb, l.sg);
                                     khash[(size_t) (il * NE + e0 + i) * 3 + 1] = slices_hash_host(xb + l.fmt.up_off, l.su);
+                                } else {
+                                    khash[(size_t) (il * NE + e0 + i) * 3 + 2] = slices_hash_host(xb, l.sd);
+                                }
+                            } else if (nongated) {
+                                if (r == 0) {
+                                    khash[(size_t) (il * NE + e0 + i) * 3 + 0] = slices_hash_host(xb, l.sg);
+                                    khash[(size_t) (il * NE + e0 + i) * 3 + 1] = 0;
                                 } else {
                                     khash[(size_t) (il * NE + e0 + i) * 3 + 2] = slices_hash_host(xb, l.sd);
                                 }
@@ -1171,7 +1227,7 @@ bool Engine::Impl::init_cache(std::string& err) {
                 nx_count ? " + the drafter's, in their own region" : "", want_ram / 1073741824.0, arena_pinned ? " (pinned)" : " (pageable)");
         uint64_t file_only = 0;
         for (int64_t key = hp.n_dense * NE; key < NKX; ++key)
-            if (plan_slot[(size_t) key] < 0 && ram_off[(size_t) key] < 0) file_only += L[(size_t) (key / NE)].fmt.bytes;
+            if (hp.is_moe(key / NE) && plan_slot[(size_t) key] < 0 && ram_off[(size_t) key] < 0) file_only += L[(size_t) (key / NE)].fmt.bytes;
         // moex (DSV41_BACKLOG #48): say so when there is no RAM copy at all, and where the rest comes from on a pack
         fprintf(stderr, "strata-x: resident RAM mode: the complement %.2f GiB %s, the lend region %lld experts%s, %zu exchange blobs; "
                         "%.2f GiB read from %s when needed\n",
@@ -1188,6 +1244,7 @@ bool Engine::Impl::init_cache(std::string& err) {
     // fault-in and registration joined (before READY: a GPU copies from these slots from now on)
     if (rio) ssd_warm_finish();
     if (rio && rio->pin_thr.joinable()) rio->pin_thr.join();
+    khash_cache_check_load_pass();
     if (rio) elastic_watchdog_start();
     return true;
 }
@@ -1247,6 +1304,7 @@ bool Engine::Impl::verify_slots(const std::vector<std::pair<int32_t, int32_t>>& 
         set_dev(g.dev);
         // on the compute stream, idle between windows: after the fills queued there (fill_slot), and the swaps' copies on the
         // copy stream have landed already (their events completed) - the copies still in flight there are not waited for
+        copy_order_stale(g);
         if (wide_now) slices_hash_parts(vjobs_d + first[di], n, kWideParts, vpart_d + first[di] * kWideParts, g.s);
         else slices_hash(vjobs_d + first[di], n, vout_d + first[di], g.s);
     }
@@ -1274,6 +1332,13 @@ bool Engine::Impl::verify_slots(const std::vector<std::pair<int32_t, int32_t>>& 
         char msg[200];
         snprintf(msg, sizeof msg, "expert slot %d (layer %lld, expert %lld) differs from the file in its %s rows", (int) slot,
                  (long long) (key / NE), (long long) (key % NE), parts.c_str());
+        if ((size_t) key < khash_from_file.size() && khash_from_file[(size_t) key]) {
+            // (moex: its hashes came from STRATA_DSV41_KHASH_CACHE's file - the file goes, and the record is hashed at its next
+            // fill, as on the swap path's check)
+            khash_from_file[(size_t) key] = 0;
+            khash_ok[(size_t) key] = 0;
+            khash_cache_drop("a slot check failed on hashes from it");
+        }
         if (fatal) return fail(err, msg);
         fprintf(stderr, "strata-x: ERROR: %s - the slot leaves the tier, the CPU computes the expert\n", msg);
         if (resident[(size_t) key] == slot) resident[(size_t) key] = -1;
@@ -1298,6 +1363,7 @@ bool Engine::Impl::fill_slot(int32_t slot, int64_t il, int64_t e, std::string& e
     set_dev(g.dev);
     const Src sr = src(il * NE + e);
     if (sr.pinned) {
+        copy_order_stale(g);   // (moex: a copy on the compute stream, after the copy stream's order of this upkeep)
         if (cudaMemcpyAsync(slot_ptr(slot), sr.g, l.fmt.bytes, cudaMemcpyHostToDevice, g.s) != cudaSuccess)
             return fail(err, "slot fill failed");
     } else if (on_ssd(il * NE + e)) {   // DeepSeek-V4.1's SSD tier: the record from the SSD cache when a window read it (a swap's
@@ -1347,7 +1413,10 @@ bool Engine::Impl::fill_slot(int32_t slot, int64_t il, int64_t e, std::string& e
             ++rio->fill_reads;
         }
         if (!khash_ok[(size_t) (il * NE + e)]) {   // its first read: the hashes the slot checks compare with from now on
-            record_hashes(*this, rec, l, &khash[(size_t) (il * NE + e) * 3]);
+            if (!khash_from_cache(il * NE + e)) {   // (moex: STRATA_DSV41_KHASH_CACHE's, when the file has them)
+                record_hashes(*this, rec, l, &khash[(size_t) (il * NE + e) * 3]);
+                ++khash_cache_unsaved;
+            }
             khash_ok[(size_t) (il * NE + e)] = 1;
         }
         const bool copy_ok = cudaMemcpyAsync(slot_ptr(slot), rec, l.fmt.bytes, cudaMemcpyHostToDevice, g.s) == cudaSuccess &&
@@ -1375,6 +1444,14 @@ bool Engine::Impl::fill_slot(int32_t slot, int64_t il, int64_t e, std::string& e
 /// THE ADAPTIVE TIER (Strata's rule, see EngineOptions): between windows, finished copies become resident, empty slots
 /// take this window's misses (a first-use fill, when no profile seeded them), and every `adapt_every` tokens a swap round.
 void Engine::Impl::maintain_cache(int n_tokens) {
+    upkeep_ordered.assign(stages.size(), 0);   // (order_copy_stream: once a stage between windows)
+    // (moex, STRATA_DSV41_KHASH_CACHE: the hashes learned so far, on a thread of its own, every 256 records hashed)
+    if (khash_cache_unsaved >= 256 && !khash_cache_path.empty() && !khash_cache_dropped) khash_cache_save(false);
+    struct PoolFree {   // moex: between windows the CPU pool is idle - issue_incoming may borrow it (BOUNCE_PAR)
+        bool& f;
+        explicit PoolFree(bool& x) : f(x) { f = true; }
+        ~PoolFree() { f = false; }
+    } pool_free{upkeep_pool_free};
     struct PenUpdate {   // the opt-in route bias's table, once this window's fills and swaps are in the tables
         Engine::Impl& m;
         ~PenUpdate() {
@@ -1575,6 +1652,12 @@ static bool slot_check_read(Engine::Impl& m, const Engine::Impl::PendingSwap& ps
     fprintf(stderr, "strata-x: ERROR: expert slot %d (layer %lld, expert %lld) differs from the file in its %s rows - the slot "
                     "stays out of the tier, the CPU computes the expert\n", (int) ps.slot, (long long) (ps.key / NE),
             (long long) (ps.key % NE), parts.c_str());
+    if ((size_t) ps.key < m.khash_from_file.size() && m.khash_from_file[(size_t) ps.key]) {
+        // (moex: its hashes came from STRATA_DSV41_KHASH_CACHE's file - the file goes, and the record is hashed at its next fill)
+        m.khash_from_file[(size_t) ps.key] = 0;
+        m.khash_ok[(size_t) ps.key] = 0;
+        m.khash_cache_drop("a slot check failed on hashes from it");
+    }
     return false;
 }
 
@@ -1637,6 +1720,225 @@ void Engine::Impl::khash_stop() {
     khash_q.clear();
 }
 
+// ---- moex (STRATA_DSV41_KHASH_CACHE): earlier runs' record hashes
+namespace {
+struct KhashFileHead {
+    char magic[8];
+    uint64_t id, nk, count, sum;   ///< sum: FNV-1a over the entries
+};
+struct KhashFileEnt {
+    uint32_t key, pad;
+    uint64_t h[3];
+};
+constexpr char kKhashMagic[8] = {'S', 'X', 'K', 'H', 'A', 'S', 'H', '2'};
+uint64_t khash_entries_sum(const void* p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+}  // namespace
+
+namespace {
+std::string khash_file_name(const std::string& path) {   // (the log lines: the file's name, not the folder it lives in)
+    return path.substr(path.find_last_of('/') + 1);
+}
+}  // namespace
+
+void Engine::Impl::khash_cache_open() {
+    khash_cache_path.clear();
+    khash_cached.clear();
+    khash_cached_ok.clear();
+    khash_from_file.clear();
+    khash_cache_unsaved = khash_cache_hits = khash_cache_loaded = 0;
+    khash_cache_dropped = false;
+    if (!rio || !hp.v41 || !opt.experts_gguf.empty() || khash_ok.empty()) return;   // (a record pack's files: their identity)
+    std::string dir;
+    if (const char* e = ssd_policy::ssd_env("KHASH_CACHE"); e && *e) {
+        if (std::strcmp(e, "0") == 0) return;
+        dir = e;
+    } else if (const char* d = std::getenv("STRATA_X_DATA"); d && *d) {
+        dir = std::string(d) + "/khash";
+    } else {
+        return;
+    }
+    // the identity: FNV-1a over the hash's name, the layout and every record file's inode, size and times (not its device
+    // number: a reboot may number the drives anew)
+    uint64_t id = 1469598103934665603ull;
+    auto mix = [&](const void* p, size_t n) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) {
+            id ^= b[i];
+            id *= 1099511628211ull;
+        }
+    };
+    static const char tag[] = "strata-x record hashes v1: slices_hash_host of gate, up, down";
+    mix(tag, sizeof tag);
+    const int64_t head[3] = {hp.n_expert, n_xl, (int64_t) khash_ok.size()};
+    mix(head, sizeof head);
+    for (int64_t il = 0; il < (int64_t) rio->fd.size() && il < (int64_t) L.size(); ++il) {
+        const Layer& l = L[(size_t) il];
+        int64_t v[13] = {il, (int64_t) l.rec_stride, (int64_t) l.sg, (int64_t) l.su, (int64_t) l.sd, (int64_t) l.fmt.up_off,
+                         (int64_t) l.fmt.down_off, -1, -1, -1, -1, -1, -1};
+        struct stat st;
+        const int fd = rio->fd[(size_t) il];
+        if (fd >= 0 && fstat(fd, &st) == 0) {
+            v[7] = 0;
+            v[8] = (int64_t) st.st_ino;
+            v[9] = (int64_t) st.st_size;
+            v[10] = (int64_t) st.st_mtim.tv_sec;
+            v[11] = (int64_t) st.st_mtim.tv_nsec;
+            v[12] = (int64_t) st.st_ctim.tv_sec;
+        }
+        mix(v, sizeof v);
+    }
+    khash_cache_id = id;
+    ::mkdir(dir.c_str(), 0755);   // (one level: the folder's parent is the data folder)
+    char name[40];
+    std::snprintf(name, sizeof name, "/khash-%016llx.bin", (unsigned long long) id);
+    khash_cache_path = dir + name;
+    const size_t NK = khash_ok.size();
+    khash_cached.assign(NK * 3, 0);
+    khash_cached_ok.assign(NK, 0);
+    khash_from_file.assign(NK, 0);
+    if (FILE* f = std::fopen(khash_cache_path.c_str(), "rb")) {
+        KhashFileHead hd{};
+        bool ok = std::fread(&hd, sizeof hd, 1, f) == 1 && std::memcmp(hd.magic, kKhashMagic, 8) == 0 && hd.id == id && hd.nk == NK &&
+                  hd.count <= NK;
+        std::vector<KhashFileEnt> ents(ok ? (size_t) hd.count : 0);
+        if (ok && !ents.empty()) ok = std::fread(ents.data(), sizeof(KhashFileEnt), ents.size(), f) == ents.size();
+        if (ok) ok = khash_entries_sum(ents.data(), ents.size() * sizeof(KhashFileEnt)) == hd.sum;
+        std::fclose(f);
+        if (ok) {
+            for (const KhashFileEnt& en : ents) {
+                if (en.key >= NK) continue;
+                khash_cached[(size_t) en.key * 3 + 0] = en.h[0];
+                khash_cached[(size_t) en.key * 3 + 1] = en.h[1];
+                khash_cached[(size_t) en.key * 3 + 2] = en.h[2];
+                if (!khash_cached_ok[en.key]) ++khash_cache_loaded;
+                khash_cached_ok[en.key] = 1;
+            }
+        } else {
+            fprintf(stderr, "strata-x: the record-hash cache %s does not match this pack - it is rewritten\n",
+                    khash_file_name(khash_cache_path).c_str());
+        }
+    }
+    if (opt.verbose)
+        fprintf(stderr, "strata-x: the record-hash cache (STRATA_DSV41_KHASH_CACHE): %zu records' hashes from %s\n", khash_cache_loaded,
+                khash_file_name(khash_cache_path).c_str());
+}
+
+void Engine::Impl::khash_cache_check_load_pass() {
+    if (khash_cache_path.empty() || khash_cache_dropped) return;
+    size_t checked = 0, differ = 0;
+    for (size_t k = 0; k < khash_ok.size() && k < khash_cached_ok.size(); ++k) {
+        if (!khash_ok[k] || !khash_cached_ok[k]) continue;
+        ++checked;
+        if (khash[k * 3] != khash_cached[k * 3] || khash[k * 3 + 1] != khash_cached[k * 3 + 1] || khash[k * 3 + 2] != khash_cached[k * 3 + 2])
+            ++differ;
+    }
+    if (differ > 0) {
+        char why[96];
+        std::snprintf(why, sizeof why, "%zu of the %zu records the load pass read hash differently", differ, checked);
+        khash_cache_drop(why);
+        return;
+    }
+    if (opt.verbose && khash_cache_loaded > 0)
+        fprintf(stderr, "strata-x: the record-hash cache: %zu of its records read by the load pass, all with its hashes\n", checked);
+}
+
+bool Engine::Impl::khash_from_cache(int64_t key) {
+    if (khash_cache_dropped || key < 0 || (size_t) key >= khash_cached_ok.size() || !khash_cached_ok[(size_t) key]) return false;
+    khash[(size_t) key * 3 + 0] = khash_cached[(size_t) key * 3 + 0];
+    khash[(size_t) key * 3 + 1] = khash_cached[(size_t) key * 3 + 1];
+    khash[(size_t) key * 3 + 2] = khash_cached[(size_t) key * 3 + 2];
+    khash_from_file[(size_t) key] = 1;
+    ++khash_cache_hits;
+    return true;
+}
+
+void Engine::Impl::khash_cache_drop(const char* why) {
+    if (khash_cache_path.empty() || khash_cache_dropped) return;
+    khash_cache_dropped = true;
+    std::fill(khash_cached_ok.begin(), khash_cached_ok.end(), 0);
+    fprintf(stderr, "strata-x: the record-hash cache %s is dropped: %s; records are hashed as they first fill\n",
+            khash_file_name(khash_cache_path).c_str(), why);
+    if (khash_save_thr.joinable()) khash_save_thr.join();
+    std::remove(khash_cache_path.c_str());
+}
+
+void Engine::Impl::khash_cache_save(bool wait) {
+    if (khash_save_thr.joinable()) khash_save_thr.join();   // (one save at a time)
+    if (khash_cache_path.empty()) return;
+    // every hash known now: khash_ok's (the async hasher's in-flight ones are not set yet), else the file's - minus records
+    // whose hashes from the file a slot check refused (khash_ok reset, khash_from_file cleared, the file dropped)
+    std::vector<KhashFileEnt> ents;
+    const size_t NK = khash_ok.size();
+    for (size_t k = 0; k < NK; ++k) {
+        if (khash_ok[k] == 1 && !(khash_cache_dropped && k < khash_from_file.size() && khash_from_file[k]))
+            ents.push_back({(uint32_t) k, 0u, {khash[k * 3], khash[k * 3 + 1], khash[k * 3 + 2]}});
+        else if (!khash_cache_dropped && k < khash_cached_ok.size() && khash_cached_ok[k])
+            ents.push_back({(uint32_t) k, 0u, {khash_cached[k * 3], khash_cached[k * 3 + 1], khash_cached[k * 3 + 2]}});
+    }
+    khash_cache_unsaved = 0;
+    auto job = [path = khash_cache_path, id = khash_cache_id, nk = (uint64_t) NK, ents = std::move(ents)] {
+        const std::string tmp = path + ".tmp." + std::to_string((long long) ::getpid());   // (another engine's save: its own)
+        FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) return;
+        KhashFileHead hd{};
+        std::memcpy(hd.magic, kKhashMagic, 8);
+        hd.id = id;
+        hd.nk = nk;
+        hd.count = ents.size();
+        hd.sum = khash_entries_sum(ents.data(), ents.size() * sizeof(KhashFileEnt));
+        bool ok = std::fwrite(&hd, sizeof hd, 1, f) == 1 &&
+                  (ents.empty() || std::fwrite(ents.data(), sizeof(KhashFileEnt), ents.size(), f) == ents.size());
+        ok = std::fclose(f) == 0 && ok;
+        if (ok) ok = std::rename(tmp.c_str(), path.c_str()) == 0;
+        if (!ok) std::remove(tmp.c_str());
+    };
+    if (wait) job();
+    else khash_save_thr = std::thread(std::move(job));
+}
+
+/// The copy stream after the compute stream's work so far (a captured window may still read a victim's slot). moex: for
+/// DeepSeek-V4.1 and Mistral 5, between windows (maintain_cache) once a stage - two API calls a swap fewer; whatever the
+/// upkeep queues on the compute stream after it (a first-use fill, a slot check: copy_order_stale) takes the order again,
+/// so a copy is ordered after the same work as with a record of its own.  The other families: a record each call
+void Engine::Impl::order_copy_stream(Stage& g) {
+    if (upkeep_pool_free && (hp.v41 || hp.arch == Arch::mistral5) && (size_t) g.di < upkeep_ordered.size()) {
+        if (upkeep_ordered[(size_t) g.di]) return;
+        upkeep_ordered[(size_t) g.di] = 1;
+    }
+    cudaEventRecord(g.swap_ev, g.s);
+    cudaStreamWaitEvent(g.cs, g.swap_ev, 0);
+}
+
+namespace {
+/// moex: an unpinned cache slot's record into its pinned bounce buffer by the CPU pool's threads (idle between windows), a
+/// slice a task - the same bytes as one memcpy, which the host thread alone was slow at (STRATA_DSV41_BOUNCE_PAR=0: one memcpy)
+struct BounceCopy {
+    uint8_t* dst;
+    const uint8_t* src;
+    size_t bytes, per;
+};
+void bounce_copy_task(void* a, int i) {
+    const BounceCopy& c = *static_cast<const BounceCopy*>(a);
+    const size_t o = (size_t) i * c.per;
+    if (o < c.bytes) std::memcpy(c.dst + o, c.src + o, std::min(c.per, c.bytes - o));
+}
+bool bounce_par_on(bool v41) {   // STRATA_DSV41_BOUNCE_PAR / STRATA_SSD_BOUNCE_PAR: 0 off, else on; unset: DeepSeek-V4.1's
+    static const int env = [] {
+        const char* v = ssd_policy::ssd_env("BOUNCE_PAR");
+        return v ? (v[0] != '0' ? 1 : 0) : -1;
+    }();
+    return env >= 0 ? env == 1 : v41;
+}
+}  // namespace
+
 static int issue_incoming(Engine::Impl& m, Engine::Impl::PendingSwap& ps) {
     Stage& g = *m.stages[(size_t) ps.di];
     const int64_t NE = m.hp.n_expert, il = ps.key / NE, e = ps.key % NE;
@@ -1647,24 +1949,38 @@ static int issue_incoming(Engine::Impl& m, Engine::Impl::PendingSwap& ps) {
         const auto& slc = m.rio->cs[(size_t) ps.cslot];
         const uint8_t* rec = slc.p;
         if (!m.khash_ok[(size_t) ps.key]) {   // its first fill: the hashes the slot check compares with from now on
-            if (async_khash_on()) {
+            if (m.khash_from_cache(ps.key)) {   // (moex, STRATA_DSV41_KHASH_CACHE: an earlier run's hashes of this record)
+                if (async_khash_on()) ps.khash_seq = Engine::Impl::kKhashFromFile;   // (khash_ok at its landing, as before)
+                else m.khash_ok[(size_t) ps.key] = 1;
+            } else if (async_khash_on()) {
                 ps.khash_seq = m.khash_submit(ps.key, rec, &l);
                 m.stages[0]->st.up_khash++;
+                ++m.khash_cache_unsaved;
             } else {
                 const auto tk = clk::now();
                 record_hashes(m, rec, l, &m.khash[(size_t) ps.key * 3]);
                 m.khash_ok[(size_t) ps.key] = 1;
                 m.stages[0]->st.ms_up_khash += ms_since(tk);
                 m.stages[0]->st.up_khash++;
+                ++m.khash_cache_unsaved;
             }
         }
-        cudaEventRecord(g.swap_ev, g.s);
-        cudaStreamWaitEvent(g.cs, g.swap_ev, 0);
+        m.order_copy_stream(g);
         if (slc.unpinned && !g.ubounce.empty()) {
             const int b = g.ubounce_next;
             g.ubounce_next = (b + 1) % (int) g.ubounce.size();
             cudaEventSynchronize(g.ubounce_ev[b]);
-            std::memcpy(g.ubounce[b], rec, l.fmt.bytes);
+            // (between windows; the pool only while no other user holds it - the record hashes' thread may: one memcpy then,
+            // the same bytes)
+            std::unique_lock<std::mutex> plk;
+            if (m.upkeep_pool_free && m.pool && bounce_par_on(m.hp.v41)) plk = std::unique_lock<std::mutex>(m.pool_mu, std::try_to_lock);
+            if (plk.owns_lock()) {
+                constexpr int kParts = 16;
+                BounceCopy bc{g.ubounce[b], rec, l.fmt.bytes, ((l.fmt.bytes + kParts - 1) / kParts + 4095) & ~(size_t) 4095};
+                m.pool->run_tasks(bounce_copy_task, &bc, kParts);
+            } else {
+                std::memcpy(g.ubounce[b], rec, l.fmt.bytes);
+            }
             cudaMemcpyAsync(m.slot_ptr(ps.slot), g.ubounce[b], l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
             cudaEventRecord(g.ubounce_ev[b], g.cs);
         } else {
@@ -1689,8 +2005,7 @@ static int issue_incoming(Engine::Impl& m, Engine::Impl::PendingSwap& ps) {
         g.st.swaps++;
         return 1;   // done: no event to wait for
     }
-    cudaEventRecord(g.swap_ev, g.s);
-    cudaStreamWaitEvent(g.cs, g.swap_ev, 0);
+    m.order_copy_stream(g);
     cudaMemcpyAsync(m.slot_ptr(ps.slot), sr.g, l.fmt.bytes, cudaMemcpyHostToDevice, g.cs);
     queue_slot_check(m, ps, g, l);   // (moex, #143)
     cudaEventRecord(ps.ev, g.cs);
@@ -1738,7 +2053,10 @@ void Engine::Impl::finalize_swaps(bool wait) {
                 // moex (#143): the check that ran behind the copy - a slot that differs from the file never becomes resident
                 // (it stays empty, the expert keeps its RAM blob or cache record, and the CPU computes it)
                 bool good = true;
-                if (ps.khash_seq > 0) {
+                if (ps.khash_seq == kKhashFromFile) {   // (moex: its hashes from STRATA_DSV41_KHASH_CACHE's file - nothing to wait for)
+                    khash_ok[(size_t) ps.key] = 1;
+                    ps.khash_seq = 0;
+                } else if (ps.khash_seq > 0) {
                     const auto tk = clk::now();
                     khash_wait(ps.khash_seq);
                     khash_ok[(size_t) ps.key] = 1;
@@ -1830,6 +2148,7 @@ void Engine::Impl::ram_counts(int64_t& doubled, int64_t& file_only) const {
     const int64_t NE = hp.n_expert;
     if (ram_off.size() < (size_t) (n_xl * NE) || resident.size() < (size_t) (n_xl * NE)) return;
     for (int64_t key = hp.n_dense * NE; key < n_xl * NE; ++key) {
+        if (!hp.is_moe(key / NE)) continue;
         const bool vram = resident[(size_t) key] >= 0, ram = ram_off[(size_t) key] >= 0;
         file_only += !vram && !ram && !on_ssd(key);
         doubled += vram && ram;
@@ -1928,7 +2247,7 @@ void Engine::Impl::swap_round() {
     static const bool cross_layer = ssd_policy::ssd_env_flag("CROSS_LAYER_SWAP", false);
     if (!cross_layer) {
         for (int64_t il = hp.n_dense; il < n_xl; ++il) {
-            if (stage_of(il).n_slots == 0 || L[(size_t) il].fmt.bytes > slot_bytes) continue;
+            if (!hp.is_moe(il) || stage_of(il).n_slots == 0 || L[(size_t) il].fmt.bytes > slot_bytes) continue;
             if (il >= hp.n_layer && nx_count > 0) continue;   // the drafter's experts are pinned in their region
             std::vector<std::pair<float, int>> cands, victims;   // (usage, expert)
             for (int e = 0; e < (int) E; ++e) {
@@ -1962,6 +2281,7 @@ void Engine::Impl::swap_round() {
         };
         std::map<GroupKey, std::vector<Entry>> gcands, gvictims;
         for (int64_t il = hp.n_dense; il < n_xl; ++il) {
+            if (!hp.is_moe(il)) continue;
             const Stage& g = stage_of(il);
             const uint64_t fbytes = L[(size_t) il].fmt.bytes;
             if (g.n_slots == 0 || fbytes > slot_bytes) continue;
@@ -2011,6 +2331,11 @@ void Engine::Impl::swap_round() {
         recycle_doubles(spare);
     }
     std::vector<char> ordered(stages.size(), 0);
+    struct TakeRound {   // moex (TAKE_BATCH): the round's copy-out victims from one pass a pool
+        uint64_t& r;
+        TakeRound(uint64_t& x, uint64_t& ctr) : r(x) { r = ++ctr; }
+        ~TakeRound() { r = 0; }
+    } take_round_guard(take_round, take_round_ctr);
     // an incoming expert read from the file is a synchronous fill: 8 a gap between windows - under STRATA_X_RECYCLE=1 (moex,
     // §6) less those finalize_swaps just did for earlier rounds' file-read swaps whose victims took a blob
     int sync_left = rec ? std::max(0, 8 - sync_fills_gap) : 8;
@@ -2048,8 +2373,7 @@ void Engine::Impl::swap_round() {
                 ps.key_out = vkey;
                 ps.phase = 0;
                 if (!ordered[(size_t) g.di]) {
-                    cudaEventRecord(g.swap_ev, g.s);
-                    cudaStreamWaitEvent(g.cs, g.swap_ev, 0);
+                    order_copy_stream(g);   // (moex: once a stage between windows, shared with issue_incoming)
                     ordered[(size_t) g.di] = 1;
                 }
                 cudaMemcpyAsync(rio->cs[(size_t) vs].p, slot_ptr(c.slot), vbytes, cudaMemcpyDeviceToHost, g.cs);
@@ -2102,8 +2426,7 @@ void Engine::Impl::swap_round() {
                 ps.key_out = vkey;
                 ps.phase = 0;
                 if (!ordered[(size_t) g.di]) {
-                    cudaEventRecord(g.swap_ev, g.s);
-                    cudaStreamWaitEvent(g.cs, g.swap_ev, 0);
+                    order_copy_stream(g);   // (moex: once a stage between windows, shared with issue_incoming)
                     ordered[(size_t) g.di] = 1;
                 }
                 cudaMemcpyAsync(arena->data() + ps.xb, slot_ptr(c.slot), vbytes, cudaMemcpyDeviceToHost, g.cs);

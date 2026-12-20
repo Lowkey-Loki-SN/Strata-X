@@ -55,8 +55,13 @@ int64_t Engine::Impl::short_read_limit() const {
 }
 
 void Stage::state_regions_layer(int64_t il, std::vector<std::pair<void*, size_t>>& out) const {
-    const int64_t din = hp.n_head * hp.hd_kda;
     const Layer& l = L[(size_t) il];
+    if (hp.arch == Arch::mistral5) {
+        if (l.S) out.push_back({l.S, (size_t) hp.gdp_heads * (size_t) hp.gdp_dv * (size_t) hp.gdp_dk * sizeof(float)});
+        if (l.conv) out.push_back({l.conv, (size_t) hp.gdp_conv_dim() * (size_t) (hp.d_conv - 1) * sizeof(float)});
+        return;
+    }
+    const int64_t din = hp.n_head * hp.hd_kda;
     if (l.S) out.push_back({l.S, (size_t) hp.hd_kda * din * sizeof(float)});
     if (l.conv) out.push_back({l.conv, (size_t) 3 * din * (hp.d_conv - 1) * sizeof(float)});
     if (l.ik_ring) out.push_back({l.ik_ring, (size_t) m.ring_rows * hp.idx_dim * sizeof(float)});
@@ -584,7 +589,8 @@ bool Engine::run_request(const std::vector<int32_t>& prompt, int max_new, const 
     rs.reused = resume;
     // moex (STRATA_HY4_KV_GROW): a request that keeps far fewer positions than the caches hold mapped gives the rest back, and
     // the expert slots they took return to the tier (the rows it keeps: the reused prefix, within its read)
-    if ((m.hp.arch == Arch::hy4 || m.hp.arch == Arch::ernie || m.hp.arch == Arch::inkling2 || m.hp.arch == Arch::bailingmoe3) &&
+    if ((m.hp.arch == Arch::hy4 || m.hp.arch == Arch::ernie || m.hp.arch == Arch::inkling2 ||
+         m.hp.arch == Arch::bailingmoe3 || m.hp.arch == Arch::mistral5) &&
         m.kv_grow && !m.hy4_kv_release(n + kTmax + 16, err))
         return false;
     if (hooks.resume) hooks.resume(resume);

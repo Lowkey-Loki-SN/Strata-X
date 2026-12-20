@@ -18,8 +18,10 @@
 #include "strata/x/hy4_vision.hpp"
 #include "strata/x/inkling2_vision.hpp"
 #include "strata/x/ling32_vision.hpp"
+#include "strata/x/mistral5_vision.hpp"
 #include "strata/x/inkling2_kernels.hpp"
 #include "strata/x/bailingmoe3_kernels.hpp"
+#include "strata/x/mistral5_kernels.hpp"
 #include "strata/x/engine.hpp"
 #include "strata/x/kernels.hpp"
 #include "strata/x/hy4_kernels.hpp"
@@ -93,6 +95,8 @@ void* host_buf(size_t bytes);
 void host_free(void* p);
 
 constexpr int kTmax = 8;
+/// STRATA_X_TC3's planes (0: off) - stage.cpp
+int tc_planes_env();
 constexpr int kCdCap = kTmax;          ///< the coupled sampler's ring: history slots (penalties off: unread) ...
 constexpr int kCdRing = kCdCap + kTmax;   ///< ... plus one slot per draft     ///< MMVQ's column limit: the longest decode / MTP verify window
 constexpr int kAttnQ = 16;   ///< DSA queries per attention launch (bounds the split-K partials)
@@ -184,8 +188,8 @@ inline bool dsv41_bf16_w_name(const std::string& n) {
 /// the dense FFN's hidden.
 inline int64_t max_proj_in(const Hparams& hp) {
     const int64_t n = hp.n_embd, H = hp.n_head;
-    return std::max<int64_t>({hp.hc * n, 2 * n, H * hp.v_mla, H * hp.hd_kda, hp.n_ff, H * hp.kv_lora, H * hp.k_mla,
-                              H * hp.hd_v});
+    return std::max<int64_t>({hp.hc * n, 2 * n, H * hp.v_mla, H * hp.hd_kda, hp.n_ff, hp.n_ff_exp, hp.n_ff_shexp,
+                              H * hp.kv_lora, H * hp.k_mla, H * hp.hd_v, H * hp.hd_k, hp.gdp_o_dim()});
 }
 
 /// A dense tensor in a device arena.
@@ -231,6 +235,12 @@ struct Layer {
     DT ik_q_norm, ik_k_norm, ik_v_norm, ik_q_clip, ik_rel, ik_rel_bias, ik_rel_clip, ik_sink_proj;
     DT ik_k_conv, ik_v_conv, ik_k_conv_proj, ik_v_conv_proj, ik_attn_post_conv, ik_ffn_post_conv;
     DT ik_attn_res_q, ik_ffn_res_q;
+    // Mistral 5 (mistral5.cpp): wide-residual logits, shortcut MoE pre-norm/reader, stacked GDP conv1d, DSA q_input_norm
+    DT m5_attn_wr_read, m5_attn_wr_write, m5_attn_wr_ret;
+    DT m5_ffn_wr_read, m5_ffn_wr_write, m5_ffn_wr_ret;
+    DT m5_sc_norm, m5_sc_wr_read;
+    DT m5_gdp_conv;
+    DT m5_idx_q_norm, m5_idx_q_norm_b;
     kc::NativeFmt fmt;           ///< the routed experts' native blob (MoE layers)
     uint64_t arena_off = 0;      ///< this layer's first blob in the host arena
     /// Expert e's gate / up / down rows for the CPU and the copies: base + e * stride (the arena: strides = the blob;
@@ -275,6 +285,9 @@ struct Layer {
     float *ik_conv_k = nullptr, *ik_conv_v = nullptr, *ik_conv_ao = nullptr, *ik_conv_fo = nullptr;
     float *ik_conv_k_prev = nullptr, *ik_conv_v_prev = nullptr, *ik_conv_ao_prev = nullptr, *ik_conv_fo_prev = nullptr;
     float *ik_conv_k_in = nullptr, *ik_conv_v_in = nullptr, *ik_conv_ao_in = nullptr, *ik_conv_fo_in = nullptr;
+    // Mistral 5 FP8 Sparse MQA KV + DSA indexer caches (FP16 fallback reuses k_cache / v_cache / lcache)
+    uint8_t *m5_k_u8 = nullptr, *m5_v_u8 = nullptr, *m5_ik_u8 = nullptr;
+    float *m5_k_sc = nullptr, *m5_v_sc = nullptr, *m5_ik_sc = nullptr;
 };
 
 /// A stage's working buffers for windows of up to `rows` tokens whose mixers run in sub-batches of up to `sub`.
@@ -324,6 +337,11 @@ struct Scratch {
     float *ik_blk = nullptr, *ik_mix = nullptr, *ik_q = nullptr, *ik_k = nullptr, *ik_v = nullptr;
     float *ik_r = nullptr, *ik_sinks = nullptr, *ik_dyn = nullptr, *ik_gate = nullptr, *ik_att = nullptr, *ik_part = nullptr;
     int ik_blk_stride = 0;
+    // Mistral 5 (mistral5.cpp): pre-mixer shortcut input, GDP conv/recur buffers, Sparse MQA + DSA indexer buffers
+    float *m5_sc_x = nullptr, *m5_qkv = nullptr, *m5_qkv_c = nullptr, *m5_gate = nullptr, *m5_decay = nullptr, *m5_beta = nullptr;
+    float *m5_o = nullptr, *m5_k = nullptr, *m5_v = nullptr, *m5_iq = nullptr, *m5_ik = nullptr, *m5_iw = nullptr;
+    float *m5_scores = nullptr, *m5_part = nullptr;
+    int32_t *m5_sel = nullptr, *m5_sel_cnt = nullptr;
 };
 
 /// The prompt path's MoE buffers for one chunk (Strata's prefill: GU / H / Hq / Dm / Xq, the group buffers, the
@@ -428,6 +446,7 @@ public:
 
     // ---- the expert slots (this GPU's share of the VRAM tier)
     uint8_t* slots = nullptr;
+    bool slots_is_vmm = false;   ///< true when slots points to slot_vmm[di].va (freed via vmm_free, not cudaFree)
     int64_t n_slots = 0, slot_base = 0;
     /// moex (DSV41_PLAN §24, STRATA_DSV41_SLOT_SIZES=1): each slot the size of the expert the plan put in it (its layer's blob:
     /// a swap stays within a layer, a lent slot gets its own expert back) - slot k at slot_off[k], n_slots + 1 offsets; empty
@@ -435,6 +454,19 @@ public:
     std::vector<size_t> slot_off;
     size_t lend_bytes(int64_t k) const;   ///< the top k slots' bytes
     int64_t lent = 0;                ///< top slots lent to the prompt path (their experts are not resident meanwhile)
+    /// moex (STRATA_DSV41_WCACHE, on by default; STRATA_DSV41_WCACHE_MIB, 384): during a layer-major prompt read, a region of
+    /// the loan for the FP8 projections' BF16 copies - a layer's first chunk widens each one into it, its other chunks use
+    /// them (Stage::pj's TC3 path; the planes and tiles where they were, so every GEMM is the same call); dropped with the loan
+    uint8_t* wcache = nullptr;
+    size_t wcache_cap = 0, wcache_used = 0;
+    struct WcacheEnt {   ///< a copy's weight: its codes, scales and shape (a view of another shape: another copy)
+        const void* d;
+        const void* s;
+        int n_in, n_out;
+        uint16_t* dst;
+    };
+    std::vector<WcacheEnt> wcache_ent;
+    unsigned long long* d_wc_bad = nullptr;   ///< STRATA_X_WCACHE_CHECK=1: [0] words differing, [1] words compared, at hits
     /// how many of the top slots the prompt path may borrow: 90% of them, 128 stay, and the drafter's pinned ones (the last
     /// stage's first) are never lent
     int64_t lendable() const;
@@ -647,13 +679,18 @@ public:
     float *ik_blk = nullptr, *ik_mix = nullptr, *ik_q = nullptr, *ik_k = nullptr, *ik_v = nullptr;
     float *ik_r = nullptr, *ik_sinks = nullptr, *ik_dyn = nullptr, *ik_gate = nullptr, *ik_att = nullptr, *ik_part = nullptr;
     int ik_blk_stride = 0;
+    float *m5_sc_x = nullptr, *m5_qkv = nullptr, *m5_qkv_c = nullptr, *m5_gate = nullptr, *m5_decay = nullptr, *m5_beta = nullptr;
+    float *m5_o = nullptr, *m5_k = nullptr, *m5_v = nullptr, *m5_iq = nullptr, *m5_ik = nullptr, *m5_iw = nullptr;
+    float *m5_scores = nullptr, *m5_part = nullptr;
+    int32_t *m5_sel = nullptr, *m5_sel_cnt = nullptr;
+    void* m5_sel_ws = nullptr;       ///< moex: the multi-block DSA selection's workspace (long contexts; alloc_state_mistral5)
     int SB = kTmax;                  ///< the active scratch's sub-batch
     // Hy4-flash (hy4.cpp): its attention, the latent MoE's ends, and the Engram's write into the streams of rows [r0, r0
     // + T) before layer il (its rows and validity on this stage's device: hy_eg_rows (cap rows of layer slot j at j * cap * cols
     // * dim), hy_eg_valid (cap x cols))
     void hy4_attn(int il, int64_t pos0, int T, const float* in, float* out_r);
     void hy4_engram(int il, int j, int r0, int T, const uint8_t* rows_base, const float* valid_base, int cap);
-    void hy4_moe_in(int il, int T);                   ///< the experts' latent input xl = routed_down(cur), its Q8_1 columns
+    void hy4_moe_in(int il, int T, const float* in_r = nullptr);   ///< the experts' latent input xl = routed_down(in_r ? in_r : cur)
     void hy4_moe_out(int il, int T, float* out_r, bool skip_shared_add = false);   ///< out = routed_up(hml) + shared, then the MLP's post-norm
     // ERNIE-5.5-Flash (ernie.cpp): the attention of an HCA layer (DeepSeek-V4's ratio 128) or a DSA layer (Hy4's MLA over
     // the lightning indexer's positions and the window), each with the output gate and VHA
@@ -673,6 +710,11 @@ public:
     // BailingMoE3 / Ling-3 (bailingmoe3.cpp): no-LoRA KDA + full-context Gated MLA
     void bailingmoe3_kda(int il, int T, const float* in, float* out_r, bool keep);
     void bailingmoe3_mla(int il, int64_t pos0, int T, const float* in, float* out_r);
+    // Mistral 5 (mistral5.cpp): Gated DeltaProduct + NoPE Sparse MQA with FP8 DSA indexer + clamped ReLU^2 FFN
+    void mistral5_gdp(int il, int T, const float* in, float* out_r, bool keep);
+    void mistral5_mqa(int il, int64_t pos0, int T, const float* in, float* out_r);
+    void mistral5_mqa_kv_only(int il, int64_t pos0, int T, const float* in);   ///< MTP prompt cache fill without full attn/MoE
+    void m5_relu2_ffn(int il, int T, const DT& w1, const DT& w2, float clamp_scale, const float* in, float* out_r);
     uint8_t* hy_eg_rows = nullptr;      ///< a decode window's (kTmax a slot, allocated once: the graphs read it there)
     float* hy_eg_valid = nullptr;
     int hy_eg_cap = 0;
@@ -879,6 +921,15 @@ public:
     void mmq_dense(const DT& w, const float* x, float* y, int T);
     void mmq_dense_q(const DT& w, float* y, int T);   ///< mmq_dense reusing activations already quantized in mb.xq
     void pj(const DT& w, const float* x, const void* xqn, float* y, int T);
+    /// moex (the Mistral 5 hill-climb): pj of each (matrix, output) on the same x in one launch (gemv_bf16_multi /
+    /// gemv_fp8_multi: each row by the kernel its own pj would run - the same bits); false where a pj would take another
+    /// path (a quantized or mixed set, a prompt sub-batch, STRATA_X_MULTI=0): the caller runs the pj calls
+    struct PjOut {
+        const DT* w;
+        float* y;
+        int ldy = 0;   ///< floats between two tokens' outputs (0: the matrix's rows)
+    };
+    bool pj_multi(int T, const float* x, std::initializer_list<PjOut> ps);
     /// y (T, n_out) = x (T, n_in) W^T for an F32 weight: gemv_f32_w on a window, cuBLAS SGEMM on a prompt sub-batch
     void gemv_t(const float* W, const float* x, float* y, int n_in, int n_out, int T);
     /// moex (DSV41_PLAN §62): gemv_t over an F32 weight or a BF16 one (STRATA_DSV41_BF16_W): on a window gemv_bf16_w, on a
@@ -997,7 +1048,7 @@ public:
     int mtp_key(int head, int Tm, bool draft) const { return head * 64 + Tm * 2 + (draft ? 1 : 0) + (draft && cd_on ? 4096 : 0); }
     /// The trunk's hidden rows the drafter reads after a window: GLM's and BailingMoE3's post-norm hidden, MiMo's pre-norm
     /// residual, DeepSeek-V4's four residual streams (h_nextn)
-    const float* mtp_hsrc() const { return (hp.arch == Arch::glm5 || hp.arch == Arch::bailingmoe3) ? win.h : win.R; }
+    const float* mtp_hsrc() const { return (hp.arch == Arch::glm5 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5) ? win.h : win.R; }
     /// The width of a drafter hidden row: the trunk's streams (DeepSeek-V4's four) times n_embd
     int64_t mtp_hw() const { return (hp.arch == Arch::dsv4 ? hp.hc : 1) * hp.n_embd; }
     /// DeepSeek-V4's NextN block over Tm rows (dsv4_mtp.cpp; deepseek4.cpp graph_mtp): inputs in mtp_e / mtp_hin
@@ -1233,6 +1284,11 @@ struct Engine::Impl {
     bool draft_q4_on = false;
     DT draft_q4_lo, draft_q4_hi;
     void *draft_q4_lo_buf = nullptr, *draft_q4_hi_buf = nullptr;
+    /// moex (STRATA_DSV41_DRAFT_HEAD_SPLIT=P): the split Q4_0 draft head's own split - rows [0, draft_q4_lo.ne[1]) on the first
+    /// GPU, P% of the vocabulary (unset: the verify head's head_lo). Its logits cross PCIe twice (first GPU -> mapped -> last
+    /// GPU), so its best split sits lower than the BF16 head's. Rows past the verify head's buffers get their own: the first
+    /// GPU's and the mapped ones when P is above it, the last GPU's when below
+    float *draft_lo_dev = nullptr, *draft_hi_dev = nullptr, *draft_lo_h = nullptr, *draft_lo_d = nullptr;
     bool init_draft_q4_head(std::string& err);
     /// Opt-in copy-engine-free mapped host buffers for arena_moe (STRATA_DSV41_ARENA_MAPPED=1): avoids PCIe DMA
     /// copy-engine stalls behind background VRAM swap transfers during drafter MoE steps
@@ -1528,6 +1584,17 @@ struct Engine::Impl {
     float b3_yarn_attn_scale = 1.0f;
     float b3_yarn_qk_scale = 1.0f;
     std::vector<float> b3_yarn_inv_freq;
+
+    // Mistral 5 (mistral5.cpp)
+    bool load_hparams_mistral5(std::string& err);
+    bool bind_layers_mistral5(std::string& err);
+    bool alloc_state_mistral5(std::string& err);
+    bool mistral5_kv_grow_want() const;
+    uint64_t mistral5_state_bytes(int64_t il) const;
+    void mistral5_rollback(int n_keep);
+    DT m5_wide_readout;   ///< wide_readout.read_logit [hc] F32 on last GPU
+    int m5_chunks = 16;   ///< split-K chunks for Sparse MQA decode
+    size_t m5_vmm_bytes(int kind, int64_t rows, int64_t il) const;
     /// moex vision: the request's M-RoPE table from `img` into every stage's hy_mpos (a no-op while both this request and the
     /// last have no picture); false when a picture's grid does not fit its span
     bool hy4_mpos_set(std::string& err);
@@ -1588,6 +1655,8 @@ struct Engine::Impl {
     size_t vmm_gran = 0;
     int64_t kv_rows_mapped = 0;             ///< every sparse layer's mapped rows (their pooled keys' with them)
     std::vector<VmmArr> kv_vmm, pool_vmm;   ///< [layer] (empty for a sliding-window layer)
+    /// Extra VMM arrays for Mistral 5 Sparse MQA caches (kv_vmm=K, pool_vmm=V): 0=ik, 1=k_sc, 2=v_sc, 3=ik_sc
+    std::vector<VmmArr> m5_vmm[4];
     bool vmm_reserve(VmmArr& a, int dev, size_t bytes, std::string& err);
     bool vmm_map_to(VmmArr& a, size_t bytes, std::string& err);
     bool hy4_kv_ensure(int64_t pos_end, std::string& err);
@@ -1604,6 +1673,7 @@ struct Engine::Impl {
     int64_t kv_step = 65536;                ///< the growth's step (STRATA_HY4_KV_GROW_STEP); a release frees a step at least
     size_t vram_keep(const Stage& g) const;  ///< what a stage keeps free beside the caches' growth: its plan's reserve
     void vmm_unmap_from(VmmArr& a, size_t bytes);
+    void vmm_free(VmmArr& a);
     bool hy4_retire_slots(Stage& g, int64_t new_n, std::string& err);
     /// moex (2026-11-19): the later stages' Engram rows of a prompt chunk, gathered into the row cache while the first stage runs
     /// the chunk (by its first position; a later stage waits for its chunk's before its own gather)
@@ -1671,7 +1741,9 @@ struct Engine::Impl {
         // read), and one only blocked for now goes back.  in_free: on a stack (one entry a slot).  All under mu
         std::vector<std::vector<int>> pool_free_pin, pool_free_bounce, pool_free_el;
         std::vector<uint8_t> in_free;
+        std::atomic<uint64_t> freed_seq{0};   ///< moex: note_free's calls - a slot freed (TAKE_BATCH: a new pass, its empties)
         void note_free(int i) {
+            freed_seq.fetch_add(1, std::memory_order_relaxed);
             if (!ssd_free_hint_on() || i < 0 || (size_t) i >= cs.size()) return;
             if (in_free.size() < cs.size()) in_free.resize(cs.size(), 0);
             if (in_free[(size_t) i]) return;
@@ -1878,6 +1950,23 @@ struct Engine::Impl {
     /// (ssd_release); -1 when the cache does not hold it (or its read is still in flight)
     int ssd_hold(int64_t key);
     int ssd_take_for(int64_t key);                 ///< moex (§44): a held, unpublished cache slot for key's record copied in
+    /// moex (opt-in STRATA_DSV41_TAKE_BATCH=1): a swap round's victims for its copy-outs from one ordered pass over the
+    /// pool (ssd_victim's filters and order: the first eligible empty slot, else the probation or protected segment's coldest,
+    /// ties by scan order), each pick checked again against the slots' state then - the round's own takes and holds only
+    /// remove candidates; a read landing meanwhile counts as landing after the round (a new record is never colder than the
+    /// lists), and each pick recounts the probation share as ssd_victim does. One sorting pass a pool a round instead of a
+    /// full scan a swap. STRATA_X_TAKE_CHECK=1 also runs ssd_victim and counts any difference.
+    struct TakeBatch {
+        uint64_t round = 0;
+        uint64_t freed = 0;   ///< RecordIo::freed_seq at the pass: a slot freed since -> a new pass (ssd_victim would see it)
+        std::vector<int> empties, probs, prots;
+        std::vector<uint64_t> p_tick, q_tick, q_stick;   ///< the candidates' ticks at the pass (a change -> a new pass)
+        size_t ie = 0, ip = 0, iq = 0;
+        bool probs_full = false, prots_full = false, empties_full = false;   ///< kept the coldest K of more
+    };
+    std::vector<TakeBatch> take_batch;   ///< [pool]
+    uint64_t take_round = 0, take_round_ctr = 0;   ///< take_round: nonzero inside a swap round's swaps
+    int take_victim_batched(int64_t key);   ///< under rio->mu; -2: not batchable here (the caller scans)
     void ssd_warm(const std::vector<int64_t>& rank, size_t n_prof, const std::vector<int32_t>* planned = nullptr);   ///< moex (§69): the cache filled from the profile at the start (its reads; §73: before the load pass)
     void ssd_warm_finish();                        ///< moex (§73): ... its reads waited for and the slots published
     std::vector<std::pair<int64_t, int>> warm_picks;   ///< moex (§73): the warm fill's (expert, slot) in flight
@@ -1952,6 +2041,7 @@ struct Engine::Impl {
     std::unique_ptr<Hy4Vision> hvision;
     std::unique_ptr<Inkling2Vision> ivision;
     std::unique_ptr<Ling32Vision> l32vision;
+    std::unique_ptr<Mistral5Vision> m5vision;
     bool encode_pictures(const std::vector<std::pair<std::string, std::string>>& files, std::vector<int64_t>& rows, double& ms,
                          std::string& how, std::string& err);
     /// layer il predicts layer il + 1's experts on its GPU (DeepSeek-V4.1's records with read-ahead on, the next layer there)
@@ -2448,12 +2538,36 @@ struct Engine::Impl {
     uint64_t khash_submit(int32_t key, const uint8_t* rec, const Layer* lay);
     void khash_wait(uint64_t seq);
     void khash_stop();
+    /// moex (STRATA_DSV41_KHASH_CACHE: a folder, 0 = off; unset: $STRATA_X_DATA/khash): earlier runs' record hashes (khash's)
+    /// in a file named by the record files' identity (each file's device, inode, size and time, and the layout) - a record's
+    /// first fill takes its hashes from there instead of hashing its ~14 MB, and khash_ok turns 1 where it did without the
+    /// file, so every choice keyed on it stays. The load pass's own hashes check the file (a difference drops it); a slot
+    /// check that fails on hashes from it drops it too, and that record is hashed again at its next fill
+    static constexpr uint64_t kKhashFromFile = ~uint64_t(0);   ///< a PendingSwap's khash_seq: its hashes from the file
+    std::vector<uint64_t> khash_cached;
+    std::vector<char> khash_cached_ok, khash_from_file;
+    std::string khash_cache_path;
+    uint64_t khash_cache_id = 0;
+    size_t khash_cache_unsaved = 0, khash_cache_hits = 0, khash_cache_loaded = 0;
+    bool khash_cache_dropped = false;
+    std::thread khash_save_thr;
+    void khash_cache_open();               ///< init_cache, once the hashes' arrays are sized
+    void khash_cache_check_load_pass();    ///< init_cache's end: the load pass's hashes against the file's
+    void khash_cache_save(bool wait);      ///< every hash known now (khash_ok's, else the file's) to the file
+    bool khash_from_cache(int64_t key);    ///< key's hashes into khash from the file's, when it has them
+    void khash_cache_drop(const char* why);
     std::vector<PendingSwap> pending;
     std::vector<char> slot_pending;     ///< [slot]: a swap's copy is in flight into it
     std::vector<char> key_pending;      ///< [layer * n_expert + e]: that expert is being copied in
     int64_t windows_seen = 0;
     void finalize_swaps(bool wait);
     void swap_round();
+    bool upkeep_pool_free = false;   ///< moex: inside maintain_cache (the CPU pool idle, this thread's) - BOUNCE_PAR's gate
+    std::vector<char> upkeep_ordered;   ///< moex: a stage's copy stream already ordered after its compute stream this upkeep
+    void copy_order_stale(const Stage& g) {   ///< moex: work queued on g's compute stream: order its copy stream again
+        if ((size_t) g.di < upkeep_ordered.size()) upkeep_ordered[(size_t) g.di] = 0;
+    }
+    void order_copy_stream(Stage& g);
     // serving: the live sequence, the checkpoints, the sampler's buffers
     std::vector<int32_t> live;                       ///< the tokens whose state the engine holds
     std::vector<ImageKey> live_imgs;                 ///< moex: the images inside `live`
@@ -2506,7 +2620,7 @@ struct Engine::Impl {
     int64_t park_evictions = 0;
     int64_t live_turn_pos = 0;                       ///< where the live conversation's last prompt's final turn began
     bool park_on() const {
-        return opt.conv_cache_mib > 0 && (hp.arch == Arch::dsv4 || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3);
+        return opt.conv_cache_mib > 0 && (hp.arch == Arch::dsv4 || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5);
     }
     void park_note_turn(const std::vector<int32_t>& prompt);   ///< live_turn_pos from a request's prompt
     /// A parked conversation this prompt continues 1,024+ tokens further than `cur` (what the live state and the checkpoints

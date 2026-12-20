@@ -125,6 +125,12 @@ void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
 /// matrix at byte offset `w_off` inside it, against activation column p / pairs_per_col of `x_q8_1`, and writes n_out
 /// floats at y + p * y_pair.  y2 != nullptr: the matrix at `w2_off` (same shape) too, into y2 + p * y2_pair (gate + up).
 /// Bitwise equal to a single-column native_mmvq call per pair.  `slot` is DEVICE memory: capturable.
+/// moex: an engine's default for short rows (blocks_per_row * threads a block <= 64) at STRATA_MMVQ_GROUPED_ROWS=8: two rows
+/// side by side in a block - the same bits (Mistral 5's latent experts: 768-input rows). STRATA_MMVQ_GROUPED_PACK=0/1 overrides.
+void native_mmvq_grouped_pack_default(bool on) noexcept;
+/// moex: an engine's default for MXFP4 rows below one full iteration of blocks in the grouped kernels (Mistral 5: on;
+/// the other families keep the rule as it was); STRATA_MMVQ_GROUPED_SHORT=0/1 overrides
+void native_mmvq_grouped_short_default(bool on) noexcept;
 bool native_mmvq_grouped_supported(int ggml_type, int n_in) noexcept;
 void native_mmvq_grouped(int ggml_type, const uint8_t* slot_base, std::size_t slot_bytes, std::size_t w_off,
                          std::size_t w2_off, const int32_t* slot, const void* x_q8_1, int pairs_per_col, float* y,

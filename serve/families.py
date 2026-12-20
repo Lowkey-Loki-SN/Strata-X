@@ -5,7 +5,7 @@ and that is not in the engine: which tokenizer and pre-tokenizer, which chat tem
 end a reply, how the BOS is handled, how thinking is switched, how the output is parsed into reasoning, content and tool
 calls, which sampling the model asks for, and the facts the server needs about the engine's vocabulary.
 
-    "family": "glm5" | "deepseek4" | "deepseek41" | "mimo2" | "hy4" | "ernie55" | "inkling2" | "ling3" | "ling32"  in strata-<model>.json
+    "family": "glm5" | "deepseek4" | "deepseek41" | "mimo2" | "hy4" | "ernie55" | "inkling2" | "ling3" | "ling32" | "mistral5"  in strata-<model>.json
 
 A config without `family` (or with "qwen3.8-flash-next") is the Qwen3.8-Flash-Next path exactly as before: serve/server.py
 then never touches this module's objects (`from_config` returns None) and uses tools/strata_tokenizer.py, serve/frontend.py's
@@ -417,6 +417,79 @@ class Ling3(FamilySpec):
         return max_rows(limit, lim) if size is None else image_rows(size[0], size[1], limit, lim)
 
 
+MISTRAL5_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.[/THINK]"
+
+
+def _mistral_tools_json(tools) -> str:
+    """The tools as mistral_common's InstructTokenizerV2/V15 write them: Tool.from_openai, then model_dump without
+    function.strict - {"type": "function", "function": {"name", "description" ("" when missing), "parameters" ({} when
+    missing)}} in that order, the client's other keys dropped.  (A bare function dict is taken as its tool's function.)"""
+    import json
+    cleaned = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t["function"] if isinstance(t.get("function"), dict) else t
+        desc, params = fn.get("description"), fn.get("parameters")
+        cleaned.append({"type": "function", "function": {"name": fn.get("name"),
+                                                         "description": "" if desc is None else desc,
+                                                         "parameters": {} if params is None else params}})
+    return json.dumps(cleaned, ensure_ascii=False)
+
+
+def _mistral_args_json(value) -> str:
+    """Serialize past tool call arguments matching mistral_common InstructTokenizerV13/V15."""
+    import json
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            parsed = value
+        return json.dumps(parsed, ensure_ascii=False)
+    return json.dumps(value if value is not None else {}, ensure_ascii=False)
+
+
+@dataclass(frozen=True)
+class Mistral5(FamilySpec):
+    """Mistral 5 (NemoChonk Nano & Flash, arch mistral5, Tekken v15).
+    Reasoning is controlled via `[MODEL_SETTINGS]{"reasoning_effort": "low"|"high"|"max"}[/MODEL_SETTINGS]` on the
+    first user message (default `high`). Setting `enable_thinking=False` maps to `low` and prefills `[THINK][/THINK]`."""
+
+    EFFORTS = {"low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
+
+    def load_template(self, path=None):
+        from serve.family_template import FamilyChatTemplate
+        return FamilyChatTemplate(ROOT / "serve" / "family_templates" / self.template_file, self)
+
+    def thinking_on(self, kwargs):
+        if kwargs.get("enable_thinking") is False:
+            return False
+        if kwargs.get("reasoning_effort") in ("none", "off", "disabled"):
+            return False
+        return True
+
+    def thinking_kwargs(self, kwargs):
+        if not self.thinking_on(kwargs):
+            return {"reasoning_effort": "low"}
+        level = kwargs.get("reasoning_effort")
+        if level is None:
+            return {"reasoning_effort": "high"}
+        if isinstance(level, str) and level in self.EFFORTS:
+            return {"reasoning_effort": self.EFFORTS[level]}
+        raise ValueError(f"unknown reasoning effort {level!r}: Mistral 5 takes low, medium, high, xhigh, or max")
+
+    def generation_tail(self, kwargs):
+        return "" if self.thinking_on(kwargs) else "[THINK][/THINK]"
+
+    def image_rows(self, size, vision):
+        if not self.vision_ready:
+            return None
+        from serve.vision_mistral5_plan import image_rows, max_rows, processor_limits
+        lim = processor_limits(vision.get("model"))
+        limit = int(vision.get("max_tokens") or 0)
+        return max_rows(limit, lim) if size is None else image_rows(size[0], size[1], limit, lim)
+
+
 # ------------------------------------------------------------------------------------------------ the registry
 def _from_json(value):
     import json
@@ -641,6 +714,30 @@ register(Ling3(
     reasoning_turns=True,
     reasoning_wrap_up=THINK_WRAP_UP,
     template_filters={"from_json": _from_json}, parser_name="ling3"))
+
+
+register(Mistral5(
+    key="mistral5", title="Mistral 5 Nano (NemoChonk)", model_name="mistral-5-nano", arch="mistral5", pre="tekken",
+    tokenizer_dir="mistral5", template_file="mistral5.jinja", n_vocab=262144,
+    bos_id=1, add_bos=False,                                             # <s>
+    eos_ids=(2,), eog_ids=(2,),                                          # </s>
+    # [INST] / [/INST] and [TOOL_RESULTS] / [/TOOL_RESULTS]: a prompt ends with a closer (no assistant opener), so the closers
+    # put the engine's last-turn checkpoint and its park rule at the prompt's end, as other families' assistant openers do
+    turn_token_ids=(3, 4, 7, 8),
+    image_marker_ids={"image_pad": 10, "image_break": 12, "image_end": 13},
+    image_tokens=(None, "[IMG]", 10),
+    vision_ready=True, image_lead_pads=0, vision_optional=True, vision_engine=True,
+    thinking_default=True,
+    default_sampling={"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "top_k": 0},
+    full_vocab=True,
+    dialect={"late_system": True, "reasoning_field": True, "think_split": ("[THINK]", "[/THINK]"), "v15_users": True,
+             "efforts": {"none": None, "off": None, "disabled": None, "false": None, "minimal": "low",
+                         "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}},
+    reasoning_turns=True,
+    reasoning_wrap_up=MISTRAL5_WRAP_UP,
+    template_filters={"from_json": _from_json, "mistral_tools_json": _mistral_tools_json,
+                      "mistral_args_json": _mistral_args_json},
+    parser_name="mistral5"))
 
 
 def get(key: str | None) -> FamilySpec | None:

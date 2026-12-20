@@ -45,8 +45,9 @@ namespace strata::kernels::cpu {
 /// One expert evaluation.  `act` is SHARED and read-only across the whole batch - that sharing is the point
 /// of `s2_expert_vnni_q` and it is what saves 480 redundant activation conversions per token.
 /// moex: the widest expert intermediate the native split path buffers (FF = 640 is Qwen3.8's; 2048 is GLM-5.3-Flash's
-/// and DeepSeek-V4-Flash's; 2304 DeepSeek-V4.1-Flash's).  Only the buffers' size: every narrower model computes the same.
-inline constexpr int kPoolMaxFF = 2304;
+/// and DeepSeek-V4-Flash's; 2304 DeepSeek-V4.1-Flash's; 4096 Mistral 5 Nano's; 7168 Mistral 5 Flash's).
+/// Only the buffers' size: every narrower model computes the same.
+inline constexpr int kPoolMaxFF = 7168;
 
 struct ExpertJob {
     const uint8_t* blob = nullptr;   ///< one 1,382,400-byte expert

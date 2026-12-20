@@ -2379,6 +2379,25 @@ __device__ __noinline__ float e4m3_sa(uint32_t q, uint32_t sa) {   // (out of li
 }
 /// The scale byte without its mark (bit 7: the block holds an exponent-0 code; Engine::Impl's fp8_block sets it at load).
 constexpr uint32_t kFp8ScaleMask = 0x7Fu;
+/// moex (the Mistral 5 hill-climb): e4m3_sa's value for EVERY code by one multiply - the warp kernels' MI variants decode each
+/// weight with it (Mistral 5's FP8 matrices hold exact zeros in most of their blocks, which marks them, so e4m3_sa's
+/// out-of-line call a weight would be the common case).  The code's sign, exponent and mantissa bits where an F32's
+/// are (exponent E: 2^(E - 127) (1 + m/8); an exponent-0 code the F32 denormal m 2^-129, exactly), times the block's power of
+/// two 2^(S - 7) (fp8_sm: a normal float for every scale byte S in [10, 127], all fp8_block makes): one exact product, the same
+/// float as e4m3_sa and as the branch-free decode it replaced for every code at every such S (checked: 256 codes x S 10..127).
+/// The multiply is PTX mul.rn.f32 - never .ftz, whatever the build's flags - so the denormal operand is kept.  About half the
+/// instructions a weight of the branch-free decode it replaced
+__device__ __forceinline__ float fp8_sm(uint32_t sb) { return __uint_as_float(((sb & kFp8ScaleMask) + 120u) << 23); }
+__device__ __forceinline__ float e4m3_sm(uint32_t q, float sm) {
+    const float v = __uint_as_float(((q & 0x80u) << 24) | ((q & 0x7Fu) << 20));
+#if defined(__HIPCC__)
+    return v * sm;
+#else
+    float r;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(v), "f"(sm));
+    return r;
+#endif
+}
 __global__ void __launch_bounds__(256) gemv_fp8_w_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
                                                          const float* __restrict__ x, float* __restrict__ y, int n_in, int n_out,
                                                          int T) {
@@ -2526,7 +2545,7 @@ __global__ void __launch_bounds__(256) gemv_fp8_rows_kernel(const uint8_t* __res
 /// total sits in lanes 4 w .. 4 w + 3.  An add takes the same two operands at every step (IEEE addition commutes), so every
 /// output is the row kernels' to the bit (fp8_gemv_bench, ERNIE's shapes).  The row kernels stage each row in shared memory
 /// and sync twice a tile: ERNIE's decode ran them at 190-460 GB/s (q_a 4.3 MB 13.9 us, q_b 34.6 MB 80.7 us).
-template <int R>
+template <int R, bool MI = false>
 __global__ void __launch_bounds__(256) gemv_fp8_warp_kernel(const uint8_t* W, const uint8_t* S, const float* x, float* y,
                                                             int n_in, int n_out) {
     // R rows a warp (rows r0 .. r0 + R - 1 share each step's 8 inputs); a row past n_out reads row r0's bytes again and is
@@ -2571,7 +2590,11 @@ __global__ void __launch_bounds__(256) gemv_fp8_warp_kernel(const uint8_t* W, co
         for (int r = 0; r < R; ++r) {
             const uint32_t sa = ((sb[r] & kFp8ScaleMask) - 7u) << 23;
             float wv[8];
-            if (__builtin_expect((sb[r] & 0x80u) != 0u, 0)) {   // a block with an exponent-0 code: the general decode
+            if constexpr (MI) {   // every weight by the inline general decode (the same values; e4m3_sm)
+                const float sm = fp8_sm(sb[r]);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) wv[j] = e4m3_sm(((j < 4 ? qq[r].x : qq[r].y) >> (8 * (j & 3))) & 0xFFu, sm);
+            } else if (__builtin_expect((sb[r] & 0x80u) != 0u, 0)) {   // a block with an exponent-0 code: the general decode
 #pragma unroll
                 for (int j = 0; j < 8; ++j) wv[j] = e4m3_sa(((j < 4 ? qq[r].x : qq[r].y) >> (8 * (j & 3))) & 0xFFu, sa);
             } else {
@@ -2608,7 +2631,7 @@ __global__ void __launch_bounds__(256) gemv_fp8_warp_kernel(const uint8_t* W, co
 /// (row, column) sum keeps the row kernels' order (their acc[r * TT + t] += wv * x[t]: thread t's values in turn, warp_sum's
 /// tree, the 8 warps from 0.0f), so the bits are theirs.  The row kernels took 2.4-4x their one-column time for 4-8 columns
 /// (fp8_gemv_bench: q_b 96 -> 228 / 368 / 380 us) though the weights are read once.
-template <int TT>
+template <int TT, bool MI = false>
 __global__ void __launch_bounds__(256) gemv_fp8_warp_t_kernel(const uint8_t* W, const uint8_t* S, const float* x, float* y,
                                                               int n_in, int n_out, int T) {
     const int lane = threadIdx.x & 31;
@@ -2633,7 +2656,11 @@ __global__ void __launch_bounds__(256) gemv_fp8_warp_t_kernel(const uint8_t* W, 
         const uint32_t sb = __ldg(sr + (i0 >> 5));
         const uint32_t sa = ((sb & kFp8ScaleMask) - 7u) << 23;
         float wv[8];
-        if (__builtin_expect((sb & 0x80u) != 0u, 0)) {
+        if constexpr (MI) {   // every weight by the inline general decode (the same values; e4m3_sm)
+            const float sm = fp8_sm(sb);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) wv[j] = e4m3_sm(((j < 4 ? qq.x : qq.y) >> (8 * (j & 3))) & 0xFFu, sm);
+        } else if (__builtin_expect((sb & 0x80u) != 0u, 0)) {
 #pragma unroll
             for (int j = 0; j < 8; ++j) wv[j] = e4m3_sa(((j < 4 ? qq.x : qq.y) >> (8 * (j & 3))) & 0xFFu, sa);
         } else {
@@ -2668,6 +2695,80 @@ __global__ void __launch_bounds__(256) gemv_fp8_warp_t_kernel(const uint8_t* W, 
 #pragma unroll
         for (int w = 0; w < 8; ++w) v += __shfl_sync(0xffffffffu, wt, 4 * w);
         if (lane == 0) y[(size_t) t * n_out + row] = v;
+    }
+}
+
+/// moex (Mistral 5): gemv_fp8_warp_t_kernel<TT, true> with two rows a warp - each step's inputs loaded once for both rows;
+/// each row's weights, partials (acc += w x in step order), shuffles and sums are that kernel's, so every output is its bits.
+/// A second row past n_out reads the first row's bytes and is not written.
+template <int TT>
+__global__ void __launch_bounds__(256) gemv_fp8_warp_t2r_kernel(const uint8_t* W, const uint8_t* S, const float* x, float* y,
+                                                                int n_in, int n_out, int T) {
+    const int lane = threadIdx.x & 31;
+    const int r0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 2;
+    if (r0 >= n_out) return;   // (the whole warp)
+    const uint8_t* __restrict__ wr[2];
+    const uint8_t* __restrict__ sr[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = r0 + r < n_out ? r0 + r : r0;
+        wr[r] = W + (size_t) row * n_in;
+        sr[r] = S + (size_t) row * (n_in >> 5);
+    }
+    float acc[2][TT][8];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int t = 0; t < TT; ++t)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[r][t][j] = 0.0f;
+    for (int i0 = 8 * lane; i0 < n_in; i0 += 256) {
+        uint2 qq[2];
+        uint32_t sb[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            qq[r] = __ldg(reinterpret_cast<const uint2*>(wr[r] + i0));
+            sb[r] = __ldg(sr[r] + (i0 >> 5));
+        }
+        float wv[2][8];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const float sm = fp8_sm(sb[r]);   // (e4m3_sm: e4m3_sa's values)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) wv[r][j] = e4m3_sm(((j < 4 ? qq[r].x : qq[r].y) >> (8 * (j & 3))) & 0xFFu, sm);
+        }
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            if (t < T) {
+                const float4 xa = __ldg(reinterpret_cast<const float4*>(x + (size_t) t * n_in + i0));
+                const float4 xb = __ldg(reinterpret_cast<const float4*>(x + (size_t) t * n_in + i0 + 4));
+                const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+                for (int r = 0; r < 2; ++r)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[r][t][j] += wv[r][j] * xv[j];
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        if (r0 + r >= n_out) break;   // (warp-uniform)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            if (t >= T) break;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[r][t][j] += __shfl_xor_sync(0xffffffffu, acc[r][t][j], 2);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[r][t][j] += __shfl_xor_sync(0xffffffffu, acc[r][t][j], 1);
+            const float s4a = acc[r][t][0] + acc[r][t][4], s4b = acc[r][t][2] + acc[r][t][6], s4c = acc[r][t][1] + acc[r][t][5],
+                        s4d = acc[r][t][3] + acc[r][t][7];
+            const float s2a = s4a + s4b, s2b = s4c + s4d;
+            const float wt = s2a + s2b;
+            float v = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) v += __shfl_sync(0xffffffffu, wt, 4 * w);
+            if (lane == 0) y[(size_t) t * n_out + r0 + r] = v;
+        }
     }
 }
 
@@ -3632,8 +3733,10 @@ gemv_pair_fast_kernel(const void* __restrict__ wa, const uint8_t* __restrict__ s
 
 /// Pure IEEE-754 FP32 multi-row FP8 warp GEMV for multi-token verify windows (T = 2..8):
 /// exact E4M3 weights, exact FP32 activations (zero TF32/BF16 truncation), 1 accumulator per (row, col), R rows per warp.
-template <int R, int TT>
-__global__ void __launch_bounds__(256)
+/// (moex: WPB warps a block - 8 as before; the FP8_PIPE rule's 2 for some shapes. The block holds WPB * R rows; each row's
+/// sums are its warp's, so any WPB gives the same bits)
+template <int R, int TT, int WPB = 8>
+__global__ void __launch_bounds__(WPB * 32)
 gemv_fp8_fast_f32_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
                          const float* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
     if (gridDim.y > 1) {
@@ -3645,7 +3748,7 @@ gemv_fp8_fast_f32_kernel(const uint8_t* __restrict__ W, const uint8_t* __restric
     }
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int r0 = (int) blockIdx.x * (8 * R) + warp * R;
+    const int r0 = (int) blockIdx.x * (WPB * R) + warp * R;
     if (r0 >= n_out) return;
     const uint8_t* wr[R];
     const uint8_t* sr[R];
@@ -3705,6 +3808,126 @@ gemv_fp8_fast_f32_kernel(const uint8_t* __restrict__ W, const uint8_t* __restric
 #pragma unroll
                 for (int j = 0; j < 8; ++j) acc[r][t] += wv[r][j] * xv[j];
         }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r0 + r >= n_out) break;
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            const float sum = warp_sum(acc[r][t]);
+            if (lane == 0) y[(size_t) t * n_out + r0 + r] = sum;
+        }
+    }
+}
+
+/// moex: gemv_fp8_fast_f32_kernel's sums with the loads moved ahead - the next 256-column chunk's weights and scales are
+/// loaded before the current chunk's decode, and with PX the window's inputs for the current chunk before it too. Every
+/// accumulator takes the same products in the same order (the decode and the sums are the kernel above's lines), so the
+/// output is its to the bit for any R; the launcher picks R and PX per shape (STRATA_X_FP8_PIPE).
+template <int R, int TT, bool PX, int WPB = 8>
+__global__ void __launch_bounds__(WPB * 32)
+gemv_fp8_fast_f32_pipe_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+                              const float* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
+    if (gridDim.y > 1) {
+        const size_t h = blockIdx.y;
+        W += h * (size_t) n_out * n_in;
+        S += h * ((size_t) n_out * n_in >> 5);
+        x += h * (size_t) TT * n_in;
+        y += h * (size_t) TT * n_out;
+    }
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r0 = (int) blockIdx.x * (WPB * R) + warp * R;
+    if (r0 >= n_out) return;
+    const uint8_t* wr[R];
+    const uint8_t* sr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = (r0 + r < n_out) ? (r0 + r) : (n_out - 1);
+        wr[r] = W + (size_t) row * n_in;
+        sr[r] = S + (size_t) row * (n_in >> 5);
+    }
+    float acc[R][TT];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) acc[r][t] = 0.0f;
+    int i0 = 8 * lane;
+    uint2 qq[R];
+    uint32_t sb[R];
+    if (i0 < n_in) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            qq[r] = __ldg(reinterpret_cast<const uint2*>(wr[r] + i0));
+            sb[r] = __ldg(sr[r] + (i0 >> 5));
+        }
+    }
+    for (; i0 < n_in; i0 += 256) {
+        uint2 qn[R];
+        uint32_t sn[R];
+        const int i1 = i0 + 256;
+        if (i1 < n_in) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                qn[r] = __ldg(reinterpret_cast<const uint2*>(wr[r] + i1));
+                sn[r] = __ldg(sr[r] + (i1 >> 5));
+            }
+        }
+        float xs[PX ? TT : 1][8];
+        if constexpr (PX) {
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                const float* xt = x + (size_t) t * n_in + i0;
+                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt));
+                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + 4));
+                xs[t][0] = xa.x; xs[t][1] = xa.y; xs[t][2] = xa.z; xs[t][3] = xa.w;
+                xs[t][4] = xb.x; xs[t][5] = xb.y; xs[t][6] = xb.z; xs[t][7] = xb.w;
+            }
+        }
+        float wv[R][8];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (__builtin_expect((sb[r] & 0x80u) != 0u, 0)) {
+                const uint32_t sa = ((sb[r] & kFp8ScaleMask) - 7u) << 23;
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    wv[r][j] = e4m3_sa(((j < 4 ? qq[r].x : qq[r].y) >> (8 * (j & 3))) & 0xFFu, sa);
+            } else {
+                const uint32_t sa16 = ((sb[r] & kFp8ScaleMask) - 7u) << 7;
+                const uint32_t sa16x2 = sa16 | (sa16 << 16);
+                const uint32_t p0 = __byte_perm(qq[r].x, 0, 0x4140);
+                const uint32_t b0 = ((p0 & 0x007F007Fu) * 16u + sa16x2) | ((p0 << 8) & 0x80008000u);
+                wv[r][0] = __uint_as_float(b0 << 16); wv[r][1] = __uint_as_float(b0 & 0xFFFF0000u);
+                const uint32_t p1 = __byte_perm(qq[r].x, 0, 0x4342);
+                const uint32_t b1 = ((p1 & 0x007F007Fu) * 16u + sa16x2) | ((p1 << 8) & 0x80008000u);
+                wv[r][2] = __uint_as_float(b1 << 16); wv[r][3] = __uint_as_float(b1 & 0xFFFF0000u);
+                const uint32_t p2 = __byte_perm(qq[r].y, 0, 0x4140);
+                const uint32_t b2 = ((p2 & 0x007F007Fu) * 16u + sa16x2) | ((p2 << 8) & 0x80008000u);
+                wv[r][4] = __uint_as_float(b2 << 16); wv[r][5] = __uint_as_float(b2 & 0xFFFF0000u);
+                const uint32_t p3 = __byte_perm(qq[r].y, 0, 0x4342);
+                const uint32_t b3 = ((p3 & 0x007F007Fu) * 16u + sa16x2) | ((p3 << 8) & 0x80008000u);
+                wv[r][6] = __uint_as_float(b3 << 16); wv[r][7] = __uint_as_float(b3 & 0xFFFF0000u);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            float xv[8];
+            if constexpr (PX) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) xv[j] = xs[t][j];
+            } else {
+                const float* xt = x + (size_t) t * n_in + i0;
+                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt));
+                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + 4));
+                xv[0] = xa.x; xv[1] = xa.y; xv[2] = xa.z; xv[3] = xa.w; xv[4] = xb.x; xv[5] = xb.y; xv[6] = xb.z; xv[7] = xb.w;
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[r][t] += wv[r][j] * xv[j];
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) { qq[r] = qn[r]; sb[r] = sn[r]; }
     }
 #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -4189,6 +4412,236 @@ __global__ void permute_abc_gate_kernel(const float* __restrict__ src, const flo
 __global__ void gate_mul_epilogue_kernel(float* __restrict__ y, const float* __restrict__ g, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __fmul_rn(y[i], __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-g[i]))));
+}
+
+/// moex (the Mistral 5 hill-climb): several projections of one input in ONE launch - segment k's blocks are
+/// [first[k], first[k + 1]) and each block runs the code of the kernel that segment's own call would run (the kernels
+/// below copy those kernels' bodies), so every output is that call's bit for bit.  A decode window's small matrices
+/// (Mistral 5's attention k and v: 256 rows, 16 blocks of 8 warps) then share a large one's launch instead of running
+/// alone on a few SMs, and a layer's projections of one input cost one launch's ramp and tail instead of six
+struct MultiArgs {
+    const void* W[kMultiMax];
+    const uint8_t* S[kMultiMax];
+    float* y[kMultiMax];
+    int n_out[kMultiMax];
+    int ldy[kMultiMax];   // (floats between two tokens' outputs)
+    int first[kMultiMax + 1];
+    int n;
+};
+
+__device__ __forceinline__ int multi_seg(const MultiArgs& a) {
+    int k = 0;
+    while (k + 1 < a.n && (int) blockIdx.x >= a.first[k + 1]) ++k;
+    return k;
+}
+
+/// gemv_bf16_w1_pre_kernel<PT>'s code (one column), a block a row of its segment
+template <int PT>
+__global__ void __launch_bounds__(256) gemv_bf16_multi_w1_kernel(const MultiArgs a, const float* __restrict__ x, int n_in) {
+    __shared__ float red[8];
+    const int k = multi_seg(a);
+    const int row = (int) blockIdx.x - a.first[k];
+    float* __restrict__ y = a.y[k];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint16_t* wr = static_cast<const uint16_t*>(a.W[k]) + (size_t) row * n_in;
+    float wv[PT], xv[PT];
+#pragma unroll
+    for (int j = 0; j < PT; ++j) {
+        const int i = threadIdx.x + 256 * j;
+        wv[j] = i < n_in ? bf16_up(wr[i]) : 0.0f;
+        xv[j] = i < n_in ? x[i] : 0.0f;
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < PT; ++j)
+        if (threadIdx.x + 256 * j < n_in) acc += wv[j] * xv[j];
+    const float v = warp_sum(acc);
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) s += red[w];
+        y[row] = s;
+    }
+}
+
+/// gemv_bf16_wn_pre_kernel<PT, NC>'s code (2 .. 8 columns), a block a row of its segment
+template <int PT, int NC>
+__global__ void __launch_bounds__(256) gemv_bf16_multi_wn_kernel(const MultiArgs a, const float* __restrict__ x, int n_in) {
+    __shared__ float red[8][8];
+    const int k = multi_seg(a);
+    const int row = (int) blockIdx.x - a.first[k];
+    float* __restrict__ y = a.y[k];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint16_t* wr = static_cast<const uint16_t*>(a.W[k]) + (size_t) row * n_in;
+    float wv[PT];
+#pragma unroll
+    for (int j = 0; j < PT; ++j) {
+        const int i = threadIdx.x + 256 * j;
+        wv[j] = i < n_in ? bf16_up(wr[i]) : 0.0f;
+    }
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        const float* xt = x + (size_t) t * n_in;
+#pragma unroll
+        for (int j = 0; j < PT; ++j) {
+            const int i = threadIdx.x + 256 * j;
+            if (i < n_in) acc[t] += wv[j] * xt[i];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) red[t][warp] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < NC) {
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) v += red[threadIdx.x][w];
+        y[(size_t) threadIdx.x * a.ldy[k] + row] = v;
+    }
+}
+
+/// gemv_fp8_warp_kernel<R, true>'s code (one column, every weight by the inline decode), R rows a warp of its segment
+template <int R>
+__global__ void __launch_bounds__(256) gemv_fp8_multi_w1_kernel(const MultiArgs a, const float* x, int n_in) {
+    const int k = multi_seg(a);
+    const int n_out = a.n_out[k];
+    const uint8_t* W = static_cast<const uint8_t*>(a.W[k]);
+    const uint8_t* S = a.S[k];
+    float* y = a.y[k];
+    const int lane = threadIdx.x & 31;
+    const int r0 = (((int) blockIdx.x - a.first[k]) * 8 + (threadIdx.x >> 5)) * R;
+    if (r0 >= n_out) return;   // (the whole warp)
+    const uint8_t* __restrict__ wr[R];
+    const uint8_t* __restrict__ sr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = r0 + r < n_out ? r0 + r : r0;
+        wr[r] = W + (size_t) row * n_in;
+        sr[r] = S + (size_t) row * (n_in >> 5);
+    }
+    float acc[R][8];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[r][j] = 0.0f;
+#pragma unroll 2
+    for (int i0 = 8 * lane; i0 < n_in; i0 += 256) {
+        const float4 xa = __ldg(reinterpret_cast<const float4*>(x + i0));
+        const float4 xb = __ldg(reinterpret_cast<const float4*>(x + i0 + 4));
+        const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+        uint2 qq[R];
+        uint32_t sb[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            qq[r] = __ldg(reinterpret_cast<const uint2*>(wr[r] + i0));
+            sb[r] = __ldg(sr[r] + (i0 >> 5));
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float sm = fp8_sm(sb[r]);   // (e4m3_sm: e4m3_sa's values)
+            float wv[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) wv[j] = e4m3_sm(((j < 4 ? qq[r].x : qq[r].y) >> (8 * (j & 3))) & 0xFFu, sm);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[r][j] += wv[j] * xv[j];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[r][j] += __shfl_xor_sync(0xffffffffu, acc[r][j], 2);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[r][j] += __shfl_xor_sync(0xffffffffu, acc[r][j], 1);
+        const float s4a = acc[r][0] + acc[r][4], s4b = acc[r][2] + acc[r][6], s4c = acc[r][1] + acc[r][5], s4d = acc[r][3] + acc[r][7];
+        const float s2a = s4a + s4b, s2b = s4c + s4d;
+        const float wt = s2a + s2b;
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) v += __shfl_sync(0xffffffffu, wt, 4 * w);
+        if (lane == 0 && r0 + r < n_out) y[r0 + r] = v;
+    }
+}
+
+/// gemv_fp8_warp_t2r_kernel<TT>'s code (T <= TT columns, the inline decode) with RW rows a warp (two: t2r; one: the window
+/// kernel gemv_fp8_warp_t_kernel<TT, true> - every row's sums are the same either way), its segment's rows
+template <int TT, int RW>
+__global__ void __launch_bounds__(256) gemv_fp8_multi_t2r_kernel(const MultiArgs a, const float* x, int n_in, int T) {
+    const int k = multi_seg(a);
+    const int n_out = a.n_out[k];
+    const uint8_t* W = static_cast<const uint8_t*>(a.W[k]);
+    const uint8_t* S = a.S[k];
+    float* y = a.y[k];
+    const int lane = threadIdx.x & 31;
+    const int r0 = (((int) blockIdx.x - a.first[k]) * 8 + (threadIdx.x >> 5)) * RW;
+    if (r0 >= n_out) return;   // (the whole warp)
+    const uint8_t* __restrict__ wr[RW];
+    const uint8_t* __restrict__ sr[RW];
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        const int row = r0 + r < n_out ? r0 + r : r0;
+        wr[r] = W + (size_t) row * n_in;
+        sr[r] = S + (size_t) row * (n_in >> 5);
+    }
+    float acc[RW][TT][8];
+#pragma unroll
+    for (int r = 0; r < RW; ++r)
+#pragma unroll
+        for (int t = 0; t < TT; ++t)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[r][t][j] = 0.0f;
+    for (int i0 = 8 * lane; i0 < n_in; i0 += 256) {
+        uint2 qq[RW];
+        uint32_t sb[RW];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            qq[r] = __ldg(reinterpret_cast<const uint2*>(wr[r] + i0));
+            sb[r] = __ldg(sr[r] + (i0 >> 5));
+        }
+        float wv[RW][8];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const float sm = fp8_sm(sb[r]);   // (e4m3_sm: e4m3_sa's values)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) wv[r][j] = e4m3_sm(((j < 4 ? qq[r].x : qq[r].y) >> (8 * (j & 3))) & 0xFFu, sm);
+        }
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            if (t < T) {
+                const float4 xa = __ldg(reinterpret_cast<const float4*>(x + (size_t) t * n_in + i0));
+                const float4 xb = __ldg(reinterpret_cast<const float4*>(x + (size_t) t * n_in + i0 + 4));
+                const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+                for (int r = 0; r < RW; ++r)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[r][t][j] += wv[r][j] * xv[j];
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        if (r0 + r >= n_out) break;   // (warp-uniform)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            if (t >= T) break;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[r][t][j] += __shfl_xor_sync(0xffffffffu, acc[r][t][j], 2);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[r][t][j] += __shfl_xor_sync(0xffffffffu, acc[r][t][j], 1);
+            const float s4a = acc[r][t][0] + acc[r][t][4], s4b = acc[r][t][2] + acc[r][t][6], s4c = acc[r][t][1] + acc[r][t][5],
+                        s4d = acc[r][t][3] + acc[r][t][7];
+            const float s2a = s4a + s4b, s2b = s4c + s4d;
+            const float wt = s2a + s2b;
+            float v = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) v += __shfl_sync(0xffffffffu, wt, 4 * w);
+            if (lane == 0) y[(size_t) t * a.ldy[k] + r0 + r] = v;
+        }
+    }
 }
 
 }  // namespace
@@ -5124,6 +5577,32 @@ int g_bf16_pre = -1;   // moex: an engine's default for the one-column preload (
 }
 
 void gemv_bf16_w_preload_default(bool on) { g_bf16_pre = on ? 1 : 0; }
+
+namespace {
+int g_bf16_warp_short = 0;   // moex: an engine's default for short-row BF16 matrices one warp a row (Mistral 5: on)
+}
+void gemv_bf16_warp_short_default(bool on) { g_bf16_warp_short = on ? 1 : 0; }
+static bool bf16_warp_short() {
+    static const int env = [] { const char* e = std::getenv("STRATA_X_BF16_WARP_SHORT"); return e ? (e[0] == '1' ? 1 : 0) : -1; }();
+    return env >= 0 ? env == 1 : g_bf16_warp_short == 1;
+}
+
+namespace {
+int g_fp8_mi = 0;   // moex: an engine's default for the FP8 warp kernels' inline decode of every weight (Mistral 5: on)
+}
+void gemv_fp8_marked_inline_default(bool on) { g_fp8_mi = on ? 1 : 0; }
+static bool fp8_mi() {
+    static const int env = [] { const char* e = std::getenv("STRATA_X_FP8_INLINE"); return e ? (e[0] == '1' ? 1 : 0) : -1; }();
+    return env >= 0 ? env == 1 : g_fp8_mi == 1;
+}
+namespace {
+int g_fp8_pipe = 0;   // moex: an engine's default for the FP8 GEMVs' per-shape kernel choice (DeepSeek-V4.1: on)
+}
+void gemv_fp8_pipe_default(bool on) { g_fp8_pipe = on ? 1 : 0; }
+static bool fp8_pipe() {
+    static const int env = [] { const char* e = std::getenv("STRATA_X_FP8_PIPE"); return e ? (e[0] == '1' ? 1 : 0) : -1; }();
+    return env >= 0 ? env == 1 : g_fp8_pipe == 1;
+}
 static bool bf16_pre_default() { return g_bf16_pre == 1; }
 
 /// moex (the hill-climb): y_a = A x and y_b = B x in one launch (gemv_pair_kernel) where both rows' kernels are the ones a
@@ -5247,6 +5726,24 @@ void gemv_bf16_w(const uint16_t* W, const float* x, float* y, int n_in, int n_ou
             }
         }
     }
+#if !defined(__HIPCC__)
+    // moex (the Mistral 5 hill-climb; the engine's default, STRATA_X_BF16_WARP_SHORT): rows of at most 2,048 values one warp a
+    // row - gemv_bf16_warp_t_kernel, whose bits are the preload kernels' (the same values a thread sums, in the same order, and
+    // the same reduction tree): the preload kernels' 256 threads a row leave short rows mostly idle; rows of 3,072 values
+    // keep the preload kernels (there the warp's was the slower)
+    if (pre && bf16_warp_short() && T >= 1 && T <= 8 && n_in <= 2048 && (n_in & 255) == 0 &&
+        (reinterpret_cast<uintptr_t>(W) & 15u) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0) {
+        const unsigned nb = (unsigned) ((n_out + 7) / 8);
+        switch (T) {
+#define STRATA_BF16_WARP_SHORT(NC) case NC: gemv_bf16_warp_t_kernel<NC><<<nb, 256, 0, st(stream)>>>(W, x, y, n_in, n_out); break;
+            STRATA_BF16_WARP_SHORT(1) STRATA_BF16_WARP_SHORT(2) STRATA_BF16_WARP_SHORT(3) STRATA_BF16_WARP_SHORT(4)
+            STRATA_BF16_WARP_SHORT(5) STRATA_BF16_WARP_SHORT(6) STRATA_BF16_WARP_SHORT(7) STRATA_BF16_WARP_SHORT(8)
+#undef STRATA_BF16_WARP_SHORT
+        }
+        check_launch("gemv_bf16_w (warp, short rows)");
+        return;
+    }
+#endif
     if (pre && T == 1 && n_in <= 256 * 20) {
         if (n_in <= 256 * 4) gemv_bf16_w1_pre_kernel<4><<<n_out, 256, 0, st(stream)>>>(W, x, y, n_in);
         else gemv_bf16_w1_pre_kernel<20><<<n_out, 256, 0, st(stream)>>>(W, x, y, n_in);
@@ -5436,9 +5933,76 @@ static bool fp8_mma_launch(const uint8_t* W, const uint8_t* S, const float* x, f
         } else if (n_in >= 8192) {
             R = (T == 3 || T == 4) ? 4 : 2;
         }
-        const dim3 g((unsigned) ((n_out + 8 * R - 1) / (8 * R)), (unsigned) H);
+        // moex (STRATA_X_FP8_PIPE; DeepSeek-V4.1's default): the same sums by gemv_fp8_fast_f32_pipe_kernel (pv 1: weights
+        // loaded a chunk ahead; 2: the inputs ahead too) and rows a warp per shape class - each class's fastest choice on an
+        // RTX 3080 (moex/tools/dsv41/fp8_gemv_bench.cu, DeepSeek-V4.1's projections); R groups rows only, so any R gives the
+        // same bits
+        int pv = 0, wpb = 8;
+        if (fp8_pipe()) {
+            // (moex, the 1214 hill-climb: 2 warps a block where the window's shapes ran faster that way - small grids keep
+            // more SMs busy - each shape class's choice measured against the 8-warp one, interleaved, bit for bit, T 2-8:
+            // q_a, q_b, wo_b except T 3 (kept) and the shared expert's; the grouped wo_a and
+            // the engram's kv projection keep theirs)
+            if (eff_out <= 1536) {
+                pv = 2;
+                R = n_out >= 1024 ? (T <= 2 ? 1 : 2) : 1;
+                if (H == 1) wpb = 2;
+                else R = n_out >= 1024 ? (T <= 2 ? 1 : (T <= 5 ? 2 : 4)) : 1;   // (as before)
+            } else if (H > 1) {
+                pv = T <= 7 ? 2 : 0;
+                R = 4;
+            } else if (n_out >= 16384) {
+                if (n_in <= 2048) { pv = 0; R = T <= 3 ? 2 : 4; wpb = 2; }
+                else if (T >= 4) { pv = 1; R = 4; }
+            } else if (n_in >= 8192) {
+                if (T == 3) { pv = 2; R = 2; }
+                else { pv = 2; R = 4; wpb = 2; }
+            } else {
+                pv = 2;
+                R = 2;
+                wpb = 2;
+            }
+        }
+        if (pv == 1) wpb = 8;   // (2-warp blocks: the fast and the inputs-ahead pipe kernels only)
+        const dim3 g((unsigned) ((n_out + wpb * R - 1) / (wpb * R)), (unsigned) H);
         auto launch_r = [&](auto rc) {
             constexpr int RV = decltype(rc)::value;
+            if (wpb == 2) {
+                if (pv == 2) {
+                    switch (T) {
+#define STRATA_FP8_PIPE2_CASE(NC) case NC: gemv_fp8_fast_f32_pipe_kernel<RV, NC, true, 2><<<g, 64, 0, st(stream)>>>(W, S, x, y, n_in, n_out); break;
+                        STRATA_FP8_PIPE2_CASE(2) STRATA_FP8_PIPE2_CASE(3) STRATA_FP8_PIPE2_CASE(4) STRATA_FP8_PIPE2_CASE(5)
+                        STRATA_FP8_PIPE2_CASE(6) STRATA_FP8_PIPE2_CASE(7) STRATA_FP8_PIPE2_CASE(8)
+#undef STRATA_FP8_PIPE2_CASE
+                    }
+                } else {
+                    switch (T) {
+#define STRATA_FP8_FAST2_CASE(NC) case NC: gemv_fp8_fast_f32_kernel<RV, NC, 2><<<g, 64, 0, st(stream)>>>(W, S, x, y, n_in, n_out); break;
+                        STRATA_FP8_FAST2_CASE(2) STRATA_FP8_FAST2_CASE(3) STRATA_FP8_FAST2_CASE(4) STRATA_FP8_FAST2_CASE(5)
+                        STRATA_FP8_FAST2_CASE(6) STRATA_FP8_FAST2_CASE(7) STRATA_FP8_FAST2_CASE(8)
+#undef STRATA_FP8_FAST2_CASE
+                    }
+                }
+                return;
+            }
+            if (pv == 1) {
+                switch (T) {
+#define STRATA_FP8_PIPE_CASE(NC) case NC: gemv_fp8_fast_f32_pipe_kernel<RV, NC, false><<<g, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out); break;
+                    STRATA_FP8_PIPE_CASE(2) STRATA_FP8_PIPE_CASE(3) STRATA_FP8_PIPE_CASE(4) STRATA_FP8_PIPE_CASE(5)
+                    STRATA_FP8_PIPE_CASE(6) STRATA_FP8_PIPE_CASE(7) STRATA_FP8_PIPE_CASE(8)
+#undef STRATA_FP8_PIPE_CASE
+                }
+                return;
+            }
+            if (pv == 2) {
+                switch (T) {
+#define STRATA_FP8_PIPE_CASE(NC) case NC: gemv_fp8_fast_f32_pipe_kernel<RV, NC, true><<<g, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out); break;
+                    STRATA_FP8_PIPE_CASE(2) STRATA_FP8_PIPE_CASE(3) STRATA_FP8_PIPE_CASE(4) STRATA_FP8_PIPE_CASE(5)
+                    STRATA_FP8_PIPE_CASE(6) STRATA_FP8_PIPE_CASE(7) STRATA_FP8_PIPE_CASE(8)
+#undef STRATA_FP8_PIPE_CASE
+                }
+                return;
+            }
             switch (T) {
 #define STRATA_FP8_FAST_CASE(NC) case NC: gemv_fp8_fast_f32_kernel<RV, NC><<<g, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out); break;
                 STRATA_FP8_FAST_CASE(2) STRATA_FP8_FAST_CASE(3) STRATA_FP8_FAST_CASE(4) STRATA_FP8_FAST_CASE(5)
@@ -5504,6 +6068,93 @@ __global__ void __launch_bounds__(256) gemv_fp8_heads_kernel(const uint8_t* __re
                               y + h * (size_t) T * n_out, n_in, n_out, T);
 }
 
+// moex (the Mistral 5 hill-climb): see kernels.hpp
+bool gemv_bf16_multi(const MultiSeg* sg, int n, const float* x, int n_in, int T, void* stream) {
+    static const bool on = [] { const char* e = std::getenv("STRATA_X_MULTI"); return !(e && e[0] == '0'); }();
+    static const int pre_env = [] {   // gemv_bf16_w's choice, made the same way
+        const char* e = std::getenv("STRATA_DSV41_PRELOAD");
+        return e && *e ? (e[0] == '1' ? 1 : 0) : -1;
+    }();
+    static const bool spec_opt = [] {   // (gemv_bf16_w's first branch: other kernels for its tall matrices - not copied here)
+        const char* e = std::getenv("STRATA_SSD_SPEC_OPT");
+        if (!e || !e[0]) e = std::getenv("STRATA_DSV41_SPEC_OPT");
+        return e && e[0] == '1';
+    }();
+    const bool pre = pre_env >= 0 ? pre_env == 1 : g_bf16_pre == 1;
+    // gemv_bf16_w's kernel for each segment alone: T 1 the one-column preload (n_in <= 5120), T 2 .. 8 the columns' (n_in <= 3072)
+    if (!on || !pre || spec_opt || n < 2 || n > kMultiMax || T < 1 || T > 8 || n_in <= 0 || n_in > (T == 1 ? 256 * 20 : 256 * 12))
+        return false;
+    MultiArgs a{};
+    int blocks = 0;
+    for (int k = 0; k < n; ++k) {
+        if (sg[k].n_out <= 0 || !sg[k].W || !sg[k].y) return false;
+        a.W[k] = sg[k].W;
+        a.S[k] = nullptr;
+        a.y[k] = sg[k].y;
+        a.n_out[k] = sg[k].n_out;
+        a.ldy[k] = sg[k].ldy > 0 ? sg[k].ldy : sg[k].n_out;
+        if (a.ldy[k] < sg[k].n_out) return false;
+        a.first[k] = blocks;
+        blocks += sg[k].n_out;
+    }
+    a.first[n] = blocks;
+    a.n = n;
+    const bool small = n_in <= 256 * 4;
+    if (T == 1) {
+        if (small) gemv_bf16_multi_w1_kernel<4><<<blocks, 256, 0, st(stream)>>>(a, x, n_in);
+        else gemv_bf16_multi_w1_kernel<20><<<blocks, 256, 0, st(stream)>>>(a, x, n_in);
+    } else {
+        switch (T) {
+#define STRATA_BF16_MULTI_WN(NC)                                                                                               \
+    case NC:                                                                                                                   \
+        if (small) gemv_bf16_multi_wn_kernel<4, NC><<<blocks, 256, 0, st(stream)>>>(a, x, n_in);                              \
+        else gemv_bf16_multi_wn_kernel<12, NC><<<blocks, 256, 0, st(stream)>>>(a, x, n_in);                                    \
+        break;
+            STRATA_BF16_MULTI_WN(2) STRATA_BF16_MULTI_WN(3) STRATA_BF16_MULTI_WN(4) STRATA_BF16_MULTI_WN(5)
+            STRATA_BF16_MULTI_WN(6) STRATA_BF16_MULTI_WN(7) STRATA_BF16_MULTI_WN(8)
+#undef STRATA_BF16_MULTI_WN
+        }
+    }
+    check_launch("gemv_bf16_multi");
+    return true;
+}
+
+bool gemv_fp8_multi(const MultiSeg* sg, int n, const float* x, int n_in, int T, void* stream) {
+    static const bool on = [] { const char* e = std::getenv("STRATA_X_MULTI"); return !(e && e[0] == '0'); }();
+    // gemv_fp8_w's kernel for each segment alone: with no FP8_MMA mode, the warp kernels with every weight decoded inline
+    // (Mistral 5's default): T 1 gemv_fp8_warp_kernel<R, true> (any R: the same rows' sums), T 2 gemv_fp8_warp_t2r_kernel<2>
+    // or, by gemv_fp8_w's rule, the window kernel gemv_fp8_warp_t_kernel<2, true> (one row a warp; the same bits as t2r)
+    if (!on || n < 2 || n > kMultiMax || T < 1 || T > 2 || n_in <= 0 || n_in % 32 || fp8_mma_mode() != 0 || !fp8_warp_on() ||
+        fp8_rows_env() >= 0 || !fp8_mi() || (reinterpret_cast<uintptr_t>(x) & 15))
+        return false;
+    MultiArgs a{};
+    int blocks = 0;
+    for (int k = 0; k < n; ++k) {
+        if (sg[k].n_out <= 0 || !sg[k].W || !sg[k].S || !sg[k].y || (reinterpret_cast<uintptr_t>(sg[k].W) & 15)) return false;
+        a.W[k] = sg[k].W;
+        a.S[k] = sg[k].S;
+        a.y[k] = sg[k].y;
+        a.n_out[k] = sg[k].n_out;
+        a.ldy[k] = sg[k].ldy > 0 ? sg[k].ldy : sg[k].n_out;
+        if (a.ldy[k] < sg[k].n_out) return false;
+    }
+    // (T 2: one row a warp where the input is at most 3,072 wide and no segment is taller than 4,096 - gemv_fp8_w's rule)
+    bool one = T == 2 && n_in <= 3072;
+    for (int k = 0; k < n; ++k) one = one && sg[k].n_out <= 4096;
+    const int rw = T == 2 && one ? 1 : 2;
+    for (int k = 0; k < n; ++k) {
+        a.first[k] = blocks;
+        blocks += (sg[k].n_out + 8 * rw - 1) / (8 * rw);   // (8 warps a block, rw rows a warp)
+    }
+    a.first[n] = blocks;
+    a.n = n;
+    if (T == 1) gemv_fp8_multi_w1_kernel<2><<<blocks, 256, 0, st(stream)>>>(a, x, n_in);
+    else if (rw == 1) gemv_fp8_multi_t2r_kernel<2, 1><<<blocks, 256, 0, st(stream)>>>(a, x, n_in, T);
+    else gemv_fp8_multi_t2r_kernel<2, 2><<<blocks, 256, 0, st(stream)>>>(a, x, n_in, T);
+    check_launch("gemv_fp8_multi");
+    return true;
+}
+
 void gemv_fp8_heads(const uint8_t* W, const uint8_t* S, const float* x, float* y, int n_in, int n_out, int T, int H,
                     void* stream, const float* gate) {
     if (T < 1 || T > 8 || n_in % 32 || (reinterpret_cast<uintptr_t>(W) & 15)) throw std::runtime_error("gemv_fp8_heads: T 1..8, n_in a multiple of 32, W 16-byte aligned");
@@ -5526,18 +6177,18 @@ void gemv_fp8_heads(const uint8_t* W, const uint8_t* S, const float* x, float* y
     if (T == 1 && H > 1 && fp8_warp_on() && fp8_rows_env() < 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0) {
         const int R = n_out >= 8192 ? 4 : n_out >= 2048 ? 2 : 1;
         const dim3 gw((unsigned) ((n_out + 8 * R - 1) / (8 * R)), (unsigned) H);
-        if (R == 4) gemv_fp8_warp_kernel<4><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out);
-        else if (R == 2) gemv_fp8_warp_kernel<2><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out);
-        else gemv_fp8_warp_kernel<1><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out);
+        if (R == 4) (fp8_mi() ? gemv_fp8_warp_kernel<4, true><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out) : gemv_fp8_warp_kernel<4><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out));
+        else if (R == 2) (fp8_mi() ? gemv_fp8_warp_kernel<2, true><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out) : gemv_fp8_warp_kernel<2><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out));
+        else (fp8_mi() ? gemv_fp8_warp_kernel<1, true><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out) : gemv_fp8_warp_kernel<1><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out));
         check_launch("gemv_fp8_heads (warp)");
         apply_gate();
         return;
     }
     if (T >= 2 && T <= 8 && H > 1 && fp8_warp_on() && fp8_rows_env() < 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0) {
         const dim3 gw((unsigned) ((n_out + 7) / 8), (unsigned) H);
-        if (T <= 2) gemv_fp8_warp_t_kernel<2><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T);
-        else if (T <= 4) gemv_fp8_warp_t_kernel<4><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T);
-        else gemv_fp8_warp_t_kernel<8><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T);
+        if (T <= 2) (fp8_mi() ? gemv_fp8_warp_t_kernel<2, true><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T) : gemv_fp8_warp_t_kernel<2><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T));
+        else if (T <= 4) (fp8_mi() ? gemv_fp8_warp_t_kernel<4, true><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T) : gemv_fp8_warp_t_kernel<4><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T));
+        else (fp8_mi() ? gemv_fp8_warp_t_kernel<8, true><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T) : gemv_fp8_warp_t_kernel<8><<<gw, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T));
         check_launch("gemv_fp8_heads (warp, window)");
         return;
     }
@@ -5559,20 +6210,25 @@ void gemv_fp8_w(const uint8_t* W, const uint8_t* S, const float* x, float* y, in
     // moex (ERNIE55_PLAN P6): one token - a warp a row, the row kernels' bits (gemv_fp8_warp_kernel); W and x 16-byte aligned
     if (T == 1 && fp8_warp_on() && fp8_rows_env() < 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0) {
         static const int r_env = [] { const char* e = std::getenv("STRATA_X_FP8_WARP_R"); return e ? std::atoi(e) : 0; }();
-        const int R = r_env == 1 || r_env == 2 || r_env == 4 ? r_env : n_out >= 8192 ? 4 : n_out >= 2048 ? 2 : 1;
+        // (STRATA_X_FP8_PIPE: one row a warp - DeepSeek-V4.1's projections faster than with the size rule; any R, the same bits)
+        const int R = r_env == 1 || r_env == 2 || r_env == 4 ? r_env : fp8_pipe() ? 1 : n_out >= 8192 ? 4 : n_out >= 2048 ? 2 : 1;
         const unsigned nb = (unsigned) ((n_out + 8 * R - 1) / (8 * R));
-        if (R == 4) gemv_fp8_warp_kernel<4><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out);
-        else if (R == 2) gemv_fp8_warp_kernel<2><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out);
-        else gemv_fp8_warp_kernel<1><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out);
+        if (R == 4) (fp8_mi() ? gemv_fp8_warp_kernel<4, true><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out) : gemv_fp8_warp_kernel<4><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out));
+        else if (R == 2) (fp8_mi() ? gemv_fp8_warp_kernel<2, true><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out) : gemv_fp8_warp_kernel<2><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out));
+        else (fp8_mi() ? gemv_fp8_warp_kernel<1, true><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out) : gemv_fp8_warp_kernel<1><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out));
         check_launch("gemv_fp8_w (warp)");
         return;
     }
     // moex (ERNIE55_PLAN P6): a window of 2 .. 8 columns - a warp a row, the row kernels' bits (gemv_fp8_warp_t_kernel)
     if (T >= 2 && T <= 8 && fp8_warp_on() && fp8_rows_env() < 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0 && n_in % 4 == 0) {
         const unsigned nb = (unsigned) ((n_out + 7) / 8);
-        if (T <= 2) gemv_fp8_warp_t_kernel<2><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T);
-        else if (T <= 4) gemv_fp8_warp_t_kernel<4><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T);
-        else gemv_fp8_warp_t_kernel<8><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T);
+        // (moex, the Mistral 5 hill-climb: with the inline decode at e4m3_sm's cost, one row a warp - the window kernel, whose
+        // bits t2r's are - is the faster of the two where the input is at most 3,072 wide and the rows at most 4,096; wider
+        // inputs and taller matrices keep two rows a warp, measured slower with one)
+        if (T <= 2 && fp8_mi() && n_in <= 3072 && n_out <= 4096) gemv_fp8_warp_t_kernel<2, true><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T);
+        else if (T <= 2) (fp8_mi() ? gemv_fp8_warp_t2r_kernel<2><<<(unsigned) ((n_out + 15) / 16), 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T) : gemv_fp8_warp_t_kernel<2><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T));
+        else if (T <= 4) (fp8_mi() ? gemv_fp8_warp_t_kernel<4, true><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T) : gemv_fp8_warp_t_kernel<4><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T));
+        else (fp8_mi() ? gemv_fp8_warp_t_kernel<8, true><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T) : gemv_fp8_warp_t_kernel<8><<<nb, 256, 0, st(stream)>>>(W, S, x, y, n_in, n_out, T));
         check_launch("gemv_fp8_w (warp, window)");
         return;
     }
@@ -5890,6 +6546,23 @@ void store_mapped(const float* x, float* m_out, size_t count, void* stream) {
     const int nb = (int) std::max<size_t>(1, std::min<size_t>(256, (count + 255) / 256));
     store_mapped_kernel<<<nb, 256, 0, st(stream)>>>(x, m_out, count);
     check_launch("store_mapped");
+}
+
+/// (moex: check modes) bad[0] += the 32-bit words of a and b that differ over n words; bad[1] += n
+__global__ void words_diff_kernel(const uint32_t* __restrict__ a, const uint32_t* __restrict__ b, int64_t n,
+                                  unsigned long long* __restrict__ bad) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(bad + 1, (unsigned long long) n);
+    unsigned long long d = 0;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        d += a[i] != b[i] ? 1ull : 0ull;
+    if (d) atomicAdd(bad, d);
+}
+
+void words_diff(const void* a, const void* b, int64_t n_words, unsigned long long* bad, void* stream) {
+    if (n_words <= 0) return;
+    words_diff_kernel<<<(unsigned) std::min<int64_t>(256, (n_words + 255) / 256), 256, 0, st(stream)>>>(
+        static_cast<const uint32_t*>(a), static_cast<const uint32_t*>(b), n_words, bad);
+    check_launch("words_diff");
 }
 
 void store_draft(const int32_t* tok, const float* prob, int32_t* m_tok, float* m_prob, void* stream) {

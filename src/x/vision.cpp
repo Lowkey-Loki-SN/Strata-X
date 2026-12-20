@@ -24,6 +24,7 @@ constexpr int32_t kSve = 0x31455653;   // "SVE1": int32 {magic, rows, nx, ny, wi
 constexpr int32_t kSvh = 0x31485653;   // "SVH1": int32 {magic, gh, gw, 768}, then Hy4-flash's gh x gw patches of 768 floats
 constexpr int32_t kSvi = 0x31495653;   // "SVI1": int32 {magic, gh, gw, 1200}, then Inkling 2's gh x gw patches of 1200 floats
 constexpr int32_t kSvl = 0x314C5653;   // "SVL1": int32 {magic, gh, gw, 1536}, then Ling-3.2's gh x gw patches of 1536 floats
+constexpr int32_t kSv5 = 0x31355653;   // "SV51": int32 {magic, gh, gw, 588}, then Mistral 5 Pixtral's gh x gw patches of 588 floats
 constexpr size_t kFreeMargin = 512ull << 20;   // free VRAM the encoder leaves untouched when it runs there (the desktop's, GPU 1)
 
 struct Picture {
@@ -148,6 +149,33 @@ bool read_l32_patches(const std::string& path, HyPicture& p, std::string& err) {
     return true;
 }
 
+/// moex: Mistral 5 / Pixtral picture (serve/vision_mistral5_plan.py write_patches)
+bool read_m5_patches(const std::string& path, HyPicture& p, int out_dim, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "cannot open the picture's patches " + path;
+        return false;
+    }
+    int32_t h[4] = {};
+    const bool head = std::fread(h, sizeof(int32_t), 4, f) == 4;
+    if (!head || h[0] != kSv5 || h[3] != Mistral5Vision::kPatchIn || Mistral5Vision::workspace_bytes(h[1], h[2], out_dim) == 0) {
+        std::fclose(f);
+        err = "the picture's patches " + path + " are not an SV51 file the encoder takes";
+        return false;
+    }
+    p.gh = h[1], p.gw = h[2];
+    const size_t cnt = (size_t) p.gh * p.gw * Mistral5Vision::kPatchIn;
+    p.patches.resize(cnt);
+    const bool body = std::fread(p.patches.data(), sizeof(float), cnt, f) == cnt;
+    const bool end = body && std::fgetc(f) == EOF;
+    std::fclose(f);
+    if (!body || !end) {
+        err = "the picture's patches " + path + (body ? " run past their header's size" : " are short");
+        return false;
+    }
+    return true;
+}
+
 /// The rows file, written whole before its name appears (a reader never sees half of one): n rows of `width`, the record's grid
 /// nx x ny (n x 1: a span, DeepSeek-V4.1's)
 bool write_rows(const std::string& path, const float* rows, int64_t n, std::string& err, int64_t nx = 0, int64_t ny = 1,
@@ -184,8 +212,9 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
     const bool hy = hp.arch == Arch::hy4;            // Hy4-flash: SVH1 patches, Hy4Vision (the mmproj GGUF's weights)
     const bool ik = hp.arch == Arch::inkling2;       // Inkling 2: SVI1 patches, Inkling2Vision (the mmproj GGUF's weights)
     const bool l32 = hp.arch == Arch::bailingmoe3;   // Ling-3.2: SVL1 patches, Ling32Vision (vision.safetensors)
-    std::vector<Picture> pics((hy || ik || l32) ? 0 : files.size());
-    std::vector<HyPicture> hpics((hy || ik || l32) ? files.size() : 0);
+    const bool m5 = hp.arch == Arch::mistral5;       // Mistral 5: SV51 patches, Mistral5Vision (Pixtral safetensors)
+    std::vector<Picture> pics((hy || ik || l32 || m5) ? 0 : files.size());
+    std::vector<HyPicture> hpics((hy || ik || l32 || m5) ? files.size() : 0);
     size_t need = 0;
     int64_t most = 0;
     for (size_t i = 0; i < files.size(); ++i) {
@@ -207,11 +236,31 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
             most = std::max(most, Ling32Vision::rows_of(hpics[i].gh, hpics[i].gw));
             continue;
         }
+        if (m5) {
+            if (!read_m5_patches(files[i].first, hpics[i], (int) hp.n_embd, err)) return false;
+            need = std::max(need, Mistral5Vision::workspace_bytes(hpics[i].gh, hpics[i].gw, (int) hp.n_embd));
+            most = std::max(most, Mistral5Vision::rows_of(hpics[i].gh, hpics[i].gw));
+            continue;
+        }
         if (!read_patches(files[i].first, pics[i], err)) return false;
         need = std::max(need, Dsv41Vision::workspace_bytes(pics[i].nh, pics[i].nw));
         most = std::max(most, Dsv41Vision::cells(pics[i].nh, pics[i].nw));
     }
-    if (l32) {
+    if (m5) {
+        if (!m5vision)
+            m5vision = std::make_unique<Mistral5Vision>(
+                [this](size_t b) {
+                    elastic_ensure_room(b);
+                    return host_buf(b);
+                },
+                [](void* p) { host_free(p); });
+        if (!m5vision->loaded()) {
+            const auto tl = clk::now();
+            if (!m5vision->load(opt.vision_manifest, (int) hp.n_embd, err)) return false;
+            fprintf(stderr, "strata-x: the image encoder's weights read in %.0f ms (%.0f MiB, pinned)\n", ms_since(tl),
+                    m5vision->host_bytes() / 1048576.0);
+        }
+    } else if (l32) {
         if (!l32vision)
             l32vision = std::make_unique<Ling32Vision>(
                 [this](size_t b) {
@@ -325,12 +374,21 @@ bool Engine::Impl::encode_pictures(const std::vector<std::pair<std::string, std:
             return failed ? false : fail(err, room + "lendable slots");
         }
     }
-    std::vector<float> cells((size_t) most * (l32 ? Ling32Vision::kOut : ik ? Inkling2Vision::kOut : hy ? Hy4Vision::kOut : Dsv41Vision::kOut)), span;
+    std::vector<float> cells((size_t) most * (m5 ? (size_t) hp.n_embd : l32 ? Ling32Vision::kOut : ik ? Inkling2Vision::kOut : hy ? Hy4Vision::kOut : Dsv41Vision::kOut)), span;
     bool ok = true;
     for (size_t i = 0; i < hpics.size() && ok; ++i) {
         const HyPicture& p = hpics[i];
         const auto tp = clk::now();
-        if (l32) {
+        if (m5) {
+            ok = m5vision->encode(g.blas, g.s, g.cs, ws, need, p.patches.data(), p.gh, p.gw, cells.data(), err);
+            if (!ok) break;
+            const int64_t n = Mistral5Vision::rows_of(p.gh, p.gw);
+            ok = write_rows(files[i].second, cells.data(), n, err, p.gw / Mistral5Vision::kMerge, p.gh / Mistral5Vision::kMerge,
+                            m5vision->out_dim());
+            rows.push_back(n);
+            fprintf(stderr, "strata-x: a picture of %d x %d patches -> %lld rows on GPU %d in %.0f ms\n", p.gh, p.gw, (long long) n,
+                    g.dev, ms_since(tp));
+        } else if (l32) {
             ok = l32vision->encode(g.blas, g.s, g.cs, ws, need, p.patches.data(), p.gh, p.gw, cells.data(), err);
             if (!ok) break;
             const int64_t n = Ling32Vision::rows_of(p.gh, p.gw);

@@ -214,6 +214,9 @@ void dsv4_attn(const float* q, const uint16_t* raw, int raw_rows, const uint16_t
 /// the probabilities each split into F16 hi + lo parts (~22 bits; the keys are F16, exact), F32 accumulation - so it
 /// differs from dsv4_attn by summation order and exp2f vs expf, not by an F16 cast.  Same arguments and scratch.
 /// Returns false and launches nothing when the card has no mma.sync m16n8k16 (sm_80) or STRATA_DSV4_MMA=0.
+/// moex: STRATA_DSV41_ATTN_PF's choice for this process (1 on, 0 off, -1 the environment's / the default: on for packed
+/// compressed rows) - a tool's A/B
+void dsv4_attn_pf_set(int on);
 bool dsv4_attn_mma(const float* q, const uint16_t* raw, int raw_rows, const uint16_t* comp, int ratio, const int32_t* sel,
                    int top_k, const float* sinks, float scale, float* out, float* scratch, int64_t pos0, int T, void* stream,
                    const int64_t* pos_dev = nullptr, int noncausal = 0, bool packed = false);
