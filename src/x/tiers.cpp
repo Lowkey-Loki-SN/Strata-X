@@ -454,12 +454,21 @@ bool Engine::Impl::init_cache(std::string& err) {
         int dq_gu = -1, dq_d = -1;
         std::string dq_err;
         bool do_requant = false;
-        if (hp.arch == Arch::bailingmoe3 && parse_draft_exps_qtype(dq_gu, dq_d, dq_err)) {
+        // (each family its own names: Ling STRATA_DSV41_DRAFT_EXPS_QTYPE as before, Mistral 5 STRATA_SSD_DRAFT_EXPS_QTYPE - a
+        // DeepSeek-V4.1 setting exported in the same shell is not Mistral 5's, nor the reverse)
+        if ((hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5) &&
+            parse_draft_exps_qtype(dq_gu, dq_d, dq_err,
+                                   hp.arch == Arch::mistral5 ? "STRATA_SSD_DRAFT_EXPS_QTYPE" : "STRATA_DSV41_DRAFT_EXPS_QTYPE")) {
             kc::NativeFmt rf{};
-            if (!kc::native_fmt(dq_gu, dq_gu, dq_d, hp.n_embd, hp.n_ff_exp, rf, dq_err))
-                return fail(err, "bailingmoe3 draft requant: " + dq_err);
-            rf.swiglu_limit = f.swiglu_limit;
-            rf.post_silu_clamp = f.post_silu_clamp;
+            if (hp.arch == Arch::mistral5) {
+                if (!kc::native_fmt_nongated(dq_gu, dq_d, hp.ex(), hp.n_ff_exp, f.relu2_clamp, rf, dq_err))
+                    return fail(err, "mistral5 draft requant: " + dq_err);
+            } else {
+                if (!kc::native_fmt(dq_gu, dq_gu, dq_d, hp.n_embd, hp.n_ff_exp, rf, dq_err))
+                    return fail(err, "bailingmoe3 draft requant: " + dq_err);
+                rf.swiglu_limit = f.swiglu_limit;
+                rf.post_silu_clamp = f.post_silu_clamp;
+            }
             f = rf;
             do_requant = true;
         } else if (!dq_err.empty()) {
@@ -474,6 +483,8 @@ bool Engine::Impl::init_cache(std::string& err) {
         if (grouped && cudaMalloc(&nx_base, (size_t) NE * nx_bytes) == cudaSuccess) {
             if (do_requant) {
                 const auto trq = clk::now();
+                const bool ng = f.non_gated;
+                const char* aname = hp.arch == Arch::mistral5 ? "mistral5" : "bailingmoe3";
                 const size_t tot = (size_t) NE * nx_bytes;
                 std::vector<uint8_t> hbuf(tot, 0);
                 // Hash the source GGUF metadata (path + byte offsets + sizes + types) for cache invalidation
@@ -483,6 +494,7 @@ bool Engine::Impl::init_cache(std::string& err) {
                     for (size_t i = 0; i < n; ++i) { sh ^= b[i]; sh *= 1099511628211ull; }
                 };
                 for (int r = 0; r < 3; ++r) {
+                    if (ng && r == 1) continue;
                     const std::string& sp = nl.rec_gguf ? xg[nl.f_shard[r]]->path() : gm->shard(nl.f_shard[r]).path();
                     hmix(sp.data(), sp.size());
                     hmix(&nl.f_off[r], sizeof(nl.f_off[r]));
@@ -490,11 +502,12 @@ bool Engine::Impl::init_cache(std::string& err) {
                 hmix(&nl.fmt.gu_type, sizeof(int));
                 hmix(&nl.fmt.d_type, sizeof(int));
                 hmix(&nl.rec_fused, sizeof(nl.rec_fused));
-                const char* cpath = ssd_policy::ssd_env("DRAFT_EXPS_CACHE");
-                bool hit = load_draft_exps_cache(cpath, sh, 1, NE, hp.n_embd, hp.n_ff_exp, dq_gu, dq_d,
+                if (ng) hmix(&ng, sizeof(ng));   // (only when set: the other families' cache hashes as before)
+                const char* cpath = hp.arch == Arch::mistral5 ? std::getenv("STRATA_SSD_DRAFT_EXPS_CACHE") : ssd_policy::ssd_env("DRAFT_EXPS_CACHE");
+                bool hit = load_draft_exps_cache(cpath, sh, 1, NE, hp.ex(), hp.n_ff_exp, dq_gu, dq_d,
                                                  (uint64_t) nx_bytes, hbuf.data(), (uint64_t) tot);
                 if (!hit) {
-                    // Read blk.72's 3 expert tensors and requantize in parallel across 16 CPU threads
+                    // Read the NextN layer's expert tensors (3 gated, or 2 non-gated for Mistral 5) and requantize in parallel
                     const int src_t[3] = {nl.fmt.gu_type, nl.fmt.up_type(), nl.fmt.d_type};
                     const int dst_t[3] = {dq_gu, dq_gu, dq_d};
                     const size_t src_sz[3] = {nl.sg, nl.su, nl.sd};
@@ -502,17 +515,20 @@ bool Engine::Impl::init_cache(std::string& err) {
                                                     nl.rec_fused ? (uint64_t) 2 * nl.sg : (uint64_t) nl.su,
                                                     (uint64_t) nl.sd};
                     const size_t dst_off[3] = {0, f.up_off, f.down_off};
-                    const int64_t rows3[3] = {hp.n_ff_exp, hp.n_ff_exp, hp.n_embd};
-                    const int64_t cols3[3] = {hp.n_embd, hp.n_embd, hp.n_ff_exp};
+                    const int64_t rows3[3] = {hp.n_ff_exp, hp.n_ff_exp, hp.ex()};
+                    const int64_t cols3[3] = {hp.ex(), hp.ex(), hp.n_ff_exp};
                     int fds[3] = {-1, -1, -1};
                     for (int r = 0; r < 3; ++r) {
+                        if (ng && r == 1) continue;
                         const std::string& sp = nl.rec_gguf ? xg[nl.f_shard[r]]->path() : gm->shard(nl.f_shard[r]).path();
                         fds[r] = open(sp.c_str(), O_RDONLY);
                         if (fds[r] < 0) {
-                            for (int j = 0; j < r; ++j) close(fds[j]);
+                            for (int j = 0; j < r; ++j)
+                                if (fds[j] >= 0) close(fds[j]);
                             cudaFree(nx_base);
                             nx_base = nullptr;
-                            return fail(err, "bailingmoe3 draft requant: cannot open " + sp);
+                            return fail(err, std::string(aname) + " draft requant: cannot open " +
+                                                 sp.substr(sp.find_last_of('/') == std::string::npos ? 0 : sp.find_last_of('/') + 1));
                         }
                     }
                     std::atomic<int64_t> next_e{0};
@@ -525,6 +541,7 @@ bool Engine::Impl::init_cache(std::string& err) {
                             for (int64_t e; !rq_bad && (e = next_e.fetch_add(1)) < NE;) {
                                 uint8_t* dst_e = hbuf.data() + (size_t) e * nx_bytes;
                                 for (int r = 0; r < 3; ++r) {
+                                    if (ng && r == 1) continue;
                                     const off_t off = (off_t) (nl.f_off[r] + (uint64_t) e * src_stride[r]);
                                     size_t got = 0;
                                     while (got < src_sz[r]) {
@@ -542,6 +559,7 @@ bool Engine::Impl::init_cache(std::string& err) {
                         });
                     for (auto& t : rth) t.join();
                     for (int r = 0; r < 3; ++r) {
+                        if (fds[r] < 0) continue;
                         if (!(nl.rec_fused && r == 1))
                             posix_fadvise(fds[r], (off_t) nl.f_off[r], (off_t) ((uint64_t) NE * src_stride[r]), POSIX_FADV_DONTNEED);
                         close(fds[r]);
@@ -549,15 +567,15 @@ bool Engine::Impl::init_cache(std::string& err) {
                     if (rq_bad) {
                         cudaFree(nx_base);
                         nx_base = nullptr;
-                        return fail(err, "bailingmoe3 draft requant failed");
+                        return fail(err, std::string(aname) + " draft requant failed");
                     }
-                    save_draft_exps_cache(cpath, sh, 1, NE, hp.n_embd, hp.n_ff_exp, dq_gu, dq_d,
+                    save_draft_exps_cache(cpath, sh, 1, NE, hp.ex(), hp.n_ff_exp, dq_gu, dq_d,
                                           (uint64_t) nx_bytes, hbuf.data(), (uint64_t) tot);
                 }
                 if (cudaMemcpy(nx_base, hbuf.data(), tot, cudaMemcpyHostToDevice) != cudaSuccess) {
                     cudaFree(nx_base);
                     nx_base = nullptr;
-                    return fail(err, "bailingmoe3 draft requant H2D copy failed");
+                    return fail(err, std::string(aname) + " draft requant H2D copy failed");
                 }
                 nl.fmt = f;
                 nx_requanted = true;
@@ -565,8 +583,8 @@ bool Engine::Impl::init_cache(std::string& err) {
                     const std::string qlabel = dq_gu == dq_d
                         ? std::string(strata::ggml_type_name((uint32_t) dq_gu))
                         : std::string(strata::ggml_type_name((uint32_t) dq_gu)) + ":" + strata::ggml_type_name((uint32_t) dq_d);
-                    fprintf(stderr, "strata-x: bailingmoe3 NextN drafter experts %s: %.2f GiB (%s) in %.1f s%s\n",
-                            hit ? "loaded from cache" : "requantized", (double) tot / 1073741824.0,
+                    fprintf(stderr, "strata-x: %s NextN drafter experts %s: %.2f GiB (%s) in %.1f s%s\n",
+                            aname, hit ? "loaded from cache" : "requantized", (double) tot / 1073741824.0,
                             qlabel.c_str(), ms_since(trq) / 1000.0,
                             hit ? "" : (cpath && *cpath ? " (saved to cache)" : ""));
                 }

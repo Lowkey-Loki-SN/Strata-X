@@ -28,6 +28,7 @@ Engine::Impl::~Impl() {
     pipe_worker_stop();        // stop persistent pipeline worker before freeing stages or pool
     khash_stop();              // stop async swap-hash worker before freeing rio or khash
     khash_cache_save(true);    // moex (STRATA_DSV41_KHASH_CACHE): the hashes so far, for the next start
+    dspark_vram_profile_save(); // opt-in STRATA_DSV41_DSPARK_VRAM_PROFILE: persist DSpark VRAM heat on shutdown
     elastic_watchdog_stop();   // stop before freeing stages, rio, or lend_buf
     eg_help_stop();   // moex (DSV41_PLAN §42): the engram rows' helper (STRATA_DSV41_EG_LATE)
     if (eg && eg->pre.joinable()) {   // moex (DSV41_PLAN §18): the scale tables' pre-read ends first

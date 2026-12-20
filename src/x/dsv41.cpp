@@ -691,9 +691,9 @@ struct DraftExpsCacheHdr {
 constexpr uint64_t kDraftExpsCacheMagic = 0x5354584452414632ull;   // "STXDRAF2" (with src_hash + data_hash)
 }  // namespace
 
-bool Engine::Impl::parse_draft_exps_qtype(int& gu_type, int& d_type, std::string& err) {
+bool Engine::Impl::parse_draft_exps_qtype(int& gu_type, int& d_type, std::string& err, const char* env) {
     gu_type = d_type = -1;
-    const char* e = std::getenv("STRATA_DSV41_DRAFT_EXPS_QTYPE");
+    const char* e = std::getenv(env);
     if (!e || !*e) return false;
     const std::string spec(e);
     const size_t colon = spec.find(':');
@@ -702,7 +702,7 @@ bool Engine::Impl::parse_draft_exps_qtype(int& gu_type, int& d_type, std::string
     gu_type = ggml_type_by_name_ci(s_gu);
     d_type = ggml_type_by_name_ci(s_d);
     if (gu_type < 0 || d_type < 0) {
-        err = "STRATA_DSV41_DRAFT_EXPS_QTYPE: unknown ggml type in '" + spec + "'";
+        err = std::string(env) + ": unknown ggml type in '" + spec + "'";
         return false;
     }
     ggml_quantize_init((ggml_type) gu_type);
@@ -1247,13 +1247,15 @@ bool Engine::Impl::load_dspark_v41(std::string& err) {
             if (requant && cache_path && *cache_path)
                 save_draft_exps_cache(cache_path, src_hash, nb, E, n, hp.n_ff_exp, rq_gu, rq_d, blob, d->arena->data(), arena_bytes);
         }
-        if (opt.verbose)
+        if (opt.verbose) {
+            const char* qenv = std::getenv("STRATA_DSV41_DRAFT_EXPS_QTYPE");
             fprintf(stderr, "strata-x: DSpark drafter (V4.1): %lld blocks of %lld experts top-%lld (%.2f GiB pinned%s%s, read in %.1f s), "
                             "block size %d, noise token %d, targets",
                     (long long) nb, (long long) E, (long long) k, arena_bytes / 1073741824.0,
-                    requant ? (std::string(" ") + std::getenv("STRATA_DSV41_DRAFT_EXPS_QTYPE")).c_str() : "",
+                    (requant && qenv) ? (std::string(" ") + qenv).c_str() : "",
                     from_cache ? " from cache" : "",
                     ms_since(t0) / 1000.0, d->block, d->mask);
+        }
         if (opt.verbose) {
             for (int64_t il : d->tl) fprintf(stderr, " %lld", (long long) il);
             fprintf(stderr, "%s\n", bf16_markov ? " (BF16 Markov head)" : "");
@@ -1291,6 +1293,7 @@ bool Engine::Impl::load_dspark_v41(std::string& err) {
                 v.heat.assign((size_t) (nb * E), 0.0f);
                 if (cudaMemcpy(v.d_res, v.res.data(), v.res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
                     return fail(err, "the DSpark drafter: its residency table's upload");
+                dspark_vram_profile_load(*d);
                 if (opt.verbose)
                     fprintf(stderr, "strata-x: DSpark drafter (V4.1): %lld slots (%.0f MiB) on GPU %d for its most routed experts "
                                     "(STRATA_DSV41_DSPARK_VRAM_MIB)\n",
@@ -1314,7 +1317,8 @@ bool Engine::Impl::load_dspark_v41(std::string& err) {
         return false;
     const bool dsp_map = (std::getenv("STRATA_DSV41_ARENA_MAPPED") && std::getenv("STRATA_DSV41_ARENA_MAPPED")[0] == '1') ||
                          ssd_policy::ssd_env_flag("SPEC_OPT", false) ||
-                         (std::getenv("STRATA_DSV41_DSPARK_GRAPH") && std::getenv("STRATA_DSV41_DSPARK_GRAPH")[0] == '1');
+                         (std::getenv("STRATA_DSV41_DSPARK_GRAPH") && std::getenv("STRATA_DSV41_DSPARK_GRAPH")[0] == '1') ||
+                         strata::core::spec_prob_env();
     if (dsp_map) {
         auto mk = [&](size_t bytes, void** hp_, void** dp_) {
             if (cudaHostAlloc(hp_, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||

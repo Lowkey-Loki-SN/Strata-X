@@ -27,6 +27,8 @@
 #include "strata/x/hy4_kernels.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/core/coupled_draft.hpp"
+#include "strata/core/spec_prob.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -511,6 +513,18 @@ public:
     int32_t* cd_ring = nullptr;
     void* cd_scratch = nullptr;
     int32_t *cd_cell_h = nullptr, *cd_cell_d = nullptr;
+    // PROBABILISTIC DRAFT ACCEPTANCE (opt-in STRATA_SPEC_PROB=1, core/spec_prob.hpp): drafter samples from q and writes
+    // q's sparse list (kSpecQStride int32 per draft row) to mapped spec_q_h/spec_q_d; verifier runs exact rejection sampling.
+    bool spec_prob_on = false;
+    uint32_t spec_round = 0;   ///< SPEC_PROB: the drafting round (spec_decode counts them), in draft_cell's top bits
+    /// The drafter's cell for position p - its draw's Philox counter (coupled_draft_counter).  Under SPEC_PROB the drafting
+    /// round sits in bits 24-30, so a position drafted again in a later round (after a reject) draws afresh rather than with
+    /// the uniform of the draft the reject discarded; coupled drafting keys the cell to the position alone (unchanged)
+    int32_t draft_cell(int64_t p) const {
+        return spec_prob_on && p >= 0 && p < ((int64_t) 1 << 24) ? (int32_t) (p | ((int64_t) (spec_round & 127u) << 24)) : (int32_t) p;
+    }
+    int32_t *spec_q_h = nullptr, *spec_q_d = nullptr;             ///< mapped (kTmax, kSpecQStride): drafter's q rows
+    int32_t *spec_dtok_d = nullptr, *spec_q_verify_d = nullptr;   ///< device verify inputs: (kTmax) drafts, (kTmax, kSpecQStride) q rows
     /// Embedding rows of `toks` dequantized on the host into `dst` (host memory: pinned, mapped, or the staging buffer).
     /// `pos0` >= 0: toks[t] sits at position pos0 + t, and a position inside one of the request's images (Impl::img) takes
     /// that image's encoder row instead (moex vision; mainline's embedding batch).
@@ -770,7 +784,7 @@ public:
     bool dsp_graphs_off = false;                          ///< DSpark CUDA graphs disabled after a capture failure
     std::unordered_map<int, cudaGraphExec_t> dsp_inj_gx;  ///< DSpark inject graphs, keyed by rows
     std::unordered_map<int, cudaGraphExec_t> dsp_gx1;     ///< DSpark blocks+head-norm graphs, keyed by T
-    std::unordered_map<int, cudaGraphExec_t> dsp_gx2;     ///< DSpark Markov+sample+conf graphs, keyed by T*2+cd_on
+    std::unordered_map<int, cudaGraphExec_t> dsp_gx2;     ///< DSpark Markov+sample+conf graphs, keyed by T*4+cd_on+2*spec_prob_on
     std::unordered_map<int, int> dsp_inj_uses, dsp_gx1_uses, dsp_gx2_uses;
     double dsp_last_ms = 0;                               ///< last DSpark draft step wall time (DflashGate)
     int32_t dsp_tok[kTmax] = {0};    ///< the last draft block's tokens and their probabilities (catch-up -> chain steps)
@@ -782,7 +796,7 @@ public:
     /// The captured features' first `rows` rows (positions pos0..) into every drafter block's ring.
     bool dspark_inject(int rows, int64_t pos0, std::string& err, bool use_graph = false);
     /// A block of n drafts after `anchor` at position pos (dsp_tok / dsp_prob).
-    bool dspark_draft(int32_t anchor, int64_t pos, int n, std::string& err);
+    bool dspark_draft(int32_t anchor, int64_t pos, int n, std::string& err, float early_conf = 0.0f, float early_cum = 0.0f);
     /// STRATA_DSV41_DSPARK_VRAM_MIB: between draft steps, the drafter's most routed experts into its VRAM slots (dspark.cpp)
     bool dspark_vram_promote(std::string& err);
     bool dspark_moe(int il, int T, std::string& err);
@@ -1043,9 +1057,13 @@ public:
     /// tok / prob.  Through the captured graph for Tm rows (captured on its second use) when the experts are resident.
     bool mtp_run(int head, int Tm, const int32_t* toks, const float* h_src, int64_t pos0, bool draft, int32_t& tok, float& prob,
                  std::string& err);
+    bool mtp_run_launch(int head, int Tm, const int32_t* toks, const float* h_src, int64_t pos0, bool draft, std::string& err);
+    bool mtp_run_finish(int32_t& tok, float& prob, std::string& err);
     bool mtp_capture(int head, int Tm, bool draft, std::string& err);
-    void draft_pick();                                                ///< the draft of the last row: argmax or coupled sample
-    int mtp_key(int head, int Tm, bool draft) const { return head * 64 + Tm * 2 + (draft ? 1 : 0) + (draft && cd_on ? 4096 : 0); }
+    void draft_pick();                                                ///< the draft of the last row: argmax, coupled, or spec-prob sample
+    int mtp_key(int head, int Tm, bool draft) const {
+        return head * 64 + Tm * 2 + (draft ? 1 : 0) + (draft && cd_on ? 4096 : 0) + (draft && spec_prob_on ? 8192 : 0);
+    }
     /// The trunk's hidden rows the drafter reads after a window: GLM's and BailingMoE3's post-norm hidden, MiMo's pre-norm
     /// residual, DeepSeek-V4's four residual streams (h_nextn)
     const float* mtp_hsrc() const { return (hp.arch == Arch::glm5 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5) ? win.h : win.R; }
@@ -1074,6 +1092,8 @@ public:
     /// The catch-up over T kept rows (toks: the token after each, h_src: the trunk's rows): every MTP block's caches; the last
     /// row's draft from the first.  GLM: the NextN block (its residual is the chain's hidden); MiMo: its three blocks.
     bool mtp_catchup(int T, const int32_t* toks, const float* h_src, int64_t pos0, int32_t& tok, float& prob, std::string& err);
+    bool mtp_catchup_launch(int T, const int32_t* toks, const float* h_src, int64_t pos0, std::string& err);
+    bool mtp_catchup_finish(int32_t& tok, float& prob, std::string& err);
     /// Draft j >= 1 of a window at pos (d: the drafts so far): GLM chains its one block on its own hidden; MiMo runs block j
     /// over rows pos .. pos + j - 1 (mainline's chained heads: block j's caches hold the catch-up's rows, not the drafts').
     bool mtp_chain_step(int j, const int32_t* d, int64_t pos, int32_t& tok, float& prob, std::string& err);
@@ -1495,7 +1515,7 @@ struct Engine::Impl {
     uint8_t* nx_base = nullptr;
     size_t nx_bytes = 0;
     int64_t nx_count = 0;
-    bool nx_requanted = false;          ///< true when nx_base was loaded/requantized via STRATA_DSV41_DRAFT_EXPS_QTYPE
+    bool nx_requanted = false;          ///< true when nx_base was loaded/requantized via the DRAFT_EXPS_QTYPE (Ling: STRATA_DSV41_'s, Mistral 5: STRATA_SSD_'s)
     std::vector<int32_t> token_misses;
     using SpecPick = ssd_policy::SpecPick;
     using SpecSsdMark = ssd_policy::SpecSsdMark;
@@ -1791,6 +1811,7 @@ struct Engine::Impl {
         double elastic_floor_gib = 0.0;
         std::vector<uint8_t*> elastic_blocks;
         std::vector<uint64_t> elastic_bytes;
+        std::vector<uint64_t> elastic_stride;      ///< per elastic block: its slots' stride (the widest pool's under ELASTIC_REBAL)
         std::vector<int> elastic_first, elastic_n;
         std::vector<uint8_t> elastic_parked;       ///< under mu: 1 when unmapped/parked (skipped by ssd_victim)
         std::vector<uint8_t> elastic_reclaiming;   ///< under mu: 1 while madvise(MADV_DONTNEED) runs outside mu
@@ -1798,6 +1819,8 @@ struct Engine::Impl {
         std::thread elastic_thr;
         std::atomic<bool> elastic_stop{false};
         std::vector<size_t> pool_non_vram;         ///< [pool]: non-VRAM/non-RAM experts in this pool (set by elastic_cache_init)
+        std::unique_ptr<std::atomic<uint64_t>[]> pool_rec_reads;   ///< [pool]: cumulative SSD record reads (ELASTIC_REBAL)
+        size_t pool_rec_reads_n = 0;
         std::unordered_map<int64_t, int> where;
         uint64_t clock = 0, strong_clock = 0, prompt_start_clock = 0, epoch = 1;
         int64_t reads = 0, hits = 0, ahead_issued = 0, ahead_used = 0, ahead_wasted = 0;
@@ -2273,6 +2296,8 @@ struct Engine::Impl {
     bool load_dspark_v41(std::string& err);   ///< dsv41.cpp: the deepseek41 GGUF's dspark.* tensors, the pack's M<j>.bin
     bool load_dspark_ernie(std::string& err); ///< dspark.cpp: standalone ernie55_dspark GGUF (3 SWA-only HCA + latent MoE blocks)
     bool load_dspark(std::string& err);   ///< after bind_layers, before load_experts (its RAM comes first)
+    void dspark_vram_profile_load(Dspark& d);   ///< STRATA_DSV41_DSPARK_VRAM_PROFILE=<path>: preload hottest DSpark experts
+    void dspark_vram_profile_save();            ///< ... persist DSpark VRAM heat on shutdown
     /// DeepSeek-V4's NextN head from its own GGUF (dsv4_mtp.cpp; EngineOptions::draft_mtp): L[n_layer], a ratio-0 block on
     /// the last GPU; its routed experts in their own pinned RAM arena (the CPU pool); its embedding (the file mapping, host),
     /// head reduce, norm and head its own - mainline's draft model
@@ -2388,9 +2413,11 @@ struct Engine::Impl {
         double ok[kD][kP] = {}, all[kD][kP] = {};
         double cost[kTmax + 1] = {}, cost_n[kTmax + 1] = {};
         double draft_ms = 0, draft_n = 0;
+        double chain_step_ms = 0, chain_step_n = 0;   ///< a sequential drafter's chain step (MTP_COST_GATE / SPEC_PROB): its EMA
         double lam = 0.0, tok_ema = 0.0, ms_ema = 0.0;         ///< the long-run rate (tokens per ms): their EMAs' ratio
         int64_t windows = 0, explored = 0, hist[kTmax] = {};   ///< windows chosen, exploration windows, n* histogram
         bool robust = false;   ///< STRATA_DSV41_SPEC_OPT=1: online affine c(T) = a + b*(T-1) cost model
+        bool concave = false;  ///< STRATA_SSD_GATE_CONCAVE=1: sub-linear (T-1)^0.8 verify cost model (the robust one's)
         bool miss_budget = false;   ///< STRATA_SSD_MISS_BUDGET=1: add rolling per-draft-row SSD miss wait to c_eff(T)
         double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;   ///< decayed sufficient stats for affine verify cost
         double aff_a = 0, aff_b = 0;                       ///< current affine cost estimate (ms)
@@ -2406,10 +2433,15 @@ struct Engine::Impl {
         void observe_cost(int T, double verify_ms, double step_ms);
         void observe_ssd(int T, double ssd_wait_ms, int total_ssd_reads, int draft_only_ssd_reads);
         void observe_rate(int tokens, double round_ms);   ///< a drafting round: its committed tokens and its time
+        void observe_chain_step(double ms) {
+            chain_step_ms = chain_step_n > 0 ? chain_step_ms + 0.1 * (ms - chain_step_ms) : ms;
+            chain_step_n += 1.0;
+        }
     };
-    /// Shared drafter expert requantization helpers (STRATA_DSV41_DRAFT_EXPS_QTYPE=q2_K|iq2_xxs|...,
-    /// optional binary cache STRATA_DSV41_DRAFT_EXPS_CACHE=FILE so subsequent loads skip requantization)
-    static bool parse_draft_exps_qtype(int& gu_type, int& d_type, std::string& err);
+    /// Shared drafter expert requantization helpers (STRATA_DSV41_DRAFT_EXPS_QTYPE=q2_K|iq2_xxs|..., optional binary cache
+    /// STRATA_DSV41_DRAFT_EXPS_CACHE=FILE so subsequent loads skip requantization; Mistral 5's: the STRATA_SSD_ names)
+    static bool parse_draft_exps_qtype(int& gu_type, int& d_type, std::string& err,
+                                       const char* env = "STRATA_DSV41_DRAFT_EXPS_QTYPE");   ///< (Mistral 5: STRATA_SSD_'s)
     static bool requant_expert_part(int src_type, const uint8_t* src, int dst_type, uint8_t* dst, int64_t rows, int64_t cols);
     static bool load_draft_exps_cache(const char* path, uint64_t src_hash, int64_t nb, int64_t E, int64_t n_embd, int64_t n_ff,
                                       int gu_type, int d_type, uint64_t blob, uint8_t* dst, uint64_t bytes);
@@ -2665,7 +2697,7 @@ struct Engine::Impl {
     /// Philox keyed by the position of the row's fed token (counter_pos + t), the penalty history row t = the tail, then
     /// win[0..t] (kn::penalty_rows).  `hist` ends with win[0].
     bool sample_rows(const SamplingParams& sp, int64_t counter_pos, const int32_t* win, int T, const int32_t* hist, int hist_n,
-                     int32_t* out, std::string& err);
+                     int32_t* out, std::string& err, const int32_t* spec_q = nullptr, int spec_nq = -1);
     /// THE DECODE LOOP (spec.cpp): Strata's serial window loop.  The drafter's chain (a token and its probability per step),
     /// gated by spec-min-p, makes the window [x, drafts...]; the trunk verifies it in one pass; the longest prefix of drafts
     /// the trunk's own samples agree with is accepted, plus the trunk's token after it; the KDA state rolls back to the last

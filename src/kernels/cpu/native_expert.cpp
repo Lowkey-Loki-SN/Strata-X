@@ -392,9 +392,13 @@ void native_nongated_rows(const NativeFmt& f, const uint8_t* w1, const void* con
         float* dst = ff[t];
         if (lim > 0.0f) {
             for (int r = r0; r < r1; ++r) {
-                const float c = lim * std::tanh(dst[r] * inv_lim);
-                const float v = c > 0.0f ? c : 0.0f;
-                dst[r] = v * v;
+                const float x = dst[r];
+                if (x > 0.0f) {
+                    const float v = lim * std::tanh(x * inv_lim);
+                    dst[r] = v * v;
+                } else {
+                    dst[r] = 0.0f;
+                }
             }
         } else {
             for (int r = r0; r < r1; ++r) {

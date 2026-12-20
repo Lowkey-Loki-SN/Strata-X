@@ -1135,8 +1135,13 @@ void read_ahead(Stage& g, Stream& str, Prefetch& pf, size_t from, bool block) {
         }
         if (g.m.on_ssd(key) && g.m.rio->keep_on) {   // STRATA_DSV41_PROMPT_KEEP: into a cache slot while the prompt's share lasts
             // (§41: its routing count - moex: none from a gated window, as from an ungated one)
-            const bool known = str.gate && !str.lm_gate && str.routed_upto.load(std::memory_order_acquire) >= en.l;
-            const int ci = g.m.prompt_keep_slot(key, known ? str.routed[(size_t) en.l * E + en.e] : 0,
+            // (opt-in STRATA_SSD_KEEP_DONE_LM=1: a single-window layer-major call passes it, as a chunk-major gated window does -
+            // PROMPT_KEEP_DONE's admission then sees it, and so does a cached record's strong-cache recency)
+            static const bool keep_done_lm = ssd_policy::ssd_env_flag("KEEP_DONE_LM", false);
+            const bool gate_known = str.gate && str.routed_upto.load(std::memory_order_acquire) >= en.l;
+            const bool known = gate_known && !str.lm_gate;
+            const int cnt_arg = (known || (keep_done_lm && str.one_piece && gate_known)) ? str.routed[(size_t) en.l * E + en.e] : 0;
+            const int ci = g.m.prompt_keep_slot(key, cnt_arg,
                                                  known ? str.rows.load(std::memory_order_relaxed) : 0, -1,
                                                  str.one_piece && gate_upto >= en.l, false, str.no_evict, str.have != nullptr);
             if (ci >= 0) {
@@ -3903,6 +3908,8 @@ bool Stage::prompt_tails(std::string& err, bool past_stop) {
                 log_lm_route_ahead_once();
             }
         }
+        if (ssd_policy::ssd_env_flag("KEEP_DONE_LM", false))   // (opt-in STRATA_SSD_KEEP_DONE_LM=1, single-window layer-major;
+            str.one_piece = one_piece;                            // without it false, as before)
         str.no_evict = stream_pic_no_evict(*this, [&](auto&& fn) {
             for (const TailRows& t : tails) fn(t.pos, t.T);
         });
@@ -4473,6 +4480,8 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
                 log_lm_route_ahead_once();
             }
         }
+        if (ssd_policy::ssd_env_flag("KEEP_DONE_LM", false))   // (opt-in STRATA_SSD_KEEP_DONE_LM=1, single-window layer-major;
+            str.one_piece = one_piece;                            // without it false, as before)
         str.no_evict = stream_pic_no_evict(*this, [&](auto&& fn) {
             for (const LmChunk& c : w) fn(c.pos0, c.T);
         });
@@ -5232,6 +5241,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         // Not kept; the hot ones still are (STRATA_DSV41_PROMPT_HOT).  Where a record is read from changes no result.
         // STRATA_DSV41_KEEP_LONG_ONE=1: kept as before
         static const bool keep_long_one = ssd_policy::ssd_env("KEEP_LONG_ONE") && ssd_policy::ssd_env("KEEP_LONG_ONE")[0] == '1';
+        static const bool keep_done_lm = ssd_policy::ssd_env_flag("KEEP_DONE_LM", false);
         if (rio && lm_k >= (int) plan.size() && !keep_long_one) {
             std::lock_guard<std::mutex> lk(rio->mu);
             if (rio->long_now) {
@@ -5239,6 +5249,11 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                 rio->prefer_ge = -1;
                 fprintf(stderr, "strata-x: layer-major: one window holds every chunk: the reads are not kept for later chunks "
                                 "(STRATA_DSV41_KEEP_LONG_ONE=1: kept)\n");
+            }
+            if (keep_done_lm) {   // (opt-in STRATA_SSD_KEEP_DONE_LM=1: every layer below a layer's run is done for the call -
+                                  // on GPU 1 too when its window also holds every chunk; V4.1's GPU 1 runs the chunks in turn)
+                stages[0]->one_piece = true;
+                if (stages.size() >= 2 && lm_k1 >= (int) plan.size()) stages[1]->one_piece = true;
             }
         }
         // moex (DSV41_PLAN §63), opt-in STRATA_DSV41_LM_HOST=1: more chunks than a window holds - the window's rows in pinned host
@@ -5308,6 +5323,13 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
             if (lm_w > 0 && !lm_dbl && lm_w >= nck && rio) {   // one window: its read-ahead may hold 3 layers' slots past the
                 std::lock_guard<std::mutex> lk(rio->mu);          // share, a layer's back once its chunks have run it
                 rio->deep_cap = 3 * (int) hp.n_expert;
+                if (keep_done_lm && !keep_long_one) {   // (as with GPU 0's own window above: KEEP_LONG_ONE=1 keeps all as before)
+                    if (rio->long_now) {
+                        rio->long_now = false;
+                        rio->prefer_ge = -1;
+                    }
+                    stages[0]->one_piece = true;
+                }
             }
             fprintf(stderr, "strata-x: layer-major, the rows in host memory (STRATA_DSV41_LM_HOST): windows of %d chunks of up to %d "
                             "tokens, %.2f GiB of pinned host rows (%s), 3 staging sets (GPU %d's loan: %.2f of %.2f GiB)\n",

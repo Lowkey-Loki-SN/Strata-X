@@ -9,7 +9,8 @@
 // p, the target's chain (penalties -> top_k -> top_p -> min_p -> temperature), whatever q is.
 //
 //   p   the TARGET'S distribution at the row: the list the sampler really samples from, after penalties, top_k,
-//       top_p, min_p and temperature, renormalised.  At most 64 entries (kSelMax).  NOT the raw softmax: using it
+//       top_p, min_p and temperature, renormalised.  At most 64 entries (kSelMax) - the whole vocabulary on strata-x's
+//       full-vocab path (top_k 0, top_p 1, min_p 0).  NOT the raw softmax: using it
 //       would accept tokens the chain never emits (the llama.cpp #29924 class of bug).
 //   q   the DRAFTER'S distribution: the same chain over the draft head's logits, with the drafter's own top_k /
 //       top_p cut (each list is cut by its own rule - q never borrows p's cut).  A sparse list of at most 64
@@ -26,8 +27,10 @@
 //                                     window with no draft) - the same draw the exact-match sampler uses
 //     u_accept counter = pos | 1<<62  accept / reject
 //     u_resid  counter = pos | 1<<63  the residual sample after a reject
-//     (the drafter's own draw: counter = pos | 1<<61)
-// Row t writes out[t] = d when it accepts, and the residual sample (never d) when it rejects, so the host's
+//     (the drafter's own draw: counter = pos | 1<<61; strata-x adds the request's drafting round in its cell's bits 24-30,
+//     Stage::draft_cell, so a position drafted again draws afresh)
+// Row t writes out[t] = d when it accepts, and the residual sample (never d) when it rejects - a reject whose
+// residual holds nothing (p <= q everywhere: p = q up to rounding, where every draft is accepted) is an accept - so the host's
 // unchanged loop `while (a < T-1 && window[a+1] == out[a]) ++a` takes exactly the accepted prefix, and out[a] is
 // the bonus token.  Rows after the first reject are computed and ignored.
 #pragma once

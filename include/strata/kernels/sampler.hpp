@@ -86,9 +86,11 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
                        void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale, void* stream);
 // The verify window's head under rejection sampling: row t (< n_tokens - 1) judges the draft dtok[t] (n_tokens - 1
 // ids, device); rows < n_q have the drafter's list at qbuf + t * kSpecQStride (device), the others are point masses.
-// out[t] = the draft when kept, the residual sample when not, a plain sample on the last row; `p.counter` is the
-// window's first position, as sample_tokens.  False (nothing launched) where the split sampler cannot run - the
-// caller then calls sample_tokens (exact match).
+// out[t] = the draft when kept, the residual sample when not (a reject whose residual holds nothing - p <= q everywhere,
+// p = q up to rounding - keeps the draft), a plain sample on the last row; `p.counter` is the window's first position, as
+// sample_tokens.  p.full_vocab with min_p 0 (moex): p over the whole vocabulary - top_p 1 only (a whole-vocabulary nucleus,
+// top_p < 1, returns false).  False (nothing launched) where the split sampler cannot run - the caller then calls
+// sample_tokens (exact match).
 bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                         const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
                         void* stream);

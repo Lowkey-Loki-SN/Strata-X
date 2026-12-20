@@ -221,8 +221,8 @@ __global__ void m5_wide_write_kernel(float* __restrict__ streams, const float* _
 __global__ void m5_clamped_relu2_kernel(const float* in, float* out, int64_t n,
                                         float clamp_scale, float inv_clamp) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const float c = clamp_scale > 0.0f ? (clamp_scale * tanhf(in[i] * inv_clamp)) : in[i];
-        const float r = c > 0.0f ? c : 0.0f;
+        const float x = in[i];
+        const float r = x > 0.0f ? (clamp_scale > 0.0f ? (clamp_scale * tanhf(x * inv_clamp)) : x) : 0.0f;
         out[i] = r * r;
     }
 }
@@ -242,8 +242,8 @@ __global__ void m5_clamped_relu2_quant_masked_kernel(const float* __restrict__ i
     if (blk >= nb) return;
     const int lane = threadIdx.x & 31;
     const int64_t idx = (int64_t) pair * nf + blk * 32 + lane;
-    const float c = clamp_scale > 0.0f ? (clamp_scale * tanhf(in[idx] * inv_clamp)) : in[idx];
-    const float r = c > 0.0f ? c : 0.0f;
+    const float x = in[idx];
+    const float r = x > 0.0f ? (clamp_scale > 0.0f ? (clamp_scale * tanhf(x * inv_clamp)) : x) : 0.0f;
     const float v = r * r;
     const float amax = warp_max(fabsf(v));
     const float d = strata::kernels::q8_1_finite(amax / 127.0f);
@@ -744,6 +744,221 @@ __global__ void __launch_bounds__(NT) m5_idx_scores_kg_kernel(const float* __res
     }
 }
 
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define STRATA_M5_MMA 1
+#else
+#define STRATA_M5_MMA 0
+#endif
+
+__device__ __forceinline__ void m5_mma16816(float* c, const uint32_t* a, const uint32_t* b) {
+#if STRATA_M5_MMA
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+
+__device__ __forceinline__ void m5_ldsm_x4(uint32_t* r, const void* p) {
+#if STRATA_M5_MMA
+    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+#endif
+}
+
+__device__ __forceinline__ void m5_cp16(void* smem, const void* gmem, bool valid) {
+#if STRATA_M5_MMA
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+#endif
+}
+
+__device__ __forceinline__ void m5_cp_commit() {
+#if STRATA_M5_MMA
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void m5_cp_wait() {
+#if STRATA_M5_MMA
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
+
+__device__ __forceinline__ uint32_t m5_pack_h2(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+constexpr int kM5MmaToks = 8;        ///< prompt tokens per CTA (8 x 4 heads = 32 M-rows = 2 m-tiles)
+constexpr int kM5MmaRows = 32;       ///< M-rows per CTA
+constexpr int kM5MmaKeys = 64;       ///< K-rows per tile (4 warps x 16 keys = 2 n-tiles/warp)
+constexpr int kM5MmaStride = 136;    ///< halves per staged key row (128 + 8 pad for bank-conflict-free ldmatrix.x4)
+
+/// Opt-in (STRATA_M5_IDX_MMA=1): FP16 tensor-core DSA indexer for 4 heads x 128 FP8 dims on prompt blocks (sm_80+), the
+/// scheme of dsv4_kernels.cu's lid_scores_mma_kernel.  NOT the default kernel's bits: the tensor cores sum in another order
+/// and the epilogue differs, so the selected blocks - and the output - can change.
+/// Both iq (per-row power-of-2 normalized into FP16 normal range) and ik_cache_q (unscaled E4M3FN in [-448, 448]) are
+/// represented in FP16 with zero input rounding; mma.m16n8k16 accumulates in FP32 and scales post-ReLU by q_sc * k_sc > 0.
+/// The 4 heads of each (token, key) sit at lanes (lane, lane^4, lane^8, lane^12), so the 4-head sum runs in registers.
+__global__ void __launch_bounds__(128)
+m5_idx_scores_mma_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
+                         const uint8_t* __restrict__ cache_q, const float* __restrict__ cache_s,
+                         float* __restrict__ scores, int T, int topk, int64_t max_ctx, int64_t pos0) {
+#if STRATA_M5_MMA
+    const int t0 = (int) blockIdx.x * kM5MmaToks;
+    if (t0 >= T) return;
+    const int t_last = (t0 + kM5MmaToks < T ? t0 + kM5MmaToks : T) - 1;
+    const int64_t max_vis = pos0 + t_last + 1;
+    if (max_vis <= topk) return;
+    const int n_tiles = (int) ((max_vis + kM5MmaKeys - 1) / kM5MmaKeys);
+    if ((int) blockIdx.y >= n_tiles) return;
+
+    __shared__ __align__(16) uint8_t pk[2][kM5MmaKeys][128];
+    __shared__ __align__(16) __half ksh[kM5MmaKeys][kM5MmaStride];
+    __shared__ float ksc[2][kM5MmaKeys];
+    __shared__ float qsc[kM5MmaRows];
+    __shared__ float qinv[kM5MmaRows];
+    __shared__ float wsh[kM5MmaRows];
+
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int gid = lane >> 2, tig = lane & 3;
+
+    // 1. Per-(token, head) exact power-of-2 scale so iq * qinv fits FP16 normal range [2^-9, 512) with zero rounding.
+    for (int row = warp; row < kM5MmaRows; row += 4) {
+        const int t = t0 + (row >> 2);
+        const int h = row & 3;
+        float amax = 0.0f;
+        if (t < T) {
+            const float* qp = iq + ((size_t) t * 4 + h) * 128;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) amax = fmaxf(amax, fabsf(qp[e * 32 + lane]));
+            amax = warp_max(amax);
+        }
+        if (lane == 0) {
+            if (t < T && amax > 0.0f) {
+                const int exp_raw = (int) ((__float_as_uint(amax) >> 23) & 0xFFu) - 127;
+                int s_exp = exp_raw - 8;
+                if (s_exp < -126) s_exp = -126;
+                if (s_exp > 126) s_exp = 126;
+                qsc[row] = __uint_as_float((uint32_t) (s_exp + 127) << 23);
+                qinv[row] = __uint_as_float((uint32_t) (127 - s_exp) << 23);
+                wsh[row] = iw[(size_t) t * 4 + h];
+            } else {
+                qsc[row] = 0.0f;
+                qinv[row] = 0.0f;
+                wsh[row] = 0.0f;
+            }
+        }
+    }
+    __syncthreads();
+
+    auto stage = [&](int tile, int b) {
+        const int64_t m0 = (int64_t) tile * kM5MmaKeys;
+#pragma unroll
+        for (int e = tid; e < kM5MmaKeys * 8; e += 128) {
+            const int r = e >> 3, c16 = e & 7;
+            const int64_t mk = m0 + r;
+            const bool valid = mk < max_vis;
+            m5_cp16(&pk[b][r][c16 * 16], cache_q + (size_t) (valid ? mk : 0) * 128 + c16 * 16, valid);
+        }
+        m5_cp_commit();
+        if (tid < kM5MmaKeys) {
+            const int64_t mk = m0 + tid;
+            ksc[b][tid] = mk < max_vis ? cache_s[mk] : 0.0f;
+        }
+    };
+
+    stage((int) blockIdx.y, 0);
+
+    // 2. Load scaled A fragments (32 rows x 128 dims -> 2 m-tiles x 8 k-steps x 4 uint32) into registers once per CTA.
+    uint32_t af[2][8][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int row = 16 * mt + gid + (r & 1) * 8;
+                const int col = kk * 16 + 2 * tig + (r >> 1) * 8;
+                const int t = t0 + (row >> 2);
+                const float inv = qinv[row];
+                if (t < T && inv > 0.0f) {
+                    const float2 x = *reinterpret_cast<const float2*>(iq + ((size_t) t * 4 + (row & 3)) * 128 + col);
+                    af[mt][kk][r] = m5_pack_h2(x.x * inv, x.y * inv);
+                } else {
+                    af[mt][kk][r] = 0u;
+                }
+            }
+
+    const int key0 = 16 * warp;
+    int b = 0;
+    for (int tile = (int) blockIdx.y; tile < n_tiles; tile += (int) gridDim.y, b ^= 1) {
+        m5_cp_wait<0>();
+        __syncthreads();
+        // Unpack staged FP8 keys pk[b][64][128] -> FP16 ksh[64][136] losslessly.
+#pragma unroll
+        for (int e = tid; e < kM5MmaKeys * 16; e += 128) {
+            const int r = e >> 4, c8 = e & 15;
+            const uint2 q2 = *reinterpret_cast<const uint2*>(&pk[b][r][c8 * 8]);
+            const uint32_t h0 = m5_pack_h2(e4m3fn_to_f32_mm(q2.x & 0xFFu), e4m3fn_to_f32_mm((q2.x >> 8) & 0xFFu));
+            const uint32_t h1 = m5_pack_h2(e4m3fn_to_f32_mm((q2.x >> 16) & 0xFFu), e4m3fn_to_f32_mm(q2.x >> 24));
+            const uint32_t h2 = m5_pack_h2(e4m3fn_to_f32_mm(q2.y & 0xFFu), e4m3fn_to_f32_mm((q2.y >> 8) & 0xFFu));
+            const uint32_t h3 = m5_pack_h2(e4m3fn_to_f32_mm((q2.y >> 16) & 0xFFu), e4m3fn_to_f32_mm(q2.y >> 24));
+            *reinterpret_cast<uint4*>(&ksh[r][c8 * 8]) = make_uint4(h0, h1, h2, h3);
+        }
+        if (tile + (int) gridDim.y < n_tiles) stage(tile + (int) gridDim.y, b ^ 1);
+        __syncthreads();
+
+        float acc[2][2][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            uint32_t bf[4];
+            m5_ldsm_x4(bf, &ksh[key0 + (lane & 7) + 8 * (lane >> 4)][kk * 16 + 8 * ((lane >> 3) & 1)]);
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) m5_mma16816(acc[mt][nt], af[mt][kk], &bf[2 * nt]);
+        }
+
+        const int64_t m0 = (int64_t) tile * kM5MmaKeys;
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int row = 16 * mt + gid + (q >> 1) * 8;
+                    const int rr = key0 + 8 * nt + 2 * tig + (q & 1);
+                    const float ks = ksc[b][rr];
+                    const float d = acc[mt][nt][q] > 0.0f ? ((acc[mt][nt][q] * qsc[row]) * ks) : 0.0f;
+                    const float t0v = d > 0.0f ? __fmul_rn(wsh[row], d) : 0.0f;
+                    const float t1v = __shfl_xor_sync(0xFFFFFFFFu, t0v, 4);
+                    const float t2v = __shfl_xor_sync(0xFFFFFFFFu, t0v, 8);
+                    const float t3v = __shfl_xor_sync(0xFFFFFFFFu, t1v, 8);
+                    if ((gid & 3) == 0) {
+                        const int t = t0 + (row >> 2);
+                        const int64_t mk = m0 + rr;
+                        const int64_t vis = pos0 + t + 1;
+                        if (t < T && vis > topk && mk < vis) scores[(size_t) t * max_ctx + mk] = ((t0v + t1v) + t2v) + t3v;
+                    }
+                }
+            }
+        __syncthreads();
+    }
+    m5_cp_wait<0>();
+#else
+    (void) iq; (void) iw; (void) cache_q; (void) cache_s; (void) scores; (void) T; (void) topk; (void) max_ctx; (void) pos0;
+    __trap();
+#endif
+}
+
 namespace {
 int m5_sm_count() {
     static std::atomic<int> counts[16];
@@ -755,6 +970,42 @@ int m5_sm_count() {
         counts[dev].store(c, std::memory_order_relaxed);
     }
     return c;
+}
+
+bool m5_mma_ready() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static std::atomic<int> ok[16];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    int st_v = ok[dev].load(std::memory_order_relaxed);
+    if (st_v == 0) {
+        int major = 0;
+        cudaFuncAttributes fa{};
+        const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          major >= 8 &&
+                          cudaFuncGetAttributes(&fa, m5_idx_scores_mma_kernel) == cudaSuccess &&
+                          fa.ptxVersion >= 80 && fa.binaryVersion >= 80;
+        if (!good) (void) cudaGetLastError();
+        st_v = good ? 1 : 2;
+        ok[dev].store(st_v, std::memory_order_relaxed);
+    }
+    return st_v == 1;
+#endif
+}
+
+bool m5_mma_launch(const float* iq, const float* iw, const void* ik_cache_q, const float* ik_cache_s, float* scores_buf,
+                   int T, int topk, int64_t max_ctx, int64_t span, int64_t pos0, cudaStream_t s) {
+    if (!m5_mma_ready()) return false;
+    const int n_tb = (T + kM5MmaToks - 1) / kM5MmaToks;
+    const int n_tiles = (int) std::max<int64_t>(1, (span + kM5MmaKeys - 1) / kM5MmaKeys);
+    const int target_ctas = 2 * m5_sm_count();
+    const int gy = std::min(n_tiles, std::max(1, (target_ctas + n_tb - 1) / n_tb));
+    const dim3 grid((unsigned) n_tb, (unsigned) gy);
+    m5_idx_scores_mma_kernel<<<grid, 128, 0, s>>>(iq, iw, static_cast<const uint8_t*>(ik_cache_q), ik_cache_s,
+                                                  scores_buf, T, topk, max_ctx, pos0);
+    return true;
 }
 
 // the kg kernel at T rows: dynamic shared memory T x 2,064 bytes (past 48 KB the attribute, once a device)
@@ -1741,11 +1992,18 @@ void m5_idx_scores_topk(const float* iq, const float* iw, const void* ik_cache_q
     if (gpos || span > topk) {
         const unsigned gx = (unsigned) std::min<int64_t>(1024, std::max<int64_t>(1, (span + 7) / 8));
         const dim3 gs(gx, (unsigned) T);
-        // the 4-lane kernel for 4 heads x 128 FP8 dims (the same bits; STRATA_M5_IDX_SCORES_KG=0: the 32-lane kernels), else
-        // the unrolled kernel for 4 heads (the same bits; STRATA_M5_IDX_SCORES_U=0: the loop kernel)
+        // Opt-in STRATA_M5_IDX_MMA=1: FP16 tensor-core indexer on prompt blocks (FP8 inputs held exactly, FP32 accumulation,
+        // sm_80+; not the default's bits: the selected blocks can change).
+        // Default: the 4-lane kernel for 4 heads x 128 FP8 dims (the same bits; STRATA_M5_IDX_SCORES_KG=0: the 32-lane kernels),
+        // else the unrolled kernel for 4 heads (the same bits; STRATA_M5_IDX_SCORES_U=0: the loop kernel).
+        static const bool mma_on = [] { const char* e = std::getenv("STRATA_M5_IDX_MMA"); return e && e[0] == '1'; }();
         static const bool kg_off = [] { const char* e = std::getenv("STRATA_M5_IDX_SCORES_KG"); return e && e[0] == '0'; }();
         static const bool u_off = [] { const char* e = std::getenv("STRATA_M5_IDX_SCORES_U"); return e && e[0] == '0'; }();
-        if (!kg_off && fp8 && IH == 4 && ID == 128 && T <= kM5KgRows && (reinterpret_cast<uintptr_t>(ik_cache_q) & 15u) == 0 &&
+        if (mma_on && gpos == nullptr && fp8 && IH == 4 && ID == 128 && T >= 4 &&
+            (reinterpret_cast<uintptr_t>(iq) & 7u) == 0 && (reinterpret_cast<uintptr_t>(ik_cache_q) & 15u) == 0 &&
+            m5_mma_launch(iq, iw, ik_cache_q, ik_cache_s, scores_buf, T, topk, max_ctx, span, pos0, st(stream)))
+            ;
+        else if (!kg_off && fp8 && IH == 4 && ID == 128 && T <= kM5KgRows && (reinterpret_cast<uintptr_t>(ik_cache_q) & 15u) == 0 &&
             m5_kg_launch(iq, iw, ik_cache_q, ik_cache_s, scores_buf, T, topk, max_ctx, span, pos0, gpos, st(stream)))
             ;
         else if (!u_off && IH == 4 && ID <= 128)

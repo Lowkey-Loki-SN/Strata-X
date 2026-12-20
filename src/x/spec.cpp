@@ -60,9 +60,13 @@ double Engine::Impl::DflashGate::q(int depth, float p) const {
     return (ok[dc][pb] + w0 * (double) p) / (all[dc][pb] + w0);
 }
 
+inline double gate_x(int T, bool concave) {
+    return T > 1 ? (concave ? std::pow((double) (T - 1), 0.8) : (double) (T - 1)) : 0.0;
+}
+
 double Engine::Impl::DflashGate::c(int T) const {
     T = std::clamp(T, 1, kTmax);
-    if (robust && sw > 0.0 && aff_a > 0.0) return aff_a + aff_b * (T - 1);
+    if (robust && sw > 0.0 && aff_a > 0.0) return aff_a + aff_b * gate_x(T, concave);
     if (cost_n[T] > 0) return cost[T];
     // an unseen row count: the first row's cost times the extra rows' measured slope (the prior: 0.6 of a row each)
     double c1 = cost_n[1] > 0 ? cost[1] : 0.0, slope = 0.6;
@@ -147,7 +151,8 @@ int Engine::Impl::DflashGate::choose(const float* p, int nmax, bool allow_explor
 void Engine::Impl::DflashGate::print() const {
     fprintf(stderr, "strata-x: DFlash window policy: verify ms by rows");
     for (int T = 1; T <= kTmax; ++T) fprintf(stderr, " %d:%.1f%s", T, c(T), cost_n[T] > 0 ? "" : "*");
-    if (robust && sw > 0.0) fprintf(stderr, " (affine %.1f+%.1f*(T-1))", aff_a, aff_b);
+    if (robust && sw > 0.0)
+        fprintf(stderr, concave ? " (concave %.1f+%.1f*(T-1)^0.8)" : " (affine %.1f+%.1f*(T-1))", aff_a, aff_b);
     if (miss_budget && ssd_obs > 0.0) fprintf(stderr, " (+%.2f ms/draft SSD)", ssd_per_row_ema);
     fprintf(stderr, ", draft step %.2f ms, rate %.2f T/s; drafts chosen (n: windows)", draft_ms, lam * 1000.0);
     for (int n = 0; n < kTmax; ++n)
@@ -189,11 +194,11 @@ void Engine::Impl::DflashGate::observe_cost(int T, double verify_ms, double step
     T = std::clamp(T, 1, kTmax);
     if (robust) {
         verify_ms = std::max(5.0, verify_ms);
-        const double pred = (sw >= 3.0 && aff_a > 0.0) ? (aff_a + aff_b * (T - 1)) : 0.0;
+        const double x = gate_x(T, concave);
+        const double pred = (sw >= 3.0 && aff_a > 0.0) ? (aff_a + aff_b * x) : 0.0;
         if (pred > 0.0) verify_ms = std::min(verify_ms, pred * 1.8);
         if (step_ms > 0.0 && draft_n >= 3.0) step_ms = std::min(step_ms, draft_ms * 2.0);
-        // Online decayed affine fit c(T) = a + b*(T - 1) across all observed T: smooth, monotonic, immune to starved buckets
-        const double x = (double) (T - 1);
+        // Online decayed affine / concave fit c(T) = a + b*x across all observed T: smooth, monotonic, immune to starved buckets
         constexpr double dec = 0.97;
         sw = sw * dec + 1.0;
         sx = sx * dec + x;
@@ -272,7 +277,7 @@ bool nan_inject(int64_t window) {
 }  // namespace
 
 bool Engine::Impl::sample_rows(const SamplingParams& sp, int64_t counter_pos, const int32_t* win, int T, const int32_t* hist,
-                               int hist_n, int32_t* out, std::string& err) {
+                               int hist_n, int32_t* out, std::string& err, const int32_t* spec_q, int spec_nq) {
     Stage& g = last_stage();
     set_dev(g.dev);
     nf_row = -1;
@@ -296,7 +301,16 @@ bool Engine::Impl::sample_rows(const SamplingParams& sp, int64_t counter_pos, co
             cudaMemcpyAsync(samp_hist, h_hist, (size_t) T * hl * sizeof(int32_t), cudaMemcpyHostToDevice, g.s);
             dh = samp_hist;
         }
-        kn::sample_tokens(g.logits, T, (int) hp.n_vocab, dh, hl, p, samp_out, g.s);
+        bool spec_judged = false;
+        if (!greedy && spec_q != nullptr && spec_nq > 0 && T > 1 && g.spec_dtok_d && g.spec_q_verify_d) {
+            const int nq = std::min(spec_nq, T - 1);
+            if (cudaMemcpyAsync(g.spec_dtok_d, win + 1, (size_t) (T - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, g.s) == cudaSuccess &&
+                cudaMemcpyAsync(g.spec_q_verify_d, spec_q, (size_t) nq * strata::core::kSpecQStride * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, g.s) == cudaSuccess)
+                spec_judged = kn::sample_tokens_spec(g.logits, T, (int) hp.n_vocab, dh, hl, p, g.spec_dtok_d, g.spec_q_verify_d, nq,
+                                                     samp_out, g.s);
+        }
+        if (!spec_judged) kn::sample_tokens(g.logits, T, (int) hp.n_vocab, dh, hl, p, samp_out, g.s);
         cudaMemcpyAsync(h_amax, samp_out, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, g.s);
     }
     if (cudaStreamSynchronize(g.s) != cudaSuccess) return fail(err, "sampling failed");
@@ -370,13 +384,61 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
         const char* e = std::getenv("STRATA_DSV41_DSPARK_GATE_CONF");
         return e && e[0] == '1';
     }();
+    static const bool gate_concave_env = ssd_policy::ssd_env_flag("GATE_CONCAVE", false);
+    static const bool mtp_cost_gate_env = [] {
+        const char* e = std::getenv("STRATA_X_MTP_COST_GATE");
+        return e && e[0] == '1';
+    }();
+    static const bool mtp_overlap_env = [] {
+        const char* e = std::getenv("STRATA_X_MTP_OVERLAP");
+        return e && e[0] == '1';
+    }();
+    static const bool dsp_rows_dyn = [] {
+        const char* e = std::getenv("STRATA_DSV41_DSPARK_ROWS_DYN");
+        return e && e[0] == '1';
+    }();
+    static const bool sfx_override_env = [] {
+        const char* e = std::getenv("STRATA_X_SFX_OVERRIDE");
+        return e && e[0] == '1';
+    }();
     if (spec_opt) dgate.robust = true;
+    if (gate_concave_env) {
+        dgate.concave = true;
+        static bool told = false;
+        if (!spec_opt && !told) {
+            told = true;
+            fprintf(stderr, "strata-x: STRATA_SSD_GATE_CONCAVE=1 shapes the spec gate's robust cost model only "
+                            "(STRATA_DSV41_SPEC_OPT=1): no effect here\n");
+        }
+    }
     if (miss_budget) dgate.miss_budget = true;
+    // PROBABILISTIC DRAFT ACCEPTANCE (opt-in STRATA_SPEC_PROB=1, core/spec_prob.hpp - mainline Strata's switch, the same name
+    // here as STRATA_SPEC_COUPLED's): drafter samples from q and exports q's sparse list; verifier runs exact rejection
+    // sampling (including exact full-vocab when top_k==0, min_p==0, top_p>=1).  Each drafting round has a number of its own
+    // in the drafter's cells (Stage::draft_cell), so a position drafted again after a reject draws afresh: the discarded
+    // draft's value, which can have reached the gate's running costs, says nothing of the new one's
+    lg.spec_prob_on = false;
+    lg.spec_round = 0;   // (SPEC_PROB: the rounds counted per request - a seed's text repeats as before)
+    const bool sp_env = strata::core::spec_prob_env();
+    const float sp_min_t = strata::core::spec_min_temp();
+    const bool full_nuc = sp.top_k <= 0 && sp.min_p <= 0.0f && sp.top_p < 1.0f;
+    if (sp_env && use_mtp && (!dfl && !dfy && !ik_dsp) && lg.cd_params && lg.spec_q_h && lg.spec_q_d &&
+        sp.temperature > 0.0f && sp.temperature >= sp_min_t && !full_nuc && (!dsp || lg.dsp_cell_d != nullptr)) {
+        // Proposal q never needs target penalties; the verifier applies exact target penalties to p.
+        const kn::SamplerParams cp = chain_of(sp, samp_hist_cap, false);
+        set_dev(lg.dev);
+        lg.spec_prob_on = cudaMemcpyAsync(lg.cd_params, &cp, sizeof cp, cudaMemcpyHostToDevice, lg.s) == cudaSuccess &&
+                          cudaStreamSynchronize(lg.s) == cudaSuccess;
+    }
+    struct SpecProbOff {
+        Stage& g;
+        ~SpecProbOff() { g.spec_prob_on = false; }
+    } sp_off{lg};
     // moex: DFly2's (and opt-in V4.1 / ERNIE-5.5 DSpark's) drafts are coupled by default (STRATA_SPEC_COUPLED=0 keeps argmax;
     // preserves target sampling distribution when route bias is off; with route bias a multi-row window shares one penalty table)
     const bool dsp_v41_opt = dsp && (dsp->v41 || dsp->ernie) && spec_opt;
     const bool cd_want = sp.spec_coupled >= 0 ? sp.spec_coupled != 0 : (opt.coupled_draft || cd_env || ((dfy || ik_dsp || dsp_v41_opt) && !cd_env_off));
-    if (use_mtp && (!dsp || dsp_v41_opt || dsp->ernie) && lg.cd_params && cd_want && sp.temperature > 0.0f && !penalized(sp)) {
+    if (!lg.spec_prob_on && use_mtp && (!dsp || dsp_v41_opt || dsp->ernie) && lg.cd_params && cd_want && sp.temperature > 0.0f && !penalized(sp)) {
         const kn::SamplerParams cp = chain_of(sp, samp_hist_cap, false);
         set_dev(lg.dev);
         lg.cd_on = cudaMemcpyAsync(lg.cd_params, &cp, sizeof cp, cudaMemcpyHostToDevice, lg.s) == cudaSuccess &&
@@ -391,8 +453,10 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
     // loop: only where the MTP's own first draft agrees, never the request's first window)
     const bool dsp_v41_lk = dsp && (dsp->v41 || dsp->ernie) && std::getenv("STRATA_DSV41_DSPARK_LOOKUP") && std::getenv("STRATA_DSV41_DSPARK_LOOKUP")[0] == '1';
     const bool lk_on = lookup_S >= 2 && sfx && policy && !r.plain && (!dsp || dsp_v41_lk);
-    // DFlash/DFly2/Inkling 2 DSpark/opt-in V4.1 & ERNIE DSpark window: the cost-aware choice or spec-min-p
-    const bool cost_gate = (dfl || dfy || ik_dsp || dsp_v41_opt || (dsp && dsp->ernie)) && use_mtp && (sp.spec_policy >= 0 ? sp.spec_policy : opt.spec_policy) == 1;
+    // DFlash/DFly2/Inkling 2 DSpark/opt-in V4.1 & ERNIE DSpark/opt-in MTP window: the cost-aware choice or spec-min-p
+    const bool mtp_cg = mtp_cost_gate_env && !dsp && !dfl && !dfy && !ik_dsp && use_mtp;
+    const int req_pol = sp.spec_policy >= 0 ? sp.spec_policy : (mtp_cg ? 1 : opt.spec_policy);
+    const bool cost_gate = (dfl || dfy || ik_dsp || dsp_v41_opt || (dsp && dsp->ernie) || mtp_cg) && use_mtp && req_pol == 1;
     cost_gate_active = cost_gate;
     struct CostGateOff {
         bool& f;
@@ -414,6 +478,10 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
     bool have_draft = false;                                               // d_tok[0] is the draft for the token after x
     int32_t d_tok[kTmax] = {0}, win[kTmax] = {0}, y[kTmax] = {0};
     float d_prob[kTmax] = {0}, gate_p[kTmax] = {0};
+    int32_t spec_q_buf[kTmax * strata::core::kSpecQStride];
+    int spec_nq_have = 0;
+    double last_mtp_ms = 0.0;
+    double acc_ema = 2.0;
     while (r.produced < r.max_new) {
         if (r.stop && r.stop()) {
             r.cancelled = true;
@@ -443,12 +511,47 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
             if (dsp) cap = std::min(cap, lg.dsp_n);
             if (dfl || ik_dsp) cap = std::min(cap, lg.df_n);
             const auto td = clk::now();
-            if (cost_gate) {   // DFlash / DFly2 / opt-in V4.1 DSpark: expected tokens per ms decide (request spec_min_p / conf_min: floors)
+            if (cost_gate) {   // DFlash / DFly2 / opt-in V4.1 DSpark / opt-in MTP: expected tokens per ms decide (request spec_min_p / conf_min: floors)
                 int avail = 0;
                 float cum = 1.0f;
+                double P_cum = 1.0;
+                const bool next_explore = ((dgate.windows + 1) % 8 == 0);
+                // SPEC_PROB (exact rejection sampling): whether a draft is verified may depend on the drafts before it, never
+                // on its own value.  So under it the probability floor ends the window after a draft below it (the draft
+                // kept), and how many to verify is decided draft by draft from the earlier ones - the renewal-reward rule
+                // with the next draft taken as sure - instead of over the whole block (choose).  The confidence cut stays:
+                // a draft's confidence is computed before it is drawn (dspark_conf_gather: from the token before it)
+                const bool sp_exact = lg.spec_prob_on;
+                const bool sp_explore = next_explore && !(spec_filter && drive_slow);
                 while (avail < cap) {
-                    if (avail > 0 && !lg.mtp_chain_step(avail, d_tok, pos, d_tok[avail], d_prob[avail], err)) return false;
-                    if (sp.spec_min_p >= 0.0f && d_prob[avail] < sp.spec_min_p) break;
+                    if (sp_exact) {
+                        if (avail > 0 && sp.spec_min_p >= 0.0f && d_prob[avail - 1] < sp.spec_min_p) break;
+                        if (dgate.lam > 0.0 && !sp_explore) {
+                            double mc = std::max(0.0, dgate.c_eff(avail + 2) - dgate.c_eff(avail + 1));
+                            if (avail > 0 && !dsp && dgate.chain_step_n > 0) mc += dgate.chain_step_ms;   // (an MTP draft: a chain step too)
+                            if (P_cum < dgate.lam * mc) break;
+                        }
+                    }
+                    if (avail > 0) {
+                        // Sequential MTP drafter (e.g. Mistral 5): skip launching an extra GPU chain step when even q=1
+                        // cannot beat stopping at `avail` under the current renewal-reward threshold (the cost: the step's
+                        // own and the extra verify row's)
+                        if (!sp_exact && mtp_cg && dgate.lam > 0.0 && !next_explore) {
+                            const double mc = std::max(0.0, dgate.c_eff(avail + 2) - dgate.c_eff(avail + 1)) +
+                                              (dgate.chain_step_n > 0 ? dgate.chain_step_ms : 0.0);
+                            if (P_cum < dgate.lam * mc) break;
+                        }
+                        const bool time_step = (mtp_cg || sp_exact) && !dsp;
+                        const auto ts = time_step ? clk::now() : clk::time_point{};
+                        if (!lg.mtp_chain_step(avail, d_tok, pos, d_tok[avail], d_prob[avail], err)) return false;
+                        if (time_step) dgate.observe_chain_step(ms_since(ts));
+                        if (lg.spec_prob_on && !dsp) {
+                            std::memcpy(spec_q_buf + (size_t) avail * strata::core::kSpecQStride, lg.spec_q_h,
+                                        strata::core::kSpecQStride * sizeof(int32_t));
+                            spec_nq_have = std::max(spec_nq_have, avail + 1);
+                        }
+                    }
+                    if (!sp_exact && sp.spec_min_p >= 0.0f && d_prob[avail] < sp.spec_min_p) break;
                     if (eff_cut && avail < lg.dsp_n) {
                         const float c = 1.0f / (1.0f + std::exp(-lg.dsp_conf[avail]));
                         if (c < eff_conf || (cum *= c) < eff_cum) break;
@@ -456,14 +559,25 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
                     gate_p[avail] = (dsp_v41_opt && dsp_gate_conf && avail < lg.dsp_n)
                                         ? 1.0f / (1.0f + std::exp(-lg.dsp_conf[avail]))
                                         : d_prob[avail];
+                    P_cum *= dgate.q(avail, gate_p[avail]);
                     ++avail;
                 }
-                nd = dgate.choose(gate_p, avail, !(spec_filter && drive_slow));
+                if (sp_exact) {   // (choose's bookkeeping: its count of windows paces the exploration)
+                    nd = avail;
+                    if (!(spec_filter && drive_slow)) {
+                        ++dgate.windows;
+                        if (sp_explore) ++dgate.explored;
+                    }
+                    dgate.hist[std::min(nd, kTmax - 1)]++;
+                } else {
+                    nd = dgate.choose(gate_p, avail, !(spec_filter && drive_slow));
+                }
             } else {
                 float cum = 1.0f;
                 double P_cum = 1.0;
+                const bool sp_exact = lg.spec_prob_on;   // (SPEC_PROB: as in the cost gate's loop - the floor stops after a draft)
                 while (nd < cap) {
-                    if (d_prob[nd] < min_p) break;
+                    if (!sp_exact && d_prob[nd] < min_p) break;
                     float gp = d_prob[nd];
                     if (eff_cut && nd < lg.dsp_n) {   // (the block's confidences came with its drafts: dspark_draft)
                         const float c = 1.0f / (1.0f + std::exp(-lg.dsp_conf[nd]));
@@ -472,24 +586,43 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
                     }
                     gate_p[nd] = gp;
                     if (miss_budget && (dsp || ik_dsp) && dgate.ssd_obs >= 4.0 && dgate.lam > 0.0 && dgate.ssd_per_row_ema > 0.25) {
-                        P_cum *= dgate.q(nd, gp);
-                        const double mc = dgate.c_eff(nd + 2) - dgate.c_eff(nd + 1);
-                        if (P_cum < dgate.lam * mc) break;
+                        if (sp_exact) {   // (the drafts before this one decide)
+                            if (P_cum < dgate.lam * (dgate.c_eff(nd + 2) - dgate.c_eff(nd + 1))) break;
+                            P_cum *= dgate.q(nd, gp);
+                        } else {
+                            P_cum *= dgate.q(nd, gp);
+                            const double mc = dgate.c_eff(nd + 2) - dgate.c_eff(nd + 1);
+                            if (P_cum < dgate.lam * mc) break;
+                        }
                     }
                     ++nd;
-                    if (nd < cap && !lg.mtp_chain_step(nd, d_tok, pos, d_tok[nd], d_prob[nd], err)) return false;
+                    if (sp_exact && d_prob[nd - 1] < min_p) break;
+                    if (nd < cap) {
+                        if (!lg.mtp_chain_step(nd, d_tok, pos, d_tok[nd], d_prob[nd], err)) return false;
+                        if (lg.spec_prob_on && !dsp) {
+                            std::memcpy(spec_q_buf + (size_t) nd * strata::core::kSpecQStride, lg.spec_q_h,
+                                        strata::core::kSpecQStride * sizeof(int32_t));
+                            spec_nq_have = std::max(spec_nq_have, nd + 1);
+                        }
+                    }
                 }
             }
-            r.draft_ms += ms_since(td);
+            const double chain_ms = ms_since(td);
+            r.draft_ms += chain_ms;
+            if (mtp_cg) last_mtp_ms += chain_ms;
         }
         int T = nd + 1;
         // prompt lookup: a repeat of earlier context whose continuation starts with the MTP's first draft (any, without MTP)
         bool from_sfx = false;
         int sfx_match = 0;
-        if (lk_on && r.windows > 0 && room >= 2) {
+        // (SPEC_PROB: none - the override is chosen by looking at the MTP's first draft, a choice its value would steer;
+        // the lookup's chain after the drafts below stays: its rows follow the drafts they extend)
+        if (lk_on && !lg.spec_prob_on && r.windows > 0 && room >= 2) {
             const int k = sfx->propose(std::min(lookup_S, room) - 1, lk_buf);
             sfx_match = sfx->last_match();
-            const bool allow_override = suffix_pool_on && k >= 2 && sfx_match >= 10 && use_mtp && have_draft && d_prob[0] < 0.45f;
+            const bool allow_override = use_mtp && have_draft &&
+                                        ((suffix_pool_on && k >= 2 && sfx_match >= 10 && d_prob[0] < 0.45f) ||
+                                         (sfx_override_env && k >= 3 && sfx_match >= 16 && d_prob[0] < 0.70f));
             if (k > 0 && (!use_mtp || !have_draft || lk_buf[0] == d_tok[0] || allow_override)) {
                 const strata::spec::DraftPolicy::Pick pk = policy->choose(T, k, sfx_match);
                 if (pk.lookup && pk.t >= 2) {
@@ -535,7 +668,7 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
         const int64_t ssd_reads0 = miss_budget ? ssd_st.cpu_ssd : 0;
         const auto tv = clk::now();
         const bool keep_win = T > 1 && (hp.arch == Arch::glm5 || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5);
-        const bool try_pipe = spec_pipe_env && spec_pipe_eligible(T, pos, keep_win) &&
+        const bool try_pipe = spec_pipe_env && !lg.spec_prob_on && spec_pipe_eligible(T, pos, keep_win) &&
                               spec_pipe_prepare(*stages[0], *stages[1], keep_win, err);
         const bool want_filter_tier = spec_filter && T > 1;
         const bool want_filter_ssd = spec_filter && T > 1 && rio && strong_prob_pct() > 0;
@@ -578,7 +711,9 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
             ++r.windows;
             r.offered += nd;
             // 2. the trunk's own token after every row
-            if (!sample_rows(sp, pos, win, T, r.hist->data(), (int) r.hist->size(), y, err)) return false;
+            const int32_t* pass_q = (lg.spec_prob_on && !from_sfx && nd_mtp > 0 && spec_nq_have > 0 && T > 1) ? spec_q_buf : nullptr;
+            const int pass_nq = pass_q ? std::min(nd_mtp, spec_nq_have) : -1;
+            if (!sample_rows(sp, pos, win, T, r.hist->data(), (int) r.hist->size(), y, err, pass_q, pass_nq)) return false;
             if (nf_row >= 0) {   // #879: none of this window's tokens; run_request ends the request and forgets every state
                 fprintf(stderr, "strata-x: non-finite logits at position %lld (window row %d of %d, #879): the window's tokens are "
                                 "dropped and the cached state too; the next request reads its prompt from token 0\n",
@@ -598,6 +733,39 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
             r.draft_ms += inj_ms;
             dsp_injected = true;
         }
+        // Opt-in STRATA_X_MTP_OVERLAP=1: overlap resident MTP catch-up (e.g. Mistral 5 on GPU 1) behind CPU upkeep,
+        // suffix append, token emission, and recurrent rollback.
+        bool mtp_launched = false;
+        double mtp_ov_launch_ms = 0.0;
+        clk::time_point t_mtp_ov0{};
+        if (use_mtp && !dsp && !dfl && !dfy && !ik_dsp && mtp_overlap_env && lg.mtp_resident && !used_pipe) {
+            bool maybe_stop = (r.produced + a + 1 >= r.max_new);
+            int32_t nt_pre[kTmax];
+            for (int i = 0; i <= a; ++i) {
+                nt_pre[i] = i < a ? win[i + 1] : y[a];
+                if (!maybe_stop && std::find(r.eos->begin(), r.eos->end(), nt_pre[i]) != r.eos->end()) maybe_stop = true;
+            }
+            if (!maybe_stop) {
+                t_mtp_ov0 = clk::now();
+                if (lg.spec_prob_on) ++lg.spec_round;
+                if (!lg.mtp_catchup_launch(a + 1, nt_pre, lg.mtp_hsrc(), pos, err)) return false;
+                mtp_ov_launch_ms = ms_since(t_mtp_ov0);
+                mtp_launched = true;
+            }
+        }
+        struct MtpOverlapGuard {
+            Stage& g;
+            bool& active;
+            ~MtpOverlapGuard() {
+                if (active) {
+                    int32_t it = 0;
+                    float ip = 0.0f;
+                    std::string ie;
+                    g.mtp_catchup_finish(it, ip, ie);
+                    active = false;
+                }
+            }
+        } mtp_ov_guard{lg, mtp_launched};
         int draft_only_ssd = -1;
         if (miss_budget && want_filter_ssd && !spec_ssd_new.empty()) {
             const ssd_policy::SpecAcceptedKeys row0_keys = ssd_policy::spec_accepted_keys(spec_picks, 1);
@@ -619,13 +787,13 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
         }();
         const bool slow_now = slow_skip && (spec_filter || miss_budget) &&
                               (drive_slow || (dsv41::DriveGuard::get() && dsv41::DriveGuard::get()->engaged()));
-        if ((dfl || dfy || ik_dsp || dsp_v41_opt || (dsp && dsp->ernie) || (miss_budget && dsp)) && use_mtp) {   // DFlash/DFly2/Inkling 2 DSpark/V4.1 & ERNIE DSpark window policy
+        if ((dfl || dfy || ik_dsp || dsp_v41_opt || (dsp && dsp->ernie) || (miss_budget && dsp) || mtp_cg) && use_mtp) {   // DFlash/DFly2/Inkling 2 DSpark/V4.1 & ERNIE DSpark/opt-in MTP window policy
             if (!slow_now) {
-                const double raw_vms = std::max(0.0, ms_since(tv) - inj_ms);
+                const double raw_vms = std::max(0.0, ms_since(tv) - inj_ms - mtp_ov_launch_ms);
                 const double ssd_wait_ms = std::max(0.0, ssd_st.ms_ssd_wait - ssd0);
                 double vms = raw_vms;
                 if (spec_opt || miss_budget) vms = std::max(5.0, raw_vms - ssd_wait_ms);
-                const double sms = have_draft ? ((dfl || ik_dsp) ? lg.df_last_ms : dfy ? lg.dfy_last_ms : lg.dsp_last_ms) : 0.0;
+                const double sms = have_draft ? ((dfl || ik_dsp) ? lg.df_last_ms : dfy ? lg.dfy_last_ms : mtp_cg ? last_mtp_ms : lg.dsp_last_ms) : 0.0;
                 dgate.observe_cost(T, vms, sms);
                 if (miss_budget) {
                     const int total_ssd = (int) std::max<int64_t>(0, ssd_st.cpu_ssd - ssd_reads0);
@@ -639,6 +807,7 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
             if (have_draft && !from_sfx)
                 dgate.observe((cost_gate || miss_budget) ? gate_p : d_prob, nd_mtp, std::min(a, nd_mtp));
         }
+        if (dsp_rows_dyn && !from_sfx && nd > 0) acc_ema += 0.15 * ((double) a - acc_ema);
         if (from_sfx) {
             ++r.lookup_windows;
             r.lookup_accepted += a;
@@ -699,19 +868,60 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
                     if (rows_env > 0) nd_dsp = std::min(nd_dsp, rows_env);
                     else if (rows_env < 0 && spec_cap > 1)
                         nd_dsp = std::min(nd_dsp, (req_cap > 1 ? std::min(req_cap, spec_cap) : spec_cap) - 1);
-                    if (!lg.dspark_draft(emitted[kept - 1], pos + kept, nd_dsp, err)) return false;
+                    else if (dsp_rows_dyn) {
+                        int want = std::clamp((int) std::ceil(acc_ema) + 1, 2, (int) dsp->block);
+                        if (drive_slow) want = std::min(want, 2);
+                        if (spec_cap > 1) want = std::min(want, (req_cap > 1 ? std::min(req_cap, spec_cap) : spec_cap) - 1);
+                        // (no more drafts than the window verifies: req_cap is its own limit - the request's, --spec's, the snapshots')
+                        const int rows_cap = req_cap > 1 ? std::min((int) dsp->block, req_cap - 1) : (int) dsp->block;
+                        nd_dsp = std::min(nd_dsp, std::clamp(want, std::min(2, rows_cap), rows_cap));
+                    }
+                    if (lg.spec_prob_on) ++lg.spec_round;
+                    if (!lg.dspark_draft(emitted[kept - 1], pos + kept, nd_dsp, err, eff_conf, eff_cum)) return false;
                     d_tok[0] = lg.dsp_n > 0 ? lg.dsp_tok[0] : 0;
                     d_prob[0] = lg.dsp_n > 0 ? lg.dsp_prob[0] : 0.0f;
+                    if (lg.spec_prob_on && lg.dsp_n > 0) {
+                        std::memcpy(spec_q_buf, lg.spec_q_h, (size_t) lg.dsp_n * strata::core::kSpecQStride * sizeof(int32_t));
+                        spec_nq_have = lg.dsp_n;
+                    } else {
+                        spec_nq_have = 0;
+                    }
                     have_draft = true;
                     r.draft_ms += ms_since(td);
+                }
+            } else if (mtp_launched) {
+                const auto td_fin = clk::now();
+                mtp_launched = false;
+                if (!lg.mtp_catchup_finish(d_tok[0], d_prob[0], err)) return false;
+                const double fin_ms = ms_since(td_fin);
+                if (!stopped) {
+                    if (lg.spec_prob_on) {
+                        std::memcpy(spec_q_buf, lg.spec_q_h, strata::core::kSpecQStride * sizeof(int32_t));
+                        spec_nq_have = 1;
+                    } else {
+                        spec_nq_have = 0;
+                    }
+                    have_draft = true;
+                    last_mtp_ms = mtp_ov_launch_ms + fin_ms;   // (its launch and the wait at the finish: the rest ran behind)
+                    r.draft_ms += mtp_ov_launch_ms + fin_ms;
                 }
             } else {
                 const auto td = clk::now();
                 int32_t nt[kTmax];                                             // the token after each kept row = what was emitted
                 for (int j = 0; j < kept; ++j) nt[j] = emitted[j];
+                if (lg.spec_prob_on) ++lg.spec_round;
                 if (!lg.mtp_catchup(kept, nt, lg.mtp_hsrc(), pos, d_tok[0], d_prob[0], err)) return false;
+                if (lg.spec_prob_on) {
+                    const int nq_c = dsp ? lg.dsp_n : 1;
+                    if (nq_c > 0)
+                        std::memcpy(spec_q_buf, lg.spec_q_h, (size_t) nq_c * strata::core::kSpecQStride * sizeof(int32_t));
+                    spec_nq_have = nq_c;
+                } else {
+                    spec_nq_have = 0;
+                }
                 have_draft = true;
-                r.draft_ms += ms_since(td);
+                last_mtp_ms = ms_since(td);
+                r.draft_ms += last_mtp_ms;
             }
         }
         if (lk_on && !stopped && r.windows > 1 && !slow_now) {
@@ -759,8 +969,14 @@ void Engine::Impl::warm_decode() {
                 for (int rep = 0; rep < 2; ++rep) {
                     if (!lg.dspark_inject(rows, 0, err, true)) err.clear();
                 }
-            for (int rep = 0; rep < 2; ++rep)
-                if (!lg.dspark_draft(1, 1, nd, err)) err.clear();
+            static const bool rows_dyn = [] {
+                const char* e = std::getenv("STRATA_DSV41_DSPARK_ROWS_DYN");
+                return e && e[0] == '1';
+            }();
+            const int r_lo = rows_dyn ? std::min(2, nd) : nd;
+            for (int r_nd = r_lo; r_nd <= nd; ++r_nd)
+                for (int rep = 0; rep < 2; ++rep)
+                    if (!lg.dspark_draft(1, 1, r_nd, err)) err.clear();
         }
     } else if (mtp_on) {
         for (int T = 2; T <= snap_T; ++T) go(T, keep_w);

@@ -95,7 +95,7 @@ Stage::~Stage() {
     }
     for (void* p : {(void*) eg_win_h, (void*) eg_pr_h,
                     (void*) dsp_emb_h, (void*) dsp_tok_h, (void*) dsp_prob_h, (void*) dsp_conf_h, (void*) dsp_cell_h,
-                    (void*) dsp_pos_h, (void*) ikd.anchor_h})
+                    (void*) dsp_pos_h, (void*) ikd.anchor_h, (void*) spec_q_h})
         if (p) cudaFreeHost(p);
     for (float* p : ikd.tap_h)
         if (p) cudaFreeHost(p);

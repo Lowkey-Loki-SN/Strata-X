@@ -1395,6 +1395,12 @@ bool Engine::Impl::elastic_cache_init(const std::vector<int32_t>& plan_slot, std
     std::vector<uint64_t> need(np, 0), add_slots(np, 0);
     for (size_t pi = 0; pi < np; ++pi)
         need[pi] = r.pool_non_vram[pi] > r.pool_slots[pi].size() ? (uint64_t) (r.pool_non_vram[pi] - r.pool_slots[pi].size()) : 0;
+    // (opt-in STRATA_SSD_ELASTIC_REBAL=1: every elastic slot at the widest pool's stride, so a free block can move to any pool -
+    // the price: fewer slots for the same RAM in the narrower pools, whether or not a block ever moves)
+    const bool rebal_on = ssd_env_flag("ELASTIC_REBAL", false) && np >= 2;
+    uint64_t max_stride = 0;
+    for (size_t pi = 0; pi < np; ++pi) max_stride = std::max(max_stride, r.pool_stride[pi]);
+    auto slot_stride = [&](size_t pi) -> uint64_t { return rebal_on ? max_stride : r.pool_stride[pi]; };
     auto alloc_pass = [&](bool deep_only) {
         if (budget == 0) return;
         for (int iter = 0; iter < 4 && budget > 0; ++iter) {
@@ -1402,7 +1408,7 @@ bool Engine::Impl::elastic_cache_init(const std::vector<int32_t>& plan_slot, std
             for (size_t pi = 0; pi < np; ++pi) {
                 if (deep_only && !pool_deep[pi]) continue;
                 const uint64_t rem = need[pi] > add_slots[pi] ? need[pi] - add_slots[pi] : 0;
-                wsum += (double) rem * (double) r.pool_stride[pi];
+                wsum += (double) rem * (double) slot_stride(pi);
             }
             if (wsum <= 0.0) break;
             uint64_t used_iter = 0;
@@ -1410,10 +1416,11 @@ bool Engine::Impl::elastic_cache_init(const std::vector<int32_t>& plan_slot, std
                 if (deep_only && !pool_deep[pi]) continue;
                 const uint64_t rem = need[pi] > add_slots[pi] ? need[pi] - add_slots[pi] : 0;
                 if (rem == 0) continue;
-                const double share_b = (double) budget * ((double) rem * (double) r.pool_stride[pi] / wsum);
-                const uint64_t take = std::min<uint64_t>(rem, (uint64_t) (share_b / (double) r.pool_stride[pi]));
+                const uint64_t st = slot_stride(pi);
+                const double share_b = (double) budget * ((double) rem * (double) st / wsum);
+                const uint64_t take = std::min<uint64_t>(rem, (uint64_t) (share_b / (double) st));
                 add_slots[pi] += take;
-                used_iter += take * r.pool_stride[pi];
+                used_iter += take * st;
             }
             if (used_iter == 0) break;
             budget = budget > used_iter ? budget - used_iter : 0;
@@ -1424,7 +1431,7 @@ bool Engine::Impl::elastic_cache_init(const std::vector<int32_t>& plan_slot, std
     uint64_t tot_added_bytes = 0;
     size_t tot_added_slots = 0;
     for (size_t pi = 0; pi < np; ++pi) {
-        const uint64_t st = r.pool_stride[pi];
+        const uint64_t st = slot_stride(pi);
         for (uint64_t i = 0; i < add_slots[pi]; i += RecordIo::kGroup) {
             const uint64_t n = std::min<uint64_t>(RecordIo::kGroup, add_slots[pi] - i);
             const uint64_t b = n * st;
@@ -1435,6 +1442,7 @@ bool Engine::Impl::elastic_cache_init(const std::vector<int32_t>& plan_slot, std
             const int eb = (int) r.elastic_blocks.size();
             r.elastic_blocks.push_back(static_cast<uint8_t*>(m));
             r.elastic_bytes.push_back(b);
+            r.elastic_stride.push_back(st);
             r.elastic_first.push_back((int) r.cs.size());
             r.elastic_n.push_back((int) n);
             r.elastic_parked.push_back(0);
@@ -1459,6 +1467,11 @@ bool Engine::Impl::elastic_cache_init(const std::vector<int32_t>& plan_slot, std
         }
     }
     if (tot_added_slots == 0) return true;
+    if (rebal_on) {
+        r.pool_rec_reads = std::make_unique<std::atomic<uint64_t>[]>(np);
+        r.pool_rec_reads_n = np;
+        for (size_t pi = 0; pi < np; ++pi) r.pool_rec_reads[pi].store(0, std::memory_order_relaxed);
+    }
     // Update PROMPT_KEEP caps to reflect expanded pool sizes
     if (r.keep_on) {
         const char* sh = ssd_env("PROMPT_KEEP_SHARE");
@@ -1507,6 +1520,9 @@ void Engine::Impl::elastic_watchdog_start() {
     r.elastic_thr = std::thread([this] {
         RecordIo& rr = *rio;
         int quiet = 0;
+        int rebal_ticks = 0;
+        const size_t np_rebal = rr.pool_rec_reads_n;
+        std::vector<uint64_t> prev_pool_reads(np_rebal, 0);
         uint64_t prev_pswpout = vmstat_pswpout();
         while (!rr.elastic_stop.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -1524,6 +1540,7 @@ void Engine::Impl::elastic_watchdog_start() {
             const bool psi_hot = psi > 5.0 && avail < floor_b + (2ull << 30);
             if (low_ram || swap_active || psi_hot) {
                 quiet = 0;
+                rebal_ticks = 0;
                 uint64_t target = 0;
                 if (low_ram) target = std::max<uint64_t>(target, floor_b + (2ull << 30) - avail);
                 if (swap_active) target = std::max<uint64_t>(target, 2ull << 30);
@@ -1574,6 +1591,132 @@ void Engine::Impl::elastic_watchdog_start() {
                 }
             } else {
                 quiet = 0;
+            }
+            // Opt-in STRATA_SSD_ELASTIC_REBAL=1: every ~10 s when RAM is healthy, migrate one coldest free elastic block from
+            // a low-miss-rate pool to a pool suffering >= 2.5x higher SSD reads per active slot (its slots are the widest pool's
+            // stride: elastic_cache_init).  What the cache keeps changes, so with a route bias on the routing can change too
+            if (!low_ram && !swap_active && !psi_hot && np_rebal >= 2 && rr.pool_rec_reads && ++rebal_ticks >= 40) {
+                rebal_ticks = 0;
+                std::vector<uint64_t> delta(np_rebal, 0);
+                uint64_t sum_d = 0;
+                for (size_t pi = 0; pi < np_rebal; ++pi) {
+                    const uint64_t cur = rr.pool_rec_reads[pi].load(std::memory_order_relaxed);
+                    delta[pi] = cur >= prev_pool_reads[pi] ? (cur - prev_pool_reads[pi]) : 0;
+                    prev_pool_reads[pi] = cur;
+                    sum_d += delta[pi];
+                }
+                if (sum_d >= 256) {
+                    int moved_eb = -1, moved_src = -1, moved_dst = -1, moved_n = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(rr.mu);
+                        std::vector<size_t> active_cnt(np_rebal, 0);
+                        for (size_t pi = 0; pi < np_rebal; ++pi) {
+                            for (const int si : rr.pool_slots[pi]) {
+                                const auto& c = rr.cs[(size_t) si];
+                                if ((c.eblock >= 0 && rr.elastic_parked[(size_t) c.eblock]) || rr.lent[(size_t) si]) continue;
+                                ++active_cnt[pi];
+                            }
+                        }
+                        int dst = -1;
+                        double best_rate = 0.0;
+                        for (size_t pi = 0; pi < np_rebal; ++pi) {
+                            if (delta[pi] < 64 || active_cnt[pi] >= rr.pool_non_vram[pi]) continue;
+                            const double rate = (double) delta[pi] / (double) std::max<size_t>(1, active_cnt[pi]);
+                            if (rate > best_rate) {
+                                best_rate = rate;
+                                dst = (int) pi;
+                            }
+                        }
+                        if (dst >= 0) {
+                            const bool strong = Engine::Impl::strong_cache_on();
+                            int best_src = -1, best_eb = -1;
+                            double src_rate = 1e30;
+                            uint64_t best_st = UINT64_MAX, best_t = UINT64_MAX;
+                            for (size_t eb = 0; eb < rr.elastic_blocks.size(); ++eb) {
+                                if (!elastic_block_free(rr, eb)) continue;
+                                if (eb >= rr.elastic_stride.size() || rr.elastic_stride[eb] < rr.pool_stride[(size_t) dst]) continue;
+                                const int bf = rr.elastic_first[eb], bn = rr.elastic_n[eb];
+                                if (bn <= 0) continue;
+                                const int src = rr.cs[(size_t) bf].pool;
+                                if (src < 0 || (size_t) src >= np_rebal || src == dst) continue;
+                                if (active_cnt[(size_t) src] < (size_t) bn + 16) continue;
+                                const double r_src = (double) delta[(size_t) src] / (double) std::max<size_t>(1, active_cnt[(size_t) src]);
+                                if (best_rate < 2.5 * r_src) continue;
+                                uint64_t mt = 0, mst = 0;
+                                for (int i = bf; i < bf + bn; ++i) {
+                                    mt = std::max(mt, rr.cs[(size_t) i].tick);
+                                    mst = std::max(mst, rr.cs[(size_t) i].strong_tick);
+                                }
+                                const uint64_t st_v = strong ? mst : 0u;
+                                const bool better = best_eb < 0 || r_src < src_rate ||
+                                                    (r_src == src_rate && (st_v != best_st ? st_v < best_st : mt < best_t));
+                                if (better) {
+                                    best_eb = (int) eb;
+                                    best_src = src;
+                                    src_rate = r_src;
+                                    best_st = st_v;
+                                    best_t = mt;
+                                }
+                            }
+                            if (best_eb >= 0) {
+                                const int bf = rr.elastic_first[(size_t) best_eb], bn = rr.elastic_n[(size_t) best_eb];
+                                if (rr.cached.empty()) rr.cached.assign((size_t) n_xl * hp.n_expert, 0);
+                                for (int i = bf; i < bf + bn; ++i) {
+                                    auto& c = rr.cs[(size_t) i];
+                                    if (c.key >= 0) {
+                                        refund_elastic_kept(rr, c, hp.n_expert);
+                                        ctr('E', c.key);
+                                        rr.where.erase(c.key);
+                                        rr.cached[(size_t) c.key] = 0;
+                                    }
+                                    c.key = -1;
+                                    c.kept_share = 0;
+                                    c.spec = false;
+                                    c.tick = 0;
+                                    c.strong_tick = 0;
+                                    c.pool = dst;
+                                    if ((size_t) i < rr.in_free.size()) rr.in_free[(size_t) i] = 0;
+                                }
+                                auto& ps = rr.pool_slots[(size_t) best_src];
+                                ps.erase(std::remove_if(ps.begin(), ps.end(), [&](int si) { return si >= bf && si < bf + bn; }), ps.end());
+                                if ((size_t) best_src < rr.pool_free_el.size()) {   // (elastic slots stack there only: note_free)
+                                    auto& fs = rr.pool_free_el[(size_t) best_src];
+                                    fs.erase(std::remove_if(fs.begin(), fs.end(), [&](int si) { return si >= bf && si < bf + bn; }), fs.end());
+                                }
+                                for (int i = bf; i < bf + bn; ++i) {
+                                    rr.pool_slots[(size_t) dst].push_back(i);
+                                    rr.note_free(i);
+                                }
+                                rr.freed_seq.fetch_add(1, std::memory_order_relaxed);
+                                if (rr.keep_on) {
+                                    const char* sh = ssd_env("PROMPT_KEEP_SHARE");
+                                    const double f = sh ? std::clamp(std::atof(sh), 0.0, 1.0) : 0.0;
+                                    const char* lg = ssd_env("PROMPT_KEEP_LONG");
+                                    const double fl = lg ? std::clamp(std::atof(lg), 0.0, 1.0) : 0.0;
+                                    for (size_t pi = 0; pi < np_rebal; ++pi) {
+                                        rr.keep_cap[pi] = (int) (f * (double) rr.pool_slots[pi].size());
+                                        rr.keep_cap_long[pi] = (int) (fl * (double) rr.pool_slots[pi].size());
+                                    }
+                                }
+                                moved_eb = best_eb;
+                                moved_src = best_src;
+                                moved_dst = dst;
+                                moved_n = bn;
+                            }
+                        }
+                    }
+                    if (moved_eb >= 0 && ctrace) {
+                        static bool told = false;
+                        if (!told) {
+                            told = true;
+                            fprintf(stderr, "strata-x: STRATA_SSD_ELASTIC_REBAL moves slots between pools: the CACHE_TRACE .pools "
+                                            "map holds the pools as they started\n");
+                        }
+                    }
+                    if (moved_eb >= 0 && opt.verbose)
+                        fprintf(stderr, "strata-x: elastic Tier-2b rebalance (STRATA_SSD_ELASTIC_REBAL=1): moved block %d (%d slots) pool %d -> pool %d\n",
+                                moved_eb, moved_n, moved_src, moved_dst);
+                }
             }
         }
     });
@@ -1647,6 +1790,10 @@ dsv41::ExpertIo::Handle Engine::Impl::rec_submit(int64_t il, int64_t e, uint8_t*
 /// before the slot; the last sector's tail lands in the gap after the place (the layout leaves room: load_experts_gguf)
 dsv41::ExpertIo::Handle Engine::Impl::rec_io(int64_t il, int64_t e, uint8_t* dst, dsv41::IoClass cls) {
     RecordIo& r = *rio;
+    if (r.pool_rec_reads && (size_t) il < r.layer_pool.size()) {
+        const size_t pi = (size_t) r.layer_pool[(size_t) il];
+        if (pi < r.pool_rec_reads_n) r.pool_rec_reads[pi].fetch_add(1, std::memory_order_relaxed);
+    }
     const Layer& l = L[(size_t) il];
     if (!l.rec_gguf) return r.io->submit(r.fd[(size_t) il], (uint64_t) e * l.rec_stride, l.rec_stride, dst, cls);
     dsv41::ExpertIo::Seg seg[dsv41::ExpertIo::kMaxSegs];

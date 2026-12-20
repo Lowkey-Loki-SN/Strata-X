@@ -165,10 +165,14 @@ bool Stage::mtp_body(int head, int Tm, int64_t pos0, bool last_head, bool res, s
 }
 
 /// The draft of the drafter's last row (mtp_logits[0]) into mtp_amax[0] / mtp_prob[0]: its argmax and that token's
-/// softmax probability, or - coupled draft sampling, cd_on - a sample with the request's chain and the verify row's own
-/// uniform (strata::kernels::coupled_draft_sample, counter cd_cell + 1) and its probability under the final distribution.
+/// softmax probability, coupled draft sampling (cd_on), or probabilistic draft acceptance (spec_prob_on: draws from q
+/// with its own Philox stream and writes q's sparse list to row 0 of spec_q_d).
 void Stage::draft_pick() {
-    if (cd_on)
+    if (spec_prob_on && spec_q_d)
+        strata::kernels::spec_draft_sample(mtp_logits, (int) hp.n_vocab, nullptr, nullptr, (int) hp.n_vocab, cd_params, cd_ring,
+                                           kCdCap, 0, cd_cell_d, cd_scratch, mtp_amax, mtp_prob, spec_q_d,
+                                           strata::core::spec_gate_pick() ? 1 : 0, strata::core::spec_draft_temp_scale(), s);
+    else if (cd_on)
         strata::kernels::coupled_draft_sample(mtp_logits, (int) hp.n_vocab, nullptr, nullptr, (int) hp.n_vocab, cd_params, cd_ring,
                                               kCdCap, 0, cd_cell_d, cd_scratch, mtp_amax, mtp_prob, s);
     else
@@ -214,9 +218,8 @@ bool Stage::mtp_capture(int head, int Tm, bool draft, std::string& err) {
     return true;
 }
 
-bool Stage::mtp_run(int head, int Tm, const int32_t* toks, const float* h_src, int64_t pos0, bool draft, int32_t& tok, float& prob,
-                    std::string& err) {
-    cudaSetDevice(dev);
+bool Stage::mtp_run_launch(int head, int Tm, const int32_t* toks, const float* h_src, int64_t pos0, bool draft, std::string& err) {
+    cudaSetDevice(dev);   // (the raw call, as mtp_run had: capture paths switch devices without the cache)
     use(win);
     const int n = (int) hp.n_embd;
     if (Tm < 1 || Tm > kTmax) return m.fail(err, "drafter rows");
@@ -227,7 +230,7 @@ bool Stage::mtp_run(int head, int Tm, const int32_t* toks, const float* h_src, i
     *mtp_in_pos_h = pos0;
     // the draft's MTP cell: its last row's position (it predicts the token two past it); the verify row that checks it
     // draws Philox(seed, cell + 1) - the next window's row j for chain step j (Strata's coupled_draft_counter)
-    if (cd_cell_h) *(volatile int32_t*) cd_cell_h = (int32_t) (pos0 + Tm - 1);
+    if (cd_cell_h) *(volatile int32_t*) cd_cell_h = draft_cell(pos0 + Tm - 1);
     if (h_src != mtp_hin) copy_f32(h_src, mtp_hin, (size_t) Tm * mtp_hw(), s);
     const int key = mtp_key(head, Tm, draft);
     bool graph = m.graphs_on && mtp_resident && !m.mtp_graphs_off;
@@ -241,17 +244,6 @@ bool Stage::mtp_run(int head, int Tm, const int32_t* toks, const float* h_src, i
         }
         graph = gx_mtp.count(key) != 0;
     }
-    static const bool timing = std::getenv("STRATA_X_MTP_TIMING") != nullptr;
-    static cudaEvent_t e0 = nullptr, e1 = nullptr;
-    static double sum_gpu = 0, sum_host = 0;
-    static int cnt = 0;
-    const auto th = clk::now();
-    static double sum_launch = 0;
-    if (timing && !e0) {
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
-    }
-    if (timing) cudaEventRecord(e0, s);
     if (graph) {
         if (cudaGraphLaunch(gx_mtp[key], s) != cudaSuccess) return m.fail(err, "the drafter's graph launch failed");
         if (m.head_lo > 0) {
@@ -271,15 +263,41 @@ bool Stage::mtp_run(int head, int Tm, const int32_t* toks, const float* h_src, i
         if (!mtp_body(head, Tm, pos0, draft, mtp_resident, err)) return false;
         if (draft) store_draft(mtp_amax, mtp_prob, mtp_out_tok_d, mtp_out_prob_d, s);
     }
+    return true;
+}
+
+bool Stage::mtp_run_finish(int32_t& tok, float& prob, std::string& err) {
+    cudaSetDevice(dev);
+    if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "the draft readback failed");
+    tok = *(volatile int32_t*) mtp_out_tok_h;
+    prob = *(volatile float*) mtp_out_prob_h;
+    return true;
+}
+
+bool Stage::mtp_run(int head, int Tm, const int32_t* toks, const float* h_src, int64_t pos0, bool draft, int32_t& tok, float& prob,
+                    std::string& err) {
+    static const bool timing = std::getenv("STRATA_X_MTP_TIMING") != nullptr;
+    static cudaEvent_t e0 = nullptr, e1 = nullptr;
+    static double sum_gpu = 0, sum_host = 0, sum_launch = 0;
+    static int cnt = 0;
+    const auto th = clk::now();
+    if (timing) {
+        cudaSetDevice(dev);
+        if (!e0) {
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+        }
+        cudaEventRecord(e0, s);
+    }
+    if (!mtp_run_launch(head, Tm, toks, h_src, pos0, draft, err)) return false;
     if (timing) {
         cudaEventRecord(e1, s);
         sum_launch += ms_since(th);
     }
     if (!draft) return true;   // a catch-up that only fills a block's caches: nothing to read back, nothing to wait for
-    if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "the draft readback failed");
-    tok = *(volatile int32_t*) mtp_out_tok_h;
-    prob = *(volatile float*) mtp_out_prob_h;
+    if (!mtp_run_finish(tok, prob, err)) return false;
     if (timing) {
+        const bool graph = m.graphs_on && mtp_resident && !m.mtp_graphs_off && gx_mtp.count(mtp_key(head, Tm, draft)) != 0;
         float ms = 0;
         cudaEventElapsedTime(&ms, e0, e1);
         sum_gpu += ms;
@@ -350,6 +368,18 @@ bool Stage::mtp_catchup(int T, const int32_t* toks, const float* h_src, int64_t 
     for (int hd = nh - 1; hd >= 0; --hd)   // block 0 last: its draft is the one read back (the others only fill their caches)
         if (!mtp_run(hd, T, toks, h_src, pos0, hd == 0, tok, prob, err)) return false;
     return true;
+}
+
+bool Stage::mtp_catchup_launch(int T, const int32_t* toks, const float* h_src, int64_t pos0, std::string& err) {
+    const int cap_w = m.spec_cap > 0 ? std::min(m.spec_cap, m.snap_T) : m.snap_T;
+    const int nh = std::max(1, std::min(mtp_heads(), cap_w - 1));
+    for (int hd = nh - 1; hd >= 0; --hd)
+        if (!mtp_run_launch(hd, T, toks, h_src, pos0, hd == 0, err)) return false;
+    return true;
+}
+
+bool Stage::mtp_catchup_finish(int32_t& tok, float& prob, std::string& err) {
+    return mtp_run_finish(tok, prob, err);
 }
 
 bool Stage::mtp_chain_step(int j, const int32_t* d, int64_t pos, int32_t& tok, float& prob, std::string& err) {

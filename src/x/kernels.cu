@@ -3173,30 +3173,13 @@ __device__ __forceinline__ float warp_sum16(float v) {
 
 __device__ __forceinline__ float sigmoid_rn_k(float x) { return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x))); }
 
-/// Decode 4 unmarked E4M3 bytes packed in `w` via 2 packed BF16x2 words (3.5 INT ops/weight) and accumulate into `acc`.
-__device__ __forceinline__ float dot4_bf16x2(uint32_t w, uint32_t sa16x2, float4 xv, float acc) {
-    const uint32_t p0 = __byte_perm(w, 0, 0x4140);
-    const uint32_t b0 = ((p0 & 0x007F007Fu) * 16u + sa16x2) | ((p0 << 8) & 0x80008000u);
-    acc = fmaf(__uint_as_float(b0 << 16), xv.x, acc);
-    acc = fmaf(__uint_as_float(b0 & 0xFFFF0000u), xv.y, acc);
-    const uint32_t p1 = __byte_perm(w, 0, 0x4342);
-    const uint32_t b1 = ((p1 & 0x007F007Fu) * 16u + sa16x2) | ((p1 << 8) & 0x80008000u);
-    acc = fmaf(__uint_as_float(b1 << 16), xv.z, acc);
-    acc = fmaf(__uint_as_float(b1 & 0xFFFF0000u), xv.w, acc);
-    return acc;
-}
-
-__device__ __noinline__ float dot16_marked(uint4 q, uint32_t sa, float4 x0, float4 x1, float4 x2, float4 x3, float acc) {
-    const uint32_t words[4] = {q.x, q.y, q.z, q.w};
-    const float4 xs[4] = {x0, x1, x2, x3};
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const uint32_t w = words[k];
-        acc = fmaf(e4m3_sa(w & 0xFFu, sa), xs[k].x, acc);
-        acc = fmaf(e4m3_sa((w >> 8) & 0xFFu, sa), xs[k].y, acc);
-        acc = fmaf(e4m3_sa((w >> 16) & 0xFFu, sa), xs[k].z, acc);
-        acc = fmaf(e4m3_sa(w >> 24, sa), xs[k].w, acc);
-    }
+/// Decode 4 E4M3 bytes packed in `w` via branchless inline e4m3_sm (bit-exact for all 256 codes x S in [10, 127],
+/// eliminating the marked-block branch and out-of-line e4m3_sa call) and accumulate into `acc`.
+__device__ __forceinline__ float dot4_e4m3_sm(uint32_t w, float sm, float4 xv, float acc) {
+    acc = fmaf(e4m3_sm(w & 0xFFu, sm), xv.x, acc);
+    acc = fmaf(e4m3_sm((w >> 8) & 0xFFu, sm), xv.y, acc);
+    acc = fmaf(e4m3_sm((w >> 16) & 0xFFu, sm), xv.z, acc);
+    acc = fmaf(e4m3_sm(w >> 24, sm), xv.w, acc);
     return acc;
 }
 
@@ -3233,66 +3216,30 @@ fp8_fw16_hoist_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__
     for (int base = 0; base < n_in; base += 4096) {
         const int sb_off = (base >> 5) + 4 * lane;
         uint32_t sw[R];
-        uint32_t any_m = 0u;
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
+        for (int r = 0; r < R; ++r)
             sw[r] = (sb_off < n_sb) ? __ldg(reinterpret_cast<const uint32_t*>(sr[r] + sb_off)) : 0u;
-            any_m |= (sw[r] & 0x80808080u);
-        }
-        const bool has_marked = __any_sync(0xffffffffu, any_m != 0u);
         const int end = min(base + 4096, n_in);
-        if (__builtin_expect(!has_marked, 1)) {
-            int step = 0;
+        int step = 0;
 #pragma unroll 2
-            for (int off = base; off < end; off += 512, ++step) {
-                const int i0 = off + 16 * lane;
-                const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + i0));
-                const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + i0 + 4));
-                const float4 x2 = __ldg(reinterpret_cast<const float4*>(x + i0 + 8));
-                const float4 x3 = __ldg(reinterpret_cast<const float4*>(x + i0 + 12));
-                uint4 qq[R];
+        for (int off = base; off < end; off += 512, ++step) {
+            const int i0 = off + 16 * lane;
+            const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + i0));
+            const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + i0 + 4));
+            const float4 x2 = __ldg(reinterpret_cast<const float4*>(x + i0 + 8));
+            const float4 x3 = __ldg(reinterpret_cast<const float4*>(x + i0 + 12));
+            uint4 qq[R];
 #pragma unroll
-                for (int r = 0; r < R; ++r) qq[r] = __ldg(reinterpret_cast<const uint4*>(wr[r] + i0));
-                const int src_lane = 4 * step + (lane >> 3);
-                const int byte_sh = ((lane >> 1) & 3) * 8;
+            for (int r = 0; r < R; ++r) qq[r] = __ldg(reinterpret_cast<const uint4*>(wr[r] + i0));
+            const int src_lane = 4 * step + (lane >> 3);
+            const int byte_sh = ((lane >> 1) & 3) * 8;
 #pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    const uint32_t sb = (__shfl_sync(0xffffffffu, sw[r], src_lane) >> byte_sh) & 0x7Fu;
-                    const uint32_t sa16 = (sb - 7u) << 7;
-                    const uint32_t sa16x2 = sa16 | (sa16 << 16);
-                    acc[r] = dot4_bf16x2(qq[r].x, sa16x2, x0, acc[r]);
-                    acc[r] = dot4_bf16x2(qq[r].y, sa16x2, x1, acc[r]);
-                    acc[r] = dot4_bf16x2(qq[r].z, sa16x2, x2, acc[r]);
-                    acc[r] = dot4_bf16x2(qq[r].w, sa16x2, x3, acc[r]);
-                }
-            }
-        } else {
-            int step = 0;
-            for (int off = base; off < end; off += 512, ++step) {
-                const int i0 = off + 16 * lane;
-                const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + i0));
-                const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + i0 + 4));
-                const float4 x2 = __ldg(reinterpret_cast<const float4*>(x + i0 + 8));
-                const float4 x3 = __ldg(reinterpret_cast<const float4*>(x + i0 + 12));
-                uint4 qq[R];
-#pragma unroll
-                for (int r = 0; r < R; ++r) qq[r] = __ldg(reinterpret_cast<const uint4*>(wr[r] + i0));
-                const int src_lane = 4 * step + (lane >> 3);
-                const int byte_sh = ((lane >> 1) & 3) * 8;
-#pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    const uint32_t sb = (__shfl_sync(0xffffffffu, sw[r], src_lane) >> byte_sh) & 0xFFu;
-                    if (sb & 0x80u) {
-                        acc[r] = dot16_marked(qq[r], ((sb & kFp8ScaleMask) - 7u) << 23, x0, x1, x2, x3, acc[r]);
-                    } else {
-                        const uint32_t sa16 = ((sb & kFp8ScaleMask) - 7u) << 7;
-                        const uint32_t sa16x2 = sa16 | (sa16 << 16);
-                        acc[r] = dot4_bf16x2(qq[r].x, sa16x2, x0, acc[r]);
-                        acc[r] = dot4_bf16x2(qq[r].y, sa16x2, x1, acc[r]);
-                        acc[r] = dot4_bf16x2(qq[r].z, sa16x2, x2, acc[r]);
-                        acc[r] = dot4_bf16x2(qq[r].w, sa16x2, x3, acc[r]);
-                    }
-                }
+            for (int r = 0; r < R; ++r) {
+                const float sm = fp8_sm(__shfl_sync(0xffffffffu, sw[r], src_lane) >> byte_sh);
+                acc[r] = dot4_e4m3_sm(qq[r].x, sm, x0, acc[r]);
+                acc[r] = dot4_e4m3_sm(qq[r].y, sm, x1, acc[r]);
+                acc[r] = dot4_e4m3_sm(qq[r].z, sm, x2, acc[r]);
+                acc[r] = dot4_e4m3_sm(qq[r].w, sm, x3, acc[r]);
             }
         }
     }
@@ -3338,66 +3285,30 @@ fp8_hw16_hoist_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__
     for (int base = 0; base < n_in; base += 2048) {
         const int sb_off = (base >> 5) + 4 * hl;
         uint32_t sw[R];
-        uint32_t any_m = 0u;
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
+        for (int r = 0; r < R; ++r)
             sw[r] = (sb_off < n_sb) ? __ldg(reinterpret_cast<const uint32_t*>(sr[r] + sb_off)) : 0u;
-            any_m |= (sw[r] & 0x80808080u);
-        }
-        const bool has_marked = __any_sync(0xffffffffu, any_m != 0u);
         const int end = min(base + 2048, n_in);
-        if (__builtin_expect(!has_marked, 1)) {
-            int step = 0;
+        int step = 0;
 #pragma unroll 2
-            for (int off = base; off < end; off += 256, ++step) {
-                const int i0 = off + 16 * hl;
-                const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + i0));
-                const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + i0 + 4));
-                const float4 x2 = __ldg(reinterpret_cast<const float4*>(x + i0 + 8));
-                const float4 x3 = __ldg(reinterpret_cast<const float4*>(x + i0 + 12));
-                uint4 qq[R];
+        for (int off = base; off < end; off += 256, ++step) {
+            const int i0 = off + 16 * hl;
+            const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + i0));
+            const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + i0 + 4));
+            const float4 x2 = __ldg(reinterpret_cast<const float4*>(x + i0 + 8));
+            const float4 x3 = __ldg(reinterpret_cast<const float4*>(x + i0 + 12));
+            uint4 qq[R];
 #pragma unroll
-                for (int r = 0; r < R; ++r) qq[r] = __ldg(reinterpret_cast<const uint4*>(wr[r] + i0));
-                const int src_lane = hw_base + 2 * step + (hl >> 3);
-                const int byte_sh = ((hl >> 1) & 3) * 8;
+            for (int r = 0; r < R; ++r) qq[r] = __ldg(reinterpret_cast<const uint4*>(wr[r] + i0));
+            const int src_lane = hw_base + 2 * step + (hl >> 3);
+            const int byte_sh = ((hl >> 1) & 3) * 8;
 #pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    const uint32_t sb = (__shfl_sync(0xffffffffu, sw[r], src_lane) >> byte_sh) & 0x7Fu;
-                    const uint32_t sa16 = (sb - 7u) << 7;
-                    const uint32_t sa16x2 = sa16 | (sa16 << 16);
-                    acc[r] = dot4_bf16x2(qq[r].x, sa16x2, x0, acc[r]);
-                    acc[r] = dot4_bf16x2(qq[r].y, sa16x2, x1, acc[r]);
-                    acc[r] = dot4_bf16x2(qq[r].z, sa16x2, x2, acc[r]);
-                    acc[r] = dot4_bf16x2(qq[r].w, sa16x2, x3, acc[r]);
-                }
-            }
-        } else {
-            int step = 0;
-            for (int off = base; off < end; off += 256, ++step) {
-                const int i0 = off + 16 * hl;
-                const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + i0));
-                const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + i0 + 4));
-                const float4 x2 = __ldg(reinterpret_cast<const float4*>(x + i0 + 8));
-                const float4 x3 = __ldg(reinterpret_cast<const float4*>(x + i0 + 12));
-                uint4 qq[R];
-#pragma unroll
-                for (int r = 0; r < R; ++r) qq[r] = __ldg(reinterpret_cast<const uint4*>(wr[r] + i0));
-                const int src_lane = hw_base + 2 * step + (hl >> 3);
-                const int byte_sh = ((hl >> 1) & 3) * 8;
-#pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    const uint32_t sb = (__shfl_sync(0xffffffffu, sw[r], src_lane) >> byte_sh) & 0xFFu;
-                    if (sb & 0x80u) {
-                        acc[r] = dot16_marked(qq[r], ((sb & kFp8ScaleMask) - 7u) << 23, x0, x1, x2, x3, acc[r]);
-                    } else {
-                        const uint32_t sa16 = ((sb & kFp8ScaleMask) - 7u) << 7;
-                        const uint32_t sa16x2 = sa16 | (sa16 << 16);
-                        acc[r] = dot4_bf16x2(qq[r].x, sa16x2, x0, acc[r]);
-                        acc[r] = dot4_bf16x2(qq[r].y, sa16x2, x1, acc[r]);
-                        acc[r] = dot4_bf16x2(qq[r].z, sa16x2, x2, acc[r]);
-                        acc[r] = dot4_bf16x2(qq[r].w, sa16x2, x3, acc[r]);
-                    }
-                }
+            for (int r = 0; r < R; ++r) {
+                const float sm = fp8_sm(__shfl_sync(0xffffffffu, sw[r], src_lane) >> byte_sh);
+                acc[r] = dot4_e4m3_sm(qq[r].x, sm, x0, acc[r]);
+                acc[r] = dot4_e4m3_sm(qq[r].y, sm, x1, acc[r]);
+                acc[r] = dot4_e4m3_sm(qq[r].z, sm, x2, acc[r]);
+                acc[r] = dot4_e4m3_sm(qq[r].w, sm, x3, acc[r]);
             }
         }
     }
@@ -3442,13 +3353,9 @@ fp8_fw16_t_hoist_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict
     for (int base = 0; base < n_in; base += 4096) {
         const int sb_off = (base >> 5) + 4 * lane;
         uint32_t sw[R];
-        uint32_t any_m = 0u;
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
+        for (int r = 0; r < R; ++r)
             sw[r] = (sb_off < n_sb) ? __ldg(reinterpret_cast<const uint32_t*>(sr[r] + sb_off)) : 0u;
-            any_m |= (sw[r] & 0x80808080u);
-        }
-        const bool has_marked = __any_sync(0xffffffffu, any_m != 0u);
         const int end = min(base + 4096, n_in);
         int step = 0;
         for (int off = base; off < end; off += 512, ++step) {
@@ -3458,33 +3365,19 @@ fp8_fw16_t_hoist_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict
             for (int r = 0; r < R; ++r) qq[r] = __ldg(reinterpret_cast<const uint4*>(wr[r] + i0));
             const int src_lane = 4 * step + (lane >> 3);
             const int byte_sh = ((lane >> 1) & 3) * 8;
-            uint32_t sb[R];
+            float sm[R];
 #pragma unroll
-            for (int r = 0; r < R; ++r) sb[r] = (__shfl_sync(0xffffffffu, sw[r], src_lane) >> byte_sh) & 0xFFu;
+            for (int r = 0; r < R; ++r) sm[r] = fp8_sm(__shfl_sync(0xffffffffu, sw[r], src_lane) >> byte_sh);
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 float wv[R][4];
-                if (__builtin_expect(!has_marked, 1)) {
 #pragma unroll
-                    for (int r = 0; r < R; ++r) {
-                        const uint32_t sa16 = ((sb[r] & kFp8ScaleMask) - 7u) << 7;
-                        const uint32_t sa16x2 = sa16 | (sa16 << 16);
-                        const uint32_t w = q == 0 ? qq[r].x : q == 1 ? qq[r].y : q == 2 ? qq[r].z : qq[r].w;
-                        const uint32_t p0 = __byte_perm(w, 0, 0x4140);
-                        const uint32_t b0 = ((p0 & 0x007F007Fu) * 16u + sa16x2) | ((p0 << 8) & 0x80008000u);
-                        wv[r][0] = __uint_as_float(b0 << 16); wv[r][1] = __uint_as_float(b0 & 0xFFFF0000u);
-                        const uint32_t p1 = __byte_perm(w, 0, 0x4342);
-                        const uint32_t b1 = ((p1 & 0x007F007Fu) * 16u + sa16x2) | ((p1 << 8) & 0x80008000u);
-                        wv[r][2] = __uint_as_float(b1 << 16); wv[r][3] = __uint_as_float(b1 & 0xFFFF0000u);
-                    }
-                } else {
-#pragma unroll
-                    for (int r = 0; r < R; ++r) {
-                        const uint32_t sa = ((sb[r] & kFp8ScaleMask) - 7u) << 23;
-                        const uint32_t w = q == 0 ? qq[r].x : q == 1 ? qq[r].y : q == 2 ? qq[r].z : qq[r].w;
-                        wv[r][0] = e4m3_sa(w & 0xFFu, sa); wv[r][1] = e4m3_sa((w >> 8) & 0xFFu, sa);
-                        wv[r][2] = e4m3_sa((w >> 16) & 0xFFu, sa); wv[r][3] = e4m3_sa(w >> 24, sa);
-                    }
+                for (int r = 0; r < R; ++r) {
+                    const uint32_t w = q == 0 ? qq[r].x : q == 1 ? qq[r].y : q == 2 ? qq[r].z : qq[r].w;
+                    wv[r][0] = e4m3_sm(w & 0xFFu, sm[r]);
+                    wv[r][1] = e4m3_sm((w >> 8) & 0xFFu, sm[r]);
+                    wv[r][2] = e4m3_sm((w >> 16) & 0xFFu, sm[r]);
+                    wv[r][3] = e4m3_sm(w >> 24, sm[r]);
                 }
                 const int xi = i0 + 4 * q;
 #pragma unroll
@@ -3547,13 +3440,9 @@ fp8_hw16_t_hoist_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict
     for (int base = 0; base < n_in; base += 2048) {
         const int sb_off = (base >> 5) + 4 * hl;
         uint32_t sw[R];
-        uint32_t any_m = 0u;
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
+        for (int r = 0; r < R; ++r)
             sw[r] = (sb_off < n_sb) ? __ldg(reinterpret_cast<const uint32_t*>(sr[r] + sb_off)) : 0u;
-            any_m |= (sw[r] & 0x80808080u);
-        }
-        const bool has_marked = __any_sync(0xffffffffu, any_m != 0u);
         const int end = min(base + 2048, n_in);
         int step = 0;
         for (int off = base; off < end; off += 256, ++step) {
@@ -3563,33 +3452,19 @@ fp8_hw16_t_hoist_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict
             for (int r = 0; r < R; ++r) qq[r] = __ldg(reinterpret_cast<const uint4*>(wr[r] + i0));
             const int src_lane = hw_base + 2 * step + (hl >> 3);
             const int byte_sh = ((hl >> 1) & 3) * 8;
-            uint32_t sb[R];
+            float sm[R];
 #pragma unroll
-            for (int r = 0; r < R; ++r) sb[r] = (__shfl_sync(0xffffffffu, sw[r], src_lane) >> byte_sh) & 0xFFu;
+            for (int r = 0; r < R; ++r) sm[r] = fp8_sm(__shfl_sync(0xffffffffu, sw[r], src_lane) >> byte_sh);
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 float wv[R][4];
-                if (__builtin_expect(!has_marked, 1)) {
 #pragma unroll
-                    for (int r = 0; r < R; ++r) {
-                        const uint32_t sa16 = ((sb[r] & kFp8ScaleMask) - 7u) << 7;
-                        const uint32_t sa16x2 = sa16 | (sa16 << 16);
-                        const uint32_t w = q == 0 ? qq[r].x : q == 1 ? qq[r].y : q == 2 ? qq[r].z : qq[r].w;
-                        const uint32_t p0 = __byte_perm(w, 0, 0x4140);
-                        const uint32_t b0 = ((p0 & 0x007F007Fu) * 16u + sa16x2) | ((p0 << 8) & 0x80008000u);
-                        wv[r][0] = __uint_as_float(b0 << 16); wv[r][1] = __uint_as_float(b0 & 0xFFFF0000u);
-                        const uint32_t p1 = __byte_perm(w, 0, 0x4342);
-                        const uint32_t b1 = ((p1 & 0x007F007Fu) * 16u + sa16x2) | ((p1 << 8) & 0x80008000u);
-                        wv[r][2] = __uint_as_float(b1 << 16); wv[r][3] = __uint_as_float(b1 & 0xFFFF0000u);
-                    }
-                } else {
-#pragma unroll
-                    for (int r = 0; r < R; ++r) {
-                        const uint32_t sa = ((sb[r] & kFp8ScaleMask) - 7u) << 23;
-                        const uint32_t w = q == 0 ? qq[r].x : q == 1 ? qq[r].y : q == 2 ? qq[r].z : qq[r].w;
-                        wv[r][0] = e4m3_sa(w & 0xFFu, sa); wv[r][1] = e4m3_sa((w >> 8) & 0xFFu, sa);
-                        wv[r][2] = e4m3_sa((w >> 16) & 0xFFu, sa); wv[r][3] = e4m3_sa(w >> 24, sa);
-                    }
+                for (int r = 0; r < R; ++r) {
+                    const uint32_t w = q == 0 ? qq[r].x : q == 1 ? qq[r].y : q == 2 ? qq[r].z : qq[r].w;
+                    wv[r][0] = e4m3_sm(w & 0xFFu, sm[r]);
+                    wv[r][1] = e4m3_sm((w >> 8) & 0xFFu, sm[r]);
+                    wv[r][2] = e4m3_sm((w >> 16) & 0xFFu, sm[r]);
+                    wv[r][3] = e4m3_sm(w >> 24, sm[r]);
                 }
                 const int xi = i0 + 4 * q;
 #pragma unroll
@@ -3646,56 +3521,25 @@ gemv_pair_fast_kernel(const void* __restrict__ wa, const uint8_t* __restrict__ s
                 const int sb_off = (base >> 5) + 4 * hl;
                 const uint32_t sw0 = (sb_off < n_sb) ? __ldg(reinterpret_cast<const uint32_t*>(sr0 + sb_off)) : 0u;
                 const uint32_t sw1 = (sb_off < n_sb) ? __ldg(reinterpret_cast<const uint32_t*>(sr1 + sb_off)) : 0u;
-                const bool has_marked = __any_sync(0xffffffffu, ((sw0 | sw1) & 0x80808080u) != 0u);
                 const int end = min(base + 2048, n_in);
                 int step = 0;
-                if (__builtin_expect(!has_marked, 1)) {
 #pragma unroll 2
-                    for (int off = base; off < end; off += 256, ++step) {
-                        const int i0 = off + 16 * hl;
-                        const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + i0));
-                        const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + i0 + 4));
-                        const float4 x2 = __ldg(reinterpret_cast<const float4*>(x + i0 + 8));
-                        const float4 x3 = __ldg(reinterpret_cast<const float4*>(x + i0 + 12));
-                        const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(wr0 + i0));
-                        const uint4 q1 = __ldg(reinterpret_cast<const uint4*>(wr1 + i0));
-                        const int src_lane = hw_base + 2 * step + (hl >> 3);
-                        const int byte_sh = ((hl >> 1) & 3) * 8;
-                        const uint32_t b0s = (__shfl_sync(0xffffffffu, sw0, src_lane) >> byte_sh) & 0x7Fu;
-                        const uint32_t b1s = (__shfl_sync(0xffffffffu, sw1, src_lane) >> byte_sh) & 0x7Fu;
-                        const uint32_t s0_16 = (b0s - 7u) << 7; const uint32_t s0x2 = s0_16 | (s0_16 << 16);
-                        const uint32_t s1_16 = (b1s - 7u) << 7; const uint32_t s1x2 = s1_16 | (s1_16 << 16);
-                        a0 = dot4_bf16x2(q0.x, s0x2, x0, a0); a0 = dot4_bf16x2(q0.y, s0x2, x1, a0);
-                        a0 = dot4_bf16x2(q0.z, s0x2, x2, a0); a0 = dot4_bf16x2(q0.w, s0x2, x3, a0);
-                        a1 = dot4_bf16x2(q1.x, s1x2, x0, a1); a1 = dot4_bf16x2(q1.y, s1x2, x1, a1);
-                        a1 = dot4_bf16x2(q1.z, s1x2, x2, a1); a1 = dot4_bf16x2(q1.w, s1x2, x3, a1);
-                    }
-                } else {
-                    for (int off = base; off < end; off += 256, ++step) {
-                        const int i0 = off + 16 * hl;
-                        const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + i0));
-                        const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + i0 + 4));
-                        const float4 x2 = __ldg(reinterpret_cast<const float4*>(x + i0 + 8));
-                        const float4 x3 = __ldg(reinterpret_cast<const float4*>(x + i0 + 12));
-                        const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(wr0 + i0));
-                        const uint4 q1 = __ldg(reinterpret_cast<const uint4*>(wr1 + i0));
-                        const int src_lane = hw_base + 2 * step + (hl >> 3);
-                        const int byte_sh = ((hl >> 1) & 3) * 8;
-                        const uint32_t b0s = (__shfl_sync(0xffffffffu, sw0, src_lane) >> byte_sh) & 0xFFu;
-                        const uint32_t b1s = (__shfl_sync(0xffffffffu, sw1, src_lane) >> byte_sh) & 0xFFu;
-                        if (b0s & 0x80u) a0 = dot16_marked(q0, ((b0s & kFp8ScaleMask) - 7u) << 23, x0, x1, x2, x3, a0);
-                        else {
-                            const uint32_t s0_16 = ((b0s & kFp8ScaleMask) - 7u) << 7; const uint32_t s0x2 = s0_16 | (s0_16 << 16);
-                            a0 = dot4_bf16x2(q0.x, s0x2, x0, a0); a0 = dot4_bf16x2(q0.y, s0x2, x1, a0);
-                            a0 = dot4_bf16x2(q0.z, s0x2, x2, a0); a0 = dot4_bf16x2(q0.w, s0x2, x3, a0);
-                        }
-                        if (b1s & 0x80u) a1 = dot16_marked(q1, ((b1s & kFp8ScaleMask) - 7u) << 23, x0, x1, x2, x3, a1);
-                        else {
-                            const uint32_t s1_16 = ((b1s & kFp8ScaleMask) - 7u) << 7; const uint32_t s1x2 = s1_16 | (s1_16 << 16);
-                            a1 = dot4_bf16x2(q1.x, s1x2, x0, a1); a1 = dot4_bf16x2(q1.y, s1x2, x1, a1);
-                            a1 = dot4_bf16x2(q1.z, s1x2, x2, a1); a1 = dot4_bf16x2(q1.w, s1x2, x3, a1);
-                        }
-                    }
+                for (int off = base; off < end; off += 256, ++step) {
+                    const int i0 = off + 16 * hl;
+                    const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + i0));
+                    const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + i0 + 4));
+                    const float4 x2 = __ldg(reinterpret_cast<const float4*>(x + i0 + 8));
+                    const float4 x3 = __ldg(reinterpret_cast<const float4*>(x + i0 + 12));
+                    const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(wr0 + i0));
+                    const uint4 q1 = __ldg(reinterpret_cast<const uint4*>(wr1 + i0));
+                    const int src_lane = hw_base + 2 * step + (hl >> 3);
+                    const int byte_sh = ((hl >> 1) & 3) * 8;
+                    const float sm0 = fp8_sm(__shfl_sync(0xffffffffu, sw0, src_lane) >> byte_sh);
+                    const float sm1 = fp8_sm(__shfl_sync(0xffffffffu, sw1, src_lane) >> byte_sh);
+                    a0 = dot4_e4m3_sm(q0.x, sm0, x0, a0); a0 = dot4_e4m3_sm(q0.y, sm0, x1, a0);
+                    a0 = dot4_e4m3_sm(q0.z, sm0, x2, a0); a0 = dot4_e4m3_sm(q0.w, sm0, x3, a0);
+                    a1 = dot4_e4m3_sm(q1.x, sm1, x0, a1); a1 = dot4_e4m3_sm(q1.y, sm1, x1, a1);
+                    a1 = dot4_e4m3_sm(q1.z, sm1, x2, a1); a1 = dot4_e4m3_sm(q1.w, sm1, x3, a1);
                 }
             }
             const float v0 = warp_sum16(a0), v1 = warp_sum16(a1);
@@ -3774,6 +3618,8 @@ gemv_fp8_fast_f32_kernel(const uint8_t* __restrict__ W, const uint8_t* __restric
         float wv[R][8];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
+            // (moex: this kernel and its pipe twin keep the BF16x2 decode for unmarked blocks; the FP8_MMA=4 kernels decode
+            // with the inline e4m3_sm - the same values)
             if (__builtin_expect((sb[r] & 0x80u) != 0u, 0)) {
                 const uint32_t sa = ((sb[r] & kFp8ScaleMask) - 7u) << 23;
 #pragma unroll
@@ -5886,6 +5732,18 @@ static bool fp8_mma_launch(const uint8_t* W, const uint8_t* S, const float* x, f
 #undef STRATA_FP8_HOIST_SM
                     }
                     check_launch("gemv_fp8_fw16_t_hoist_sm");
+                    return true;
+                }
+                if (n_out < 2048 && H == 1) {
+                    // q_a (n_in=5120, n_out=1280): 128 threads, R=2 -> 160 blocks across 68 SMs (instead of 40 leaving 28 SMs idle)
+                    const dim3 g((unsigned) ((n_out + 7) / 8), (unsigned) H);
+                    switch (T) {
+#define STRATA_FP8_HOIST_MD(NC) case NC: fp8_fw16_t_hoist_kernel<2, NC, 128><<<g, 128, 0, st(stream)>>>(W, S, x, y, n_in, n_out); break;
+                        STRATA_FP8_HOIST_MD(2) STRATA_FP8_HOIST_MD(3) STRATA_FP8_HOIST_MD(4) STRATA_FP8_HOIST_MD(5)
+                        STRATA_FP8_HOIST_MD(6) STRATA_FP8_HOIST_MD(7) STRATA_FP8_HOIST_MD(8)
+#undef STRATA_FP8_HOIST_MD
+                    }
+                    check_launch("gemv_fp8_fw16_t_hoist_md");
                     return true;
                 }
                 if (n_out >= 1024) {

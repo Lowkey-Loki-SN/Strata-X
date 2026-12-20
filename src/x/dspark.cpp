@@ -732,6 +732,7 @@ bool Engine::Impl::load_dspark_ernie(std::string& err) {
                 v.heat.assign((size_t) (nb * E), 0.0f);
                 if (cudaMemcpy(v.d_res, v.res.data(), v.res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
                     return fail(err, "the ERNIE DSpark drafter: residency table upload failed");
+                dspark_vram_profile_load(*d);
                 if (opt.verbose)
                     fprintf(stderr, "strata-x: DSpark drafter (ERNIE-5.5): %lld slots (%.0f MiB) on GPU %d for hot experts\n",
                             (long long) want, (double) (want * (int64_t) blob) / 1048576.0, lg.dev);
@@ -895,6 +896,94 @@ bool Stage::dspark_moe(int il, int T, std::string& err) {
     return arena_moe(il, T, src, err);   // dsv4_mtp.cpp
 }
 
+void Engine::Impl::dspark_vram_profile_load(Dspark& d) {
+    const char* path = std::getenv("STRATA_DSV41_DSPARK_VRAM_PROFILE");
+    if (!path || !*path) return;
+    Dspark::Vram& v = d.vram;
+    if (!v.base || v.slots <= 0 || !v.d_res || !d.arena) return;
+    const int64_t nb = d.n;
+    const int64_t E = hp.E_of((int) d.base);
+    if (nb <= 0 || E <= 0 || v.heat.size() != (size_t) (nb * E)) return;
+    FILE* fp = fopen(path, "r");
+    if (!fp) return;
+    char line[256];
+    int read_n = 0;
+    long long h_nb = -1, h_e = -1;   // (the header save writes: this drafter's block and expert counts, else not ours)
+    if (!fgets(line, sizeof line, fp) || sscanf(line, "# dspark_vram %lld %lld", &h_nb, &h_e) != 2 || h_nb != nb || h_e != E) {
+        fclose(fp);
+        const char* base = std::strrchr(path, '/');   // (the file's name only: no folder in the log)
+        fprintf(stderr, "strata-x: DSpark VRAM profile %s: not this drafter's (%lld blocks of %lld experts) - not loaded\n",
+                base ? base + 1 : path, (long long) nb, (long long) E);
+        return;
+    }
+    while (fgets(line, sizeof line, fp)) {
+        if (line[0] == '#') continue;
+        long long bi = -1, ei = -1;
+        double h = 0.0;
+        if (sscanf(line, "%lld %lld %lf", &bi, &ei, &h) != 3) continue;
+        if (bi < 0 || bi >= nb || ei < 0 || ei >= E || !(h > 0.0)) continue;
+        v.heat[(size_t) (bi * E + ei)] = (float) h;
+        ++read_n;
+    }
+    fclose(fp);
+    if (read_n == 0) return;
+    std::vector<int> order;
+    order.reserve(v.heat.size());
+    for (size_t key = 0; key < v.heat.size(); ++key)
+        if (v.heat[key] > 0.0f) order.push_back((int) key);
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return v.heat[(size_t) a] > v.heat[(size_t) b]; });
+    const int n_fill = std::min<int>((int) order.size(), v.slots);
+    Stage& lg = last_stage();
+    set_dev(lg.dev);
+    int loaded = 0;
+    for (int si = 0; si < n_fill; ++si) {
+        const int key = order[(size_t) si];
+        const size_t bytes = L[(size_t) (d.base + key / E)].fmt.bytes;
+        if (cudaMemcpy(v.base + (size_t) si * d.blob, d.arena->data() + (uint64_t) key * d.blob, bytes,
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaGetLastError();
+            break;
+        }
+        v.owner[(size_t) si] = key;
+        v.res[(size_t) key] = si;
+        ++loaded;
+    }
+    if (loaded > 0) {
+        if (cudaMemcpy(v.d_res, v.res.data(), v.res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+            cudaGetLastError();
+        if (opt.verbose)
+            fprintf(stderr, "strata-x: DSpark VRAM profile: preloaded %d of %d hot experts onto GPU %d\n",
+                    loaded, v.slots, lg.dev);
+    }
+}
+
+void Engine::Impl::dspark_vram_profile_save() {
+    const char* path = std::getenv("STRATA_DSV41_DSPARK_VRAM_PROFILE");
+    if (!path || !*path || !dsp) return;
+    const Dspark& d = *dsp;
+    const Dspark::Vram& v = d.vram;
+    if (v.slots <= 0 || v.heat.empty()) return;
+    const int64_t nb = d.n;
+    const int64_t E = hp.E_of((int) d.base);
+    if (nb <= 0 || E <= 0 || v.heat.size() != (size_t) (nb * E)) return;
+    bool any = false;
+    for (float h : v.heat)
+        if (h > 0.0f) { any = true; break; }
+    if (!any) return;
+    const std::string tmp = std::string(path) + ".tmp";
+    FILE* fp = fopen(tmp.c_str(), "w");
+    if (!fp) return;
+    fprintf(fp, "# dspark_vram %lld %lld\n", (long long) nb, (long long) E);
+    for (int64_t bi = 0; bi < nb; ++bi)
+        for (int64_t ei = 0; ei < E; ++ei) {
+            const float h = v.heat[(size_t) (bi * E + ei)];
+            if (h > 0.0f) fprintf(fp, "%lld %lld %.6g\n", (long long) bi, (long long) ei, (double) h);
+        }
+    const bool ok = ferror(fp) == 0 && fclose(fp) == 0;
+    if (ok) rename(tmp.c_str(), path);
+    else unlink(tmp.c_str());
+}
+
 /// STRATA_DSV41_DSPARK_VRAM_MIB, between two draft steps (the stream idle: the last step's results are read): at most two
 /// experts not yet resident - the most routed first - take a free slot, or a resident's whose count theirs leads by half and
 /// two.  The blob and then the table are copied on the stage's stream, so the next step's graph finds both.
@@ -906,14 +995,18 @@ bool Stage::dspark_vram_promote(std::string& err) {
     const int64_t E = hp.E_of((int) d.base);
     bool changed = false, upload_failed = false;
     int evictions = 0;
-    const int max_passes = d.ernie ? 8 : 2;
+    static const bool vram_fast = [] {
+        const char* e = std::getenv("STRATA_DSV41_DSPARK_VRAM_FAST");
+        return e && e[0] == '1';
+    }();
+    const int max_passes = (d.ernie || vram_fast) ? 8 : 2;
     for (int pass = 0; pass < max_passes; ++pass) {
         int slot = -1;
         for (int si = 0; si < v.slots && slot < 0; ++si)
             if (v.owner[(size_t) si] < 0) slot = si;
         if (slot < 0 && evictions >= 2) break;
         int best = -1;
-        float hb = (d.ernie && slot >= 0) ? 0.5f : 2.5f;
+        float hb = ((d.ernie || vram_fast) && slot >= 0) ? 0.5f : 2.5f;
         for (size_t key = 0; key < v.heat.size(); ++key)
             if (v.res[key] < 0 && v.heat[key] > hb) {
                 hb = v.heat[key];
@@ -965,14 +1058,18 @@ bool Stage::dspark_vram_promote(std::string& err) {
 /// batch: hc_init, three blocks with non-causal attention, the head reduce, its output norm, the trunk's output head), then the
 /// Markov head along the block (build_dspark_markov_head: prev = the anchor; logits_i + w2 . w1[prev]; prev = their argmax) -
 /// the drafts are the argmaxes (llama.cpp's draft sampler, top-k 10, reads its top candidate) with their probabilities.
-bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& err) {
+bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& err, float early_conf, float early_cum) {
     Engine::Impl::Dspark& d = *m.dsp;
     static const bool timing = std::getenv("STRATA_X_DSPARK_TIMING") != nullptr;   // where a draft step's time goes
+    // (opt-in STRATA_SSD_DSPARK_EARLY=1 / STRATA_DSV41_DSPARK_EARLY=1, the SSD switches' rule; Inkling 2's drafter reads the
+    // same name: there its cost gate's stop, here the confidence cut's)
+    static const bool early_env = ssd_policy::ssd_env_flag("DSPARK_EARLY", false);
     static double t_all = 0, t_pool = 0, t_markov = 0;
     static int t_cnt = 0;
     const auto t_start = clk::now();
     const double pool0 = st.ms_pool;
     const int n = (int) hp.n_embd, V = (int) hp.n_vocab, T = std::min(n_draft, std::min(d.block, kTmax));
+    const bool do_early = early_env && d.has_conf && (early_conf > 0.0f || early_cum > 0.0f) && T > 1 && dsp_tok_h != nullptr;
     // (STRATA_DSV41_DSPARK_VRAM_MIB) the same for the engine's life, so a captured graph and the host agree on the path
     Engine::Impl::Dspark::Vram& dv = d.vram;
     const bool dv_on = dv.base && dv.slots > 0 && hit_g && hit_u && hit_xq && hit_parts && d_hslot && dd_mask && db_mask;
@@ -1005,10 +1102,10 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
         }
         *(volatile int64_t*) (dsp_pos_h + 1) = pos;
         *(volatile int32_t*) dsp_tok_h = anchor;
-        if (cd_on)
-            for (int i = 0; i < T; ++i) *(volatile int32_t*) (dsp_cell_h + i) = (int32_t) (pos + i - 1);
+        if (cd_on || spec_prob_on)
+            for (int i = 0; i < T; ++i) *(volatile int32_t*) (dsp_cell_h + i) = draft_cell(pos + i - 1);
         const bool unsplit_head_in_gx2 = m.draft_q4_on && !m.draft_q4_lo.d;
-        const int key2 = T * 2 + (cd_on ? 1 : 0);
+        const int key2 = T * 4 + (cd_on ? 1 : 0) + (spec_prob_on ? 2 : 0);
         auto emit_markov_ops = [&] {
             if (unsplit_head_in_gx2) lm_head_draft(h, dsp_logits, T);
             copy_f32(reinterpret_cast<const float*>(dsp_tok_d), reinterpret_cast<float*>(dsp_dprev), 1, s);
@@ -1017,7 +1114,12 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                 if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
                 else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
                 if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);   // ERNIE-5.5: MultiMax after Markov bias, before sampling
-                if (cd_on)
+                if (spec_prob_on && spec_q_d)
+                    strata::kernels::spec_draft_sample(li, V, nullptr, nullptr, V, cd_params, cd_ring, kCdCap, i,
+                                                       dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i,
+                                                       spec_q_d, strata::core::spec_gate_pick() ? 1 : 0,
+                                                       strata::core::spec_draft_temp_scale(), s);
+                else if (cd_on)
                     strata::kernels::coupled_draft_sample(li, V, nullptr, nullptr, V, cd_params, cd_ring, kCdCap, i,
                                                           dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i, s);
                 else
@@ -1188,7 +1290,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
             gpos = nullptr;
             cudaGetLastError();
         }
-        if (!dsp_graphs_off && !dsp_gx2.count(key2) && ++dsp_gx2_uses[key2] >= 2) {
+        if (!do_early && !dsp_graphs_off && !dsp_gx2.count(key2) && ++dsp_gx2_uses[key2] >= 2) {   // (DSPARK_EARLY: steps one by one)
             cudaStreamSynchronize(s);
             cudaGraph_t g = nullptr;
             std::string why;
@@ -1301,7 +1403,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                     std::atomic_thread_fence(std::memory_order_release);
                     *db_flag = ++host_flag;
                 }
-                if (!unsplit_head_in_gx2) {
+                if (!unsplit_head_in_gx2 || do_early) {
                     if (m.draft_q4_on || m.head_lo > 0) {
                         lm_head_draft(h, dsp_logits, T);
                     } else if (m.output.type == GGML_TYPE_BF16) {
@@ -1312,24 +1414,60 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                     }
                 }
                 const auto t_mk = clk::now();
-                if (dsp_gx2.count(key2)) {
-                    if (cudaGraphLaunch(dsp_gx2[key2], s) != cudaSuccess)
-                        return m.fail(err, "DSpark: Markov graph launch failed");
+                int produced = T;
+                if (do_early) {
+                    produced = 0;
+                    float cum = 1.0f;
+                    copy_f32(reinterpret_cast<const float*>(dsp_tok_d), reinterpret_cast<float*>(dsp_dprev), 1, s);
+                    for (int i = 0; i < T; ++i) {
+                        float* li = dsp_logits + (size_t) i * V;
+                        if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
+                        else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
+                        if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);
+                        if (spec_prob_on && spec_q_d)
+                            strata::kernels::spec_draft_sample(li, V, nullptr, nullptr, V, cd_params, cd_ring, kCdCap, i,
+                                                               dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i,
+                                                               spec_q_d, strata::core::spec_gate_pick() ? 1 : 0,
+                                                               strata::core::spec_draft_temp_scale(), s);
+                        else if (cd_on)
+                            strata::kernels::coupled_draft_sample(li, V, nullptr, nullptr, V, cd_params, cd_ring, kCdCap, i,
+                                                                  dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i, s);
+                        else
+                            argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s, dsp_ap_scratch);
+                        if (d.w1_bf16) dspark_conf_gather_bf16(out + (size_t) i * n, d.w1_bf16, dsp_dprev + i, dsp_cin, n, (int) d.rank, 1, s);
+                        else dspark_conf_gather(out + (size_t) i * n, d.w1, dsp_dprev + i, dsp_cin, n, (int) d.rank, 1, s);
+                        gemv_t(d.conf.f(), dsp_cin, dsp_cout + i, (int) (n + d.rank), 1, 1);
+                        store_mapped(dsp_cout + i, dsp_conf_d + i, 1, s);
+                        store_mapped(reinterpret_cast<const float*>(dsp_dprev + 1 + i), reinterpret_cast<float*>(dsp_tok_d + 1 + i), 1, s);
+                        store_mapped(dsp_dprob + i, dsp_prob_d + i, 1, s);
+                        if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "DSpark: the Markov head failed");
+                        dsp_tok[i] = *(volatile int32_t*) (dsp_tok_h + 1 + i);
+                        dsp_prob[i] = *(volatile float*) (dsp_prob_h + i);
+                        dsp_conf[i] = *(volatile float*) (dsp_conf_h + i);
+                        produced = i + 1;
+                        const float c = 1.0f / (1.0f + std::exp(-dsp_conf[i]));
+                        if (c < early_conf || (cum *= c) < early_cum) break;
+                    }
                 } else {
-                    emit_markov_ops();
-                }
-                if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "DSpark: the Markov head failed");
-                for (int i = 0; i < T; ++i) {
-                    dsp_tok[i] = *(volatile int32_t*) (dsp_tok_h + 1 + i);
-                    dsp_prob[i] = *(volatile float*) (dsp_prob_h + i);
-                    dsp_conf[i] = *(volatile float*) (dsp_conf_h + i);
+                    if (dsp_gx2.count(key2)) {
+                        if (cudaGraphLaunch(dsp_gx2[key2], s) != cudaSuccess)
+                            return m.fail(err, "DSpark: Markov graph launch failed");
+                    } else {
+                        emit_markov_ops();
+                    }
+                    if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "DSpark: the Markov head failed");
+                    for (int i = 0; i < T; ++i) {
+                        dsp_tok[i] = *(volatile int32_t*) (dsp_tok_h + 1 + i);
+                        dsp_prob[i] = *(volatile float*) (dsp_prob_h + i);
+                        dsp_conf[i] = *(volatile float*) (dsp_conf_h + i);
+                    }
                 }
                 dsp_last_ms = ms_since(t_start);
                 if (dv_on && !dspark_vram_promote(err)) return false;
                 static const bool print = std::getenv("STRATA_X_DSPARK_PRINT") != nullptr;
                 if (print) {
                     fprintf(stderr, "strata-x: DSpark round at %lld (anchor %d):", (long long) pos, anchor);
-                    for (int i = 0; i < T; ++i) fprintf(stderr, " %d:%.3f", dsp_tok[i], dsp_prob[i]);
+                    for (int i = 0; i < produced; ++i) fprintf(stderr, " %d:%.3f", dsp_tok[i], dsp_prob[i]);
                     fprintf(stderr, "\n");
                 }
                 if (timing) {
@@ -1346,10 +1484,10 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                                 (long long) dv.hit_pairs, (long long) (dv.hit_pairs + dv.miss_pairs), (long long) dv.blocks_gpu,
                                 (long long) dv.blocks, (long long) dv.uploads);
                 }
+                dsp_n = produced;
             } catch (const std::exception& e) {
                 return m.fail(err, std::string("DSpark draft (graph): ") + e.what());
             }
-            dsp_n = T;
             return true;
         }
     }
@@ -1402,35 +1540,76 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
         }
         const auto t_mk = clk::now();
         if (dsp_tok_h) {
-            // Mapped copy-engine-free Markov + sampling + confidence path (one GPU sync per round)
+            // Mapped copy-engine-free Markov + sampling + confidence path (one GPU sync per round, or per-step with DSPARK_EARLY=1)
             *(volatile int32_t*) dsp_tok_h = anchor;
             copy_f32(reinterpret_cast<const float*>(dsp_tok_d), reinterpret_cast<float*>(dsp_dprev), 1, s);
-            if (cd_on)
-                for (int i = 0; i < T; ++i) *(volatile int32_t*) (dsp_cell_h + i) = (int32_t) (pos + i - 1);
-            for (int i = 0; i < T; ++i) {
-                float* li = dsp_logits + (size_t) i * V;
-                if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
-                else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
-                if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);
-                if (cd_on)
-                    strata::kernels::coupled_draft_sample(li, V, nullptr, nullptr, V, cd_params, cd_ring, kCdCap, i,
-                                                          dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i, s);
-                else
-                    argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s, dsp_ap_scratch);
-            }
-            if (d.has_conf) {
-                if (d.w1_bf16) dspark_conf_gather_bf16(out, d.w1_bf16, dsp_dprev, dsp_cin, n, (int) d.rank, T, s);
-                else dspark_conf_gather(out, d.w1, dsp_dprev, dsp_cin, n, (int) d.rank, T, s);
-                gemv_t(d.conf.f(), dsp_cin, dsp_cout, (int) (n + d.rank), 1, T);
-                store_mapped(dsp_cout, dsp_conf_d, (size_t) T, s);
-            }
-            store_mapped(reinterpret_cast<const float*>(dsp_dprev + 1), reinterpret_cast<float*>(dsp_tok_d + 1), (size_t) T, s);
-            store_mapped(dsp_dprob, dsp_prob_d, (size_t) T, s);
-            if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "DSpark: the Markov head failed");
-            for (int i = 0; i < T; ++i) {
-                dsp_tok[i] = *(volatile int32_t*) (dsp_tok_h + 1 + i);
-                dsp_prob[i] = *(volatile float*) (dsp_prob_h + i);
-                if (d.has_conf) dsp_conf[i] = *(volatile float*) (dsp_conf_h + i);
+            if (cd_on || spec_prob_on)
+                for (int i = 0; i < T; ++i) *(volatile int32_t*) (dsp_cell_h + i) = draft_cell(pos + i - 1);
+            if (do_early) {
+                int produced = 0;
+                float cum = 1.0f;
+                for (int i = 0; i < T; ++i) {
+                    float* li = dsp_logits + (size_t) i * V;
+                    if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
+                    else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
+                    if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);
+                    if (spec_prob_on && spec_q_d)
+                        strata::kernels::spec_draft_sample(li, V, nullptr, nullptr, V, cd_params, cd_ring, kCdCap, i,
+                                                           dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i,
+                                                           spec_q_d, strata::core::spec_gate_pick() ? 1 : 0,
+                                                           strata::core::spec_draft_temp_scale(), s);
+                    else if (cd_on)
+                        strata::kernels::coupled_draft_sample(li, V, nullptr, nullptr, V, cd_params, cd_ring, kCdCap, i,
+                                                              dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i, s);
+                    else
+                        argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s, dsp_ap_scratch);
+                    if (d.w1_bf16) dspark_conf_gather_bf16(out + (size_t) i * n, d.w1_bf16, dsp_dprev + i, dsp_cin, n, (int) d.rank, 1, s);
+                    else dspark_conf_gather(out + (size_t) i * n, d.w1, dsp_dprev + i, dsp_cin, n, (int) d.rank, 1, s);
+                    gemv_t(d.conf.f(), dsp_cin, dsp_cout + i, (int) (n + d.rank), 1, 1);
+                    store_mapped(dsp_cout + i, dsp_conf_d + i, 1, s);
+                    store_mapped(reinterpret_cast<const float*>(dsp_dprev + 1 + i), reinterpret_cast<float*>(dsp_tok_d + 1 + i), 1, s);
+                    store_mapped(dsp_dprob + i, dsp_prob_d + i, 1, s);
+                    if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "DSpark: the Markov head failed");
+                    dsp_tok[i] = *(volatile int32_t*) (dsp_tok_h + 1 + i);
+                    dsp_prob[i] = *(volatile float*) (dsp_prob_h + i);
+                    dsp_conf[i] = *(volatile float*) (dsp_conf_h + i);
+                    produced = i + 1;
+                    const float c = 1.0f / (1.0f + std::exp(-dsp_conf[i]));
+                    if (c < early_conf || (cum *= c) < early_cum) break;
+                }
+                dsp_n = produced;
+            } else {
+                for (int i = 0; i < T; ++i) {
+                    float* li = dsp_logits + (size_t) i * V;
+                    if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
+                    else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
+                    if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);
+                    if (spec_prob_on && spec_q_d)
+                        strata::kernels::spec_draft_sample(li, V, nullptr, nullptr, V, cd_params, cd_ring, kCdCap, i,
+                                                           dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i,
+                                                           spec_q_d, strata::core::spec_gate_pick() ? 1 : 0,
+                                                           strata::core::spec_draft_temp_scale(), s);
+                    else if (cd_on)
+                        strata::kernels::coupled_draft_sample(li, V, nullptr, nullptr, V, cd_params, cd_ring, kCdCap, i,
+                                                              dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i, s);
+                    else
+                        argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s, dsp_ap_scratch);
+                }
+                if (d.has_conf) {
+                    if (d.w1_bf16) dspark_conf_gather_bf16(out, d.w1_bf16, dsp_dprev, dsp_cin, n, (int) d.rank, T, s);
+                    else dspark_conf_gather(out, d.w1, dsp_dprev, dsp_cin, n, (int) d.rank, T, s);
+                    gemv_t(d.conf.f(), dsp_cin, dsp_cout, (int) (n + d.rank), 1, T);
+                    store_mapped(dsp_cout, dsp_conf_d, (size_t) T, s);
+                }
+                store_mapped(reinterpret_cast<const float*>(dsp_dprev + 1), reinterpret_cast<float*>(dsp_tok_d + 1), (size_t) T, s);
+                store_mapped(dsp_dprob, dsp_prob_d, (size_t) T, s);
+                if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "DSpark: the Markov head failed");
+                for (int i = 0; i < T; ++i) {
+                    dsp_tok[i] = *(volatile int32_t*) (dsp_tok_h + 1 + i);
+                    dsp_prob[i] = *(volatile float*) (dsp_prob_h + i);
+                    if (d.has_conf) dsp_conf[i] = *(volatile float*) (dsp_conf_h + i);
+                }
+                dsp_n = T;
             }
         } else {
             // Default untouched path
@@ -1462,12 +1641,13 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                 cudaMemcpyAsync(dsp_conf, dsp_cout, (size_t) T * sizeof(float), cudaMemcpyDeviceToHost, s);
                 if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "DSpark: the confidence head failed");
             }
+            dsp_n = T;
         }
         dsp_last_ms = ms_since(t_start);
         static const bool print = std::getenv("STRATA_X_DSPARK_PRINT") != nullptr;   // draft by draft, against mainline's -lv 4 log
         if (print) {
             fprintf(stderr, "strata-x: DSpark round at %lld (anchor %d):", (long long) pos, anchor);
-            for (int i = 0; i < T; ++i) fprintf(stderr, " %d:%.3f", dsp_tok[i], dsp_prob[i]);
+            for (int i = 0; i < dsp_n; ++i) fprintf(stderr, " %d:%.3f", dsp_tok[i], dsp_prob[i]);
             fprintf(stderr, "\n");
         }
         if (timing) {
@@ -1482,7 +1662,6 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
         attn_noncausal = attn_block = false;
         return m.fail(err, std::string("DSpark draft: ") + e.what());
     }
-    dsp_n = T;
     return true;
 }
 

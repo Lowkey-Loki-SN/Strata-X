@@ -142,8 +142,14 @@ bool Stage::alloc_decode(std::string& err) {
          !mapped((size_t) kTmax * n * sizeof(float), (void**) &mtp_in_rows_h, (void**) &mtp_in_rows_d) ||
          !mapped(sizeof(int32_t), (void**) &mtp_out_tok_h, (void**) &mtp_out_tok_d) ||
          !mapped(sizeof(float), (void**) &mtp_out_prob_h, (void**) &mtp_out_prob_d) ||
-         !mapped(sizeof(int32_t), (void**) &cd_cell_h, (void**) &cd_cell_d)))
+         !mapped(sizeof(int32_t), (void**) &cd_cell_h, (void**) &cd_cell_d) ||
+         (strata::core::spec_prob_env() &&   // (opt-in STRATA_SPEC_PROB: the drafts' q lists - none without it)
+          !mapped((size_t) kTmax * strata::core::kSpecQStride * sizeof(int32_t), (void**) &spec_q_h, (void**) &spec_q_d))))
         return m.fail(err, "the drafter's mapped blocks");
+    if (last && m.mtp_on && strata::core::spec_prob_env() &&
+        (!(spec_dtok_d = dalloc<int32_t>(kTmax, err)) ||
+         !(spec_q_verify_d = dalloc<int32_t>((size_t) kTmax * strata::core::kSpecQStride, err))))
+        return false;
     hit_ok.assign((size_t) m.n_load, 0);
     strong_pub_ok.assign((size_t) m.n_load, 0);
     if (last) {   // the sampler's buffers (session.cpp)

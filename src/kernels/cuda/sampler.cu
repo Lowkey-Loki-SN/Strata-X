@@ -1856,16 +1856,271 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
 }
 
 
+struct SpecFullRowInfo {
+    double gm;
+    double logZ;
+    int dec;     // 0 = plain sample (last row), 1 = accept d, 2 = reject (sample full-vocab residual)
+    int point;   // 1 = point mass at d (no q list or q(d) == 0)
+};
+
+__global__ void __launch_bounds__(kFullThreads)
+spec_full_stats_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history, int history_len,
+                       const SamplerParams p, int n_blocks, int T, const int32_t* __restrict__ dtok,
+                       double2* __restrict__ stats, double* __restrict__ d_logit) {
+    const int b = blockIdx.x, t = blockIdx.y;
+    const float* l = logits + (size_t) t * n_vocab;
+    const int lo = b * kFullSpan, hi = min(n_vocab, lo + kFullSpan);
+    const int* hrow = history ? history + (size_t) t * history_len : nullptr;
+    int hlen = 0;
+    if (hrow) {
+        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
+        if (hlen < 0) hlen = 0;
+        hrow += history_len - hlen;
+    }
+    __shared__ unsigned int bits[kFullSpan / 32];
+    const bool use_bits = hrow != nullptr && hlen > 0;
+    if (use_bits) {
+        for (int w = threadIdx.x; w < kFullSpan / 32; w += blockDim.x) bits[w] = 0u;
+        __syncthreads();
+        for (int i = threadIdx.x; i < hlen; i += blockDim.x)
+            if (hrow[i] >= lo && hrow[i] < hi) atomicOr(&bits[(hrow[i] - lo) >> 5], 1u << ((hrow[i] - lo) & 31));
+        __syncthreads();
+    }
+    const double inv_t = 1.0 / (double) p.temperature;
+    const int d = (t < T - 1) ? dtok[t] : -1;
+    double bmax = -HUGE_VAL;
+    for (int v = lo + (int) threadIdx.x; v < hi; v += blockDim.x) {
+        const int c = (use_bits && (bits[(v - lo) >> 5] & (1u << ((v - lo) & 31)))) ? history_count(hrow, hlen, v) : 0;
+        const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], c, p);
+        const double sv = (s > -INFINITY) ? __dmul_rn((double) s, inv_t) : -HUGE_VAL;
+        if (sv > bmax) bmax = sv;
+        if (v == d) d_logit[t] = sv;
+    }
+    __shared__ double sv_red[kFullThreads / 32];
+    __shared__ double sm_bmax;
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    for (int off = 16; off > 0; off >>= 1) bmax = fmax(bmax, __shfl_down_sync(kFullMask, bmax, off));
+    if (lane == 0) sv_red[warp] = bmax;
+    __syncthreads();
+    if (warp == 0) {
+        double wm = lane < kFullThreads / 32 ? sv_red[lane] : -HUGE_VAL;
+        for (int off = 16; off > 0; off >>= 1) wm = fmax(wm, __shfl_down_sync(kFullMask, wm, off));
+        if (lane == 0) sm_bmax = wm;
+    }
+    __syncthreads();
+    const double m = sm_bmax;
+    double bsum = 0.0;
+    if (isfinite(m)) {
+        for (int v = lo + (int) threadIdx.x; v < hi; v += blockDim.x) {
+            const int c = (use_bits && (bits[(v - lo) >> 5] & (1u << ((v - lo) & 31)))) ? history_count(hrow, hlen, v) : 0;
+            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], c, p);
+            if (s > -INFINITY) bsum += exp(__dmul_rn((double) s, inv_t) - m);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) bsum += __shfl_down_sync(kFullMask, bsum, off);
+    if (lane == 0) sv_red[warp] = bsum;
+    __syncthreads();
+    if (warp == 0) {
+        double ws = lane < kFullThreads / 32 ? sv_red[lane] : 0.0;
+        for (int off = 16; off > 0; off >>= 1) ws += __shfl_down_sync(kFullMask, ws, off);
+        if (lane == 0) stats[(size_t) t * n_blocks + b] = make_double2(m, ws);
+    }
+}
+
+__global__ void __launch_bounds__(32)
+spec_full_decide_kernel(const double2* __restrict__ stats, const double* __restrict__ d_logit, int n_blocks, int n_vocab,
+                        const SamplerParams p, int T, const int32_t* __restrict__ dtok, const int32_t* __restrict__ qbuf,
+                        int n_q, SpecFullRowInfo* __restrict__ row_info, int* __restrict__ out) {
+    const int t = blockIdx.x, lane = (int) threadIdx.x;
+    double gm = -HUGE_VAL;
+    for (int b = lane; b < n_blocks; b += 32) gm = fmax(gm, stats[(size_t) t * n_blocks + b].x);
+    for (int off = 16; off > 0; off >>= 1) gm = fmax(gm, __shfl_down_sync(kFullMask, gm, off));
+    gm = __shfl_sync(kFullMask, gm, 0);
+    double gsum = 0.0;
+    if (isfinite(gm)) {
+        for (int b = lane; b < n_blocks; b += 32) {
+            const double2 st = stats[(size_t) t * n_blocks + b];
+            if (isfinite(st.x)) gsum += st.y * exp(st.x - gm);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) gsum += __shfl_down_sync(kFullMask, gsum, off);
+    if (lane != 0) return;
+    const double logZ = gsum > 0.0 ? log(gsum) : 0.0;
+    if (t >= T - 1) {
+        row_info[t] = SpecFullRowInfo{gm, logZ, 0, 1};
+        return;
+    }
+    const int d = dtok[t];
+    const double pd = (d >= 0 && d < n_vocab && isfinite(gm) && isfinite(d_logit[t]) && gsum > 0.0)
+                          ? exp(d_logit[t] - gm - logZ)
+                          : 0.0;
+    double qd = -1.0;
+    if (t < n_q && qbuf != nullptr) {
+        const int32_t* qid = qbuf + (size_t) t * strata::core::kSpecQStride;
+        const float* qpr = (const float*) (qid + strata::core::kSpecQEntries);
+        for (int i = 0; i < strata::core::kSpecQEntries && qid[i] >= 0; ++i)
+            if (qid[i] == d) { qd = (double) qpr[i]; break; }
+    }
+    const int point = qd > 0.0 ? 0 : 1;
+    const uint64_t pos = p.counter + (uint64_t) t;
+    const float u = philox_uniform(p.seed, pos | strata::core::kSpecCtrAccept);
+    const bool accept = pd > 0.0 && (point ? (double) u < pd : (double) u * qd < pd);
+    if (accept) {
+        row_info[t] = SpecFullRowInfo{gm, logZ, 1, point};
+        out[t] = d;
+    } else {
+        row_info[t] = SpecFullRowInfo{gm, logZ, 2, point};
+    }
+}
+
+__global__ void __launch_bounds__(kFullThreads)
+spec_full_resid_part_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history, int history_len,
+                            const SamplerParams p, int n_blocks, int T, const int32_t* __restrict__ dtok,
+                            const int32_t* __restrict__ qbuf, int n_q, const SpecFullRowInfo* __restrict__ row_info,
+                            int2* __restrict__ part) {
+    const int b = blockIdx.x, t = blockIdx.y;
+    const SpecFullRowInfo info = row_info[t];
+    if (info.dec == 1) return;   // accepted draft: nothing to resample
+    const float* l = logits + (size_t) t * n_vocab;
+    const int lo = b * kFullSpan, hi = min(n_vocab, lo + kFullSpan);
+    const int* hrow = history ? history + (size_t) t * history_len : nullptr;
+    int hlen = 0;
+    if (hrow) {
+        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
+        if (hlen < 0) hlen = 0;
+        hrow += history_len - hlen;
+    }
+    __shared__ unsigned int bits[kFullSpan / 32];
+    const bool use_bits = hrow != nullptr && hlen > 0;
+    if (use_bits) {
+        for (int w = threadIdx.x; w < kFullSpan / 32; w += blockDim.x) bits[w] = 0u;
+        __syncthreads();
+        for (int i = threadIdx.x; i < hlen; i += blockDim.x)
+            if (hrow[i] >= lo && hrow[i] < hi) atomicOr(&bits[(hrow[i] - lo) >> 5], 1u << ((hrow[i] - lo) & 31));
+        __syncthreads();
+    }
+    __shared__ int sq_id[strata::core::kSpecQEntries];
+    __shared__ float sq_pr[strata::core::kSpecQEntries];
+    __shared__ int sq_n;
+    if (threadIdx.x == 0) {
+        int nq = 0;
+        if (info.dec == 2 && !info.point && t < n_q && qbuf != nullptr) {
+            const int32_t* qid = qbuf + (size_t) t * strata::core::kSpecQStride;
+            const float* qpr = (const float*) (qid + strata::core::kSpecQEntries);
+            for (int i = 0; i < strata::core::kSpecQEntries && qid[i] >= 0; ++i) {
+                sq_id[nq] = qid[i];
+                sq_pr[nq] = qpr[i];
+                ++nq;
+            }
+        }
+        sq_n = nq;
+    }
+    __syncthreads();
+    const int nq_len = sq_n;
+    const double inv_t = 1.0 / (double) p.temperature;
+    const uint64_t pos = p.counter + (uint64_t) t;
+    const uint64_t ctr_t = info.dec == 0 ? pos : (pos | strata::core::kSpecCtrResid);
+    const int d = (t < T - 1) ? dtok[t] : -1;
+    double bv = -HUGE_VAL;
+    int bi = n_vocab;
+    for (int v = lo + (int) threadIdx.x; v < hi; v += blockDim.x) {
+        const int c = (use_bits && (bits[(v - lo) >> 5] & (1u << ((v - lo) & 31)))) ? history_count(hrow, hlen, v) : 0;
+        const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], c, p);
+        if (!(s > -INFINITY)) continue;
+        double log_w = __dmul_rn((double) s, inv_t);
+        if (info.dec == 2) {
+            log_w = log_w - info.gm - info.logZ;
+            if (info.point) {
+                if (v == d) continue;
+            } else if (nq_len > 0) {
+                double qv = 0.0;
+                for (int j = 0; j < nq_len; ++j)
+                    if (sq_id[j] == v) { qv = (double) sq_pr[j]; break; }
+                if (qv > 0.0) {
+                    const double w = exp(log_w) - qv;
+                    if (!(w > 0.0)) continue;
+                    log_w = log(w);
+                }
+            }
+        }
+        const uint64_t z = gumbel_hash(p.seed, ctr_t, (uint32_t) v);
+        const double g = __dsub_rn(log_w, log(gumbel_exp_from_z(z)));
+        if (g > bv) { bv = g; bi = v; }
+    }
+    __shared__ double sv[kFullThreads / 32];
+    __shared__ int si[kFullThreads / 32];
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    for (int off = 16; off > 0; off >>= 1) full_pick(bv, bi, __shfl_down_sync(kFullMask, bv, off), __shfl_down_sync(kFullMask, bi, off));
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        double wv = lane < kFullThreads / 32 ? sv[lane] : -HUGE_VAL;
+        int wi = lane < kFullThreads / 32 ? si[lane] : n_vocab;
+        for (int off = 16; off > 0; off >>= 1) full_pick(wv, wi, __shfl_down_sync(kFullMask, wv, off), __shfl_down_sync(kFullMask, wi, off));
+        if (lane == 0) {
+            const long long bitsv = __double_as_longlong(wv);
+            part[((size_t) t * n_blocks + b) * 2] = make_int2((int) (bitsv & 0xFFFFFFFFll), (int) (bitsv >> 32));
+            part[((size_t) t * n_blocks + b) * 2 + 1] = make_int2(wi, 0);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32)
+spec_full_resid_merge_kernel(const int2* __restrict__ part, int n_blocks, int n_vocab, int T,
+                             const int32_t* __restrict__ dtok, const SpecFullRowInfo* __restrict__ row_info,
+                             int* __restrict__ out) {
+    const int t = blockIdx.x, lane = (int) threadIdx.x;
+    if (row_info[t].dec == 1) return;
+    double bv = -HUGE_VAL;
+    int bi = n_vocab;
+    for (int b = lane; b < n_blocks; b += 32) {
+        const int2 vb = part[((size_t) t * n_blocks + b) * 2], ib = part[((size_t) t * n_blocks + b) * 2 + 1];
+        full_pick(bv, bi, __hiloint2double(vb.y, vb.x), ib.x);
+    }
+    for (int off = 16; off > 0; off >>= 1) full_pick(bv, bi, __shfl_down_sync(kFullMask, bv, off), __shfl_down_sync(kFullMask, bi, off));
+    // (no pick: the residual holds nothing - p <= q everywhere, p = q up to rounding, where exact arithmetic accepts every
+    // draft - so the reject is taken as the accept it is there, as spec_verify_row's list path takes it: the draft)
+    if (lane == 0) out[t] = bi < n_vocab ? bi : (t < T - 1 ? dtok[t] : 0);
+}
+
 bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                         const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
                         void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0 || p.greedy || p.temperature <= 0.0f) return false;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) return false;
+    if (sampled_path() != SampledPath::Split || n_tokens > kSplitMaxRows || stream_capturing(stream)) return false;
+    // Full-vocabulary sampling (top_k == 0, min_p == 0): never truncate full-vocab target p to top-64.
+    //   - top_p >= 1.0: exact full-vocabulary rejection sampling (exact softmax p(d) + Gumbel-max residual norm(max(0, p - q))).
+    //   - top_p < 1.0 (full-vocab nucleus): return false so caller falls back to sample_tokens.
+    if (p.full_vocab && p.min_p <= 0.0f) {
+        if (p.top_p < 1.0f) return false;
+        const int nb = (n_vocab + kFullSpan - 1) / kFullSpan;
+        const size_t p_cnt = (size_t) (n_tokens > 16 ? n_tokens : 16) * nb * 2;
+        const size_t s_cnt = (size_t) n_tokens * nb * 2;
+        const size_t d_cnt = (size_t) n_tokens;
+        const size_t r_cnt = (size_t) n_tokens * ((sizeof(SpecFullRowInfo) + sizeof(int2) - 1) / sizeof(int2));
+        int2* scratch = split_scratch(stream, p_cnt + s_cnt + d_cnt + r_cnt);
+        if (scratch == nullptr) return false;
+        double2* stats = reinterpret_cast<double2*>(scratch + p_cnt);
+        double* d_logit = reinterpret_cast<double*>(scratch + p_cnt + s_cnt);
+        SpecFullRowInfo* row_info = reinterpret_cast<SpecFullRowInfo*>(scratch + p_cnt + s_cnt + d_cnt);
+        cudaStream_t cs = (cudaStream_t) stream;
+        const dim3 g((unsigned) nb, (unsigned) n_tokens);
+        spec_full_stats_kernel<<<g, kFullThreads, 0, cs>>>(logits, n_vocab, history, history_len, p, nb, n_tokens, dtok, stats, d_logit);
+        spec_full_decide_kernel<<<(unsigned) n_tokens, 32, 0, cs>>>(stats, d_logit, nb, n_vocab, p, n_tokens, dtok, qbuf, n_q, row_info, out);
+        spec_full_resid_part_kernel<<<g, kFullThreads, 0, cs>>>(logits, n_vocab, history, history_len, p, nb, n_tokens, dtok, qbuf, n_q, row_info, scratch);
+        spec_full_resid_merge_kernel<<<(unsigned) n_tokens, 32, 0, cs>>>(scratch, nb, n_vocab, n_tokens, dtok, row_info, out);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "sample_tokens_spec (full) launch: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        if (stream == nullptr) cudaDeviceSynchronize();
+        return true;
+    }
     const int k = sampled_k(p.top_k, n_vocab);
     const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
-    if (sampled_path() != SampledPath::Split || n_blocks > kSplitMaxBlocks || n_tokens > kSplitMaxRows ||
-        stream_capturing(stream))
-        return false;
+    if (n_blocks > kSplitMaxBlocks) return false;
     int2* scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
     if (scratch == nullptr) return false;
     sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
