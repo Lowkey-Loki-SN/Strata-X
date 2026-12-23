@@ -130,11 +130,16 @@ void mhc_pre_rms_norm_w(const float* R, const float* coef, float* cur, const flo
 void mhc_mix_in_w1(const float* part, int S, const float* scale3, const float* base24, float* mixes, float* coef, float* cpre,
                    const float* R, float* cur, const float* norm_w, int n, float eps, int iters, float rms_eps, void* stream);
 void mhc_post_w(const float* x, float* R, const float* coef, int n, int T, void* stream);
-/// Opt-in (STRATA_ERNIE_FUSE=1): optional add `shared` into `x`, mHC post-mix into `R`, and (when `flat` is non-null)
-/// next half's ERNIE flat-stream RMS (`1 / (sqrt(mean(R^2)) + eps)`) in one launch (n <= 4096, T <= 8) - the RMS's sum in
-/// another order than rms_eo_kernel's: not its last bits.
+/// Opt-in (STRATA_ERNIE_FUSE=1 / STRATA_DSV41_MHC_FUSE=1): optional add `shared` into `x`, mHC post-mix into `R`, and
+/// (when `flat` is non-null) next half's flat-stream RMS (`eo_eps ? 1/(sqrt(mean)+eps) : rsqrt(mean+eps)`) in one launch
+/// (n <= 5120, T <= 8).  Rounding only: the RMS adds its squares in another order than rms_norm.
 void mhc_post_rms_eo_w(const float* x, const float* shared, float* R, const float* coef, float* flat, int n, float eps, int T,
-                       void* stream);
+                       void* stream, bool eo_eps = true);
+/// Opt-in (STRATA_DSV41_MHC_FUSE=1): fused combine_pairs_mhc_post + next half's flat-stream RMS (n <= 5120, k <= 8).
+/// Rounding only, as above.
+void combine_pairs_mhc_post_rms(const float* parts, const float* cpu_rows, const uint8_t* mask, const float* weights,
+                                const float* shared, float* R, const float* coef, float* flat, int n, int k, float eps, int T,
+                                void* stream);
 void mhc_mean_w(const float* R, float* out, int n, int T, void* stream);
 
 /// The conv over T tokens in order: x/out (T, channels); the state slides T times.
@@ -219,6 +224,10 @@ void gemv_bf16_w(const uint16_t* W, const float* x, float* y, int n_in, int n_ou
 /// warp sums and warp order - the same bits; STRATA_DSV41_PRELOAD=0/1 still decides when set).  Hy4-flash turns it on: its
 /// BF16 head (3,072 x 120,832) 2,615 -> 1,031 us a token on an RTX 3080.
 void gemv_bf16_w_preload_default(bool on);
+/// moex: an engine's default for gemv_bf16_w's kernels for wide rows (Mistral 5 Flash's 5,632 values): the SPEC_OPT path on
+/// n_in > 5120 too, and a warp a row past the preload kernels' widths; off, a matrix (DeepSeek-V4.1's wo_b, 8,192) keeps the
+/// kernel it had.
+void gemv_bf16_w_wide_default(bool on);
 /// moex: an engine's default for the FP8 warp kernels' inline decode of every weight (for matrices whose blocks mostly hold an
 /// exponent-0 code - Mistral 5's exact zeros; the same values). Off: the kernels as before. STRATA_X_FP8_INLINE=0/1 overrides.
 void gemv_fp8_marked_inline_default(bool on);
@@ -245,9 +254,10 @@ void gemv_fp8_w(const uint8_t* W, const uint8_t* S, const float* x, float* y, in
 bool gemv_pair_w(const void* Wa, const uint8_t* Sa, bool a_fp8, float* ya, int na, const void* Wb, const uint8_t* Sb, bool b_fp8,
                  float* yb, int nb, const float* x, int n_in, int T, void* stream);
 /// moex (the Mistral 5 hill-climb): y_k = W_k x for 2 .. kMultiMax matrices of one input (T columns of n_in) in ONE launch,
-/// each segment's rows by the code of the kernel its own gemv_bf16_w / gemv_fp8_w call would run - the same bits; false
-/// (nothing launched) where that kernel is another (BF16: no preload, STRATA_DSV41_SPEC_OPT, n_in past the preload's; FP8:
-/// T > 2, an FP8_MMA mode, the row kernels, no inline decode) or STRATA_X_MULTI=0: the caller runs the calls
+/// each segment's rows by the code of the kernel its own gemv_bf16_w / gemv_fp8_w call would run - the same bits (not under
+/// STRATA_X_FP8_MMA=4: its fused kernels are sized for the segments together, rounding only against the separate calls);
+/// false (nothing launched) where that kernel is another (BF16: no preload, n_in past the kernels' widths; FP8: FP8_MMA=1/2,
+/// the row kernels, no inline decode) or STRATA_X_MULTI=0: the caller runs the calls
 constexpr int kMultiMax = 6;
 struct MultiSeg {
     const void* W;      ///< BF16 values or FP8 codes, n_out x n_in row-major
@@ -258,12 +268,16 @@ struct MultiSeg {
 };
 bool gemv_bf16_multi(const MultiSeg* sg, int n, const float* x, int n_in, int T, void* stream);
 bool gemv_fp8_multi(const MultiSeg* sg, int n, const float* x, int n_in, int T, void* stream);
+/// The same over BF16 and FP8 matrices together (sg[k].S != nullptr: FP8, else BF16): the separate calls' bits with no FP8_MMA
+/// mode and with 3; under FP8_MMA=4 rounding only, as above.
+bool gemv_mixed_multi(const MultiSeg* sg, int n, const float* x, int n_in, int T, void* stream);
 /// moex (DSV41_BACKLOG #138): H groups of the above in one launch - group h takes W / S / x / y at its own offset
 /// (n_out x n_in weights, T x n_in input, T x n_out output), each group's rows bitwise its own call's (not under
 /// STRATA_X_FP8_MMA=4's one-row kernels).  T 1..8.  Optional `gate` (T == 1 only, length H * n_out): multiplies each output
-/// by sigmoid(gate) in place (opt-in STRATA_ERNIE_FUSE=1).
-void gemv_fp8_heads(const uint8_t* W, const uint8_t* S, const float* x, float* y, int n_in, int n_out, int T, int H,
-                    void* stream, const float* gate = nullptr);
+/// by sigmoid(gate) in place (opt-in STRATA_ERNIE_FUSE=1).  When `row_major_out` is true (T >= 2, H > 1), writes y as
+/// [T, H * n_out] directly (eliminating permute_abc after grouped wo_a; returns false only if unsupported).
+bool gemv_fp8_heads(const uint8_t* W, const uint8_t* S, const float* x, float* y, int n_in, int n_out, int T, int H,
+                    void* stream, const float* gate = nullptr, bool row_major_out = false);
 /// n FP8 values (row-major, a scale for every 32) widened to F32, exactly as bf16_widen widens their BF16 copies
 void fp8_widen(const uint8_t* src, const uint8_t* S, float* dst, size_t n, void* stream);
 /// moex (ERNIE55_PLAN, opt-in STRATA_X_TC3=1): the same values as BF16 (exact: fp8_widen's floats have zero low halves)
@@ -284,6 +298,8 @@ void gemv_f32_split_part(const float* W, const float* x, float* part, int n_in, 
 void markov_step(const float* w2, const float* w1, const int32_t* d_prev, int rank, int V, float* li, void* stream);
 /// BF16 variant of markov_step (w2 & w1 stored as BF16 [V, rank], half VRAM & bandwidth; STRATA_DSV41_DSPARK_BF16_MARKOV=1)
 void markov_step_bf16(const uint16_t* w2, const uint16_t* w1, const int32_t* d_prev, int rank, int V, float* li, void* stream);
+/// Opt-in Q4_0 w2 variant of markov_step (w2 stored as Q4_0 [V, rank/32], w1 BF16 [V, rank]; STRATA_DSV41_DSPARK_Q4_MARKOV=1).
+void markov_step_q4_0(const void* w2_q4, const uint16_t* w1_bf16, const int32_t* d_prev, int rank, int V, float* li, void* stream);
 /// Gather DSpark confidence-head inputs cin[i] = [out[i, 0..n-1] | w1[dprev[i], 0..rank-1]] for i in 0..T-1 on device
 void dspark_conf_gather(const float* out, const float* w1, const int32_t* dprev, float* cin, int n, int rank, int T, void* stream);
 void dspark_conf_gather_bf16(const float* out, const uint16_t* w1, const int32_t* dprev, float* cin, int n, int rank, int T, void* stream);
@@ -339,6 +355,10 @@ void scatter_rows(const float* src, float* dst, const int32_t* rows, int n, int 
 void swiglu_clamp_split(const float* gu, float* h, int64_t rows, int nf, float limit, void* stream);
 /// The same in place: row r's SwiGLU over its gate half (row stride `ld` floats; 0: 2 nf).
 void swiglu_clamp_inplace(float* gu, int64_t rows, int nf, float limit, void* stream, int64_t ld = 0);
+/// Fused exact SwiGLU/SiTU-GLU/post-SiLU clamp + MMQ block_q8_1_mmq quantization (D4 / DS4 / D2S6 layouts).
+/// Bit-exact with swiglu_clamp_{split,inplace} + mmq::quantize; returns false if d_type or nf is unsupported.
+bool swiglu_clamp_quant_mmq(const float* gu, int64_t ld_gu, void* out_mmq_q8_1, int d_type, int rows, int nf, float limit,
+                            bool post_silu, void* stream);
 /// out[t] = sum_j weights[t][j] * Dm[inv[t*k + j]] + shared[t] (shared may be null): expert rows sorted by expert
 /// (the prompt path's order) back to their tokens.
 void moe_combine_rows(const float* Dm, const int32_t* inv, const float* weights, const float* shared, float* out, int n,

@@ -50,6 +50,11 @@
 
 namespace strata::x {
 
+Engine::Impl::Dspark::Dspark() = default;
+Engine::Impl::Dspark::~Dspark() {
+    if (w1_host) cudaFreeHost(w1_host);
+}
+
 namespace {
 bool dspark_graph_on() { return dsv41_dspark_graph_env(); }
 
@@ -1054,18 +1059,42 @@ bool Stage::dspark_vram_promote(std::string& err) {
     return true;
 }
 
+namespace {
+/// STRATA_X_DSPARK_TIMING=1: where a draft step's time goes, a line every 20 steps.  An overlapped step (async_tail) counts what
+/// the host spent on it: its launch and the wait at its finish, not the upkeep between the two
+bool draft_timing_on() {
+    static const bool on = std::getenv("STRATA_X_DSPARK_TIMING") != nullptr;
+    return on;
+}
+void draft_timing_note(int T, const char* how, double all, double pool, double markov, const Engine::Impl::Dspark::Vram* dv) {
+    static double t_all = 0, t_pool = 0, t_markov = 0;
+    static int cnt = 0;
+    t_all += all;
+    t_pool += pool;
+    t_markov += markov;
+    if (++cnt % 20 == 0)
+        fprintf(stderr, "strata-x: DSpark draft step (%d positions%s): %.1f ms, of which its experts on the CPU %.1f ms, the Markov "
+                        "head %.1f ms (mean of %d)\n", T, how, t_all / cnt, t_pool / cnt, t_markov / cnt, cnt);
+    if (dv && cnt % 100 == 0)
+        fprintf(stderr, "strata-x: DSpark experts in VRAM: %lld of %lld routed pairs on the GPU, %lld of %lld blocks with no "
+                        "CPU expert, %lld uploads\n",
+                (long long) dv->hit_pairs, (long long) (dv->hit_pairs + dv->miss_pairs), (long long) dv->blocks_gpu,
+                (long long) dv->blocks, (long long) dv->uploads);
+}
+}  // namespace
+
 /// llama.cpp's draft(): the noise block [anchor, mask x (n - 1)] at positions pos.. through the drafter (graph_dsv4, the token
 /// batch: hc_init, three blocks with non-causal attention, the head reduce, its output norm, the trunk's output head), then the
 /// Markov head along the block (build_dspark_markov_head: prev = the anchor; logits_i + w2 . w1[prev]; prev = their argmax) -
 /// the drafts are the argmaxes (llama.cpp's draft sampler, top-k 10, reads its top candidate) with their probabilities.
-bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& err, float early_conf, float early_cum) {
+bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& err, float early_conf, float early_cum,
+                         bool async_tail) {
+    dsp_pend_async = false;
     Engine::Impl::Dspark& d = *m.dsp;
-    static const bool timing = std::getenv("STRATA_X_DSPARK_TIMING") != nullptr;   // where a draft step's time goes
+    const bool timing = draft_timing_on();
     // (opt-in STRATA_SSD_DSPARK_EARLY=1 / STRATA_DSV41_DSPARK_EARLY=1, the SSD switches' rule; Inkling 2's drafter reads the
     // same name: there its cost gate's stop, here the confidence cut's)
     static const bool early_env = ssd_policy::ssd_env_flag("DSPARK_EARLY", false);
-    static double t_all = 0, t_pool = 0, t_markov = 0;
-    static int t_cnt = 0;
     const auto t_start = clk::now();
     const double pool0 = st.ms_pool;
     const int n = (int) hp.n_embd, V = (int) hp.n_vocab, T = std::min(n_draft, std::min(d.block, kTmax));
@@ -1111,7 +1140,8 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
             copy_f32(reinterpret_cast<const float*>(dsp_tok_d), reinterpret_cast<float*>(dsp_dprev), 1, s);
             for (int i = 0; i < T; ++i) {
                 float* li = dsp_logits + (size_t) i * V;
-                if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
+                if (d.w2_q4 && d.w1_bf16) markov_step_q4_0(d.w2_q4, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
+                else if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
                 else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
                 if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);   // ERNIE-5.5: MultiMax after Markov bias, before sampling
                 if (spec_prob_on && spec_q_d)
@@ -1403,7 +1433,17 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                     std::atomic_thread_fence(std::memory_order_release);
                     *db_flag = ++host_flag;
                 }
-                if (!unsplit_head_in_gx2 || do_early) {
+                const auto t_mk = clk::now();
+                int produced = T;
+                if (do_early) {
+                    // moex (opt-in DSPARK_EARLY): the chain step by step, ended where the confidence cut will end the window.  A
+                    // draft's confidence comes from its own row and the draft before it, so it is known a step ahead: a draft
+                    // that falls to the cut is not made.  The first draft always is, as without the switch: the prompt lookup
+                    // asks whether it agrees (spec_decode).  The windows are those of the whole block, whose loop ends at the
+                    // same draft
+                    produced = 0;
+                    float cum = 1.0f;
+                    copy_f32(reinterpret_cast<const float*>(dsp_tok_d), reinterpret_cast<float*>(dsp_dprev), 1, s);
                     if (m.draft_q4_on || m.head_lo > 0) {
                         lm_head_draft(h, dsp_logits, T);
                     } else if (m.output.type == GGML_TYPE_BF16) {
@@ -1412,16 +1452,22 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                         quant(h, xq, n, T);
                         mm_t(m.output, xq, dsp_logits, T);
                     }
-                }
-                const auto t_mk = clk::now();
-                int produced = T;
-                if (do_early) {
-                    produced = 0;
-                    float cum = 1.0f;
-                    copy_f32(reinterpret_cast<const float*>(dsp_tok_d), reinterpret_cast<float*>(dsp_dprev), 1, s);
+                    auto conf_of = [&](int i) {   // draft i's confidence, from the draft before it (dsp_dprev[i])
+                        if (d.w1_bf16) dspark_conf_gather_bf16(out + (size_t) i * n, d.w1_bf16, dsp_dprev + i, dsp_cin, n, (int) d.rank, 1, s);
+                        else dspark_conf_gather(out + (size_t) i * n, d.w1, dsp_dprev + i, dsp_cin, n, (int) d.rank, 1, s);
+                        gemv_t(d.conf.f(), dsp_cin, dsp_cout + i, (int) (n + d.rank), 1, 1);
+                        store_mapped(dsp_cout + i, dsp_conf_d + i, 1, s);
+                    };
+                    auto cut_at = [&](int i) {   // ... read once the stream has synced, against the cut of the window's loop
+                        dsp_conf[i] = *(volatile float*) (dsp_conf_h + i);
+                        const float c = 1.0f / (1.0f + std::exp(-dsp_conf[i]));
+                        return c < early_conf || (cum *= c) < early_cum;
+                    };
+                    conf_of(0);
                     for (int i = 0; i < T; ++i) {
                         float* li = dsp_logits + (size_t) i * V;
-                        if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
+                        if (d.w2_q4 && d.w1_bf16) markov_step_q4_0(d.w2_q4, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
+                        else if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
                         else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
                         if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);
                         if (spec_prob_on && spec_q_d)
@@ -1434,26 +1480,43 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                                                                   dsp_cell_d + i, cd_scratch, dsp_dprev + i + 1, dsp_dprob + i, s);
                         else
                             argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s, dsp_ap_scratch);
-                        if (d.w1_bf16) dspark_conf_gather_bf16(out + (size_t) i * n, d.w1_bf16, dsp_dprev + i, dsp_cin, n, (int) d.rank, 1, s);
-                        else dspark_conf_gather(out + (size_t) i * n, d.w1, dsp_dprev + i, dsp_cin, n, (int) d.rank, 1, s);
-                        gemv_t(d.conf.f(), dsp_cin, dsp_cout + i, (int) (n + d.rank), 1, 1);
-                        store_mapped(dsp_cout + i, dsp_conf_d + i, 1, s);
                         store_mapped(reinterpret_cast<const float*>(dsp_dprev + 1 + i), reinterpret_cast<float*>(dsp_tok_d + 1 + i), 1, s);
                         store_mapped(dsp_dprob + i, dsp_prob_d + i, 1, s);
+                        if (i + 1 < T) conf_of(i + 1);   // (in the same wait)
                         if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "DSpark: the Markov head failed");
                         dsp_tok[i] = *(volatile int32_t*) (dsp_tok_h + 1 + i);
                         dsp_prob[i] = *(volatile float*) (dsp_prob_h + i);
-                        dsp_conf[i] = *(volatile float*) (dsp_conf_h + i);
                         produced = i + 1;
-                        const float c = 1.0f / (1.0f + std::exp(-dsp_conf[i]));
-                        if (c < early_conf || (cum *= c) < early_cum) break;
+                        if (i == 0 && cut_at(0)) break;
+                        if (i + 1 < T && cut_at(i + 1)) break;
                     }
                 } else {
+                    if (!unsplit_head_in_gx2) {
+                        if (m.draft_q4_on || m.head_lo > 0) {
+                            lm_head_draft(h, dsp_logits, T);
+                        } else if (m.output.type == GGML_TYPE_BF16) {
+                            gemv_dt(m.output, h, dsp_logits, (int) n, (int) hp.n_vocab, T);
+                        } else {
+                            quant(h, xq, n, T);
+                            mm_t(m.output, xq, dsp_logits, T);
+                        }
+                    }
                     if (dsp_gx2.count(key2)) {
                         if (cudaGraphLaunch(dsp_gx2[key2], s) != cudaSuccess)
                             return m.fail(err, "DSpark: Markov graph launch failed");
                     } else {
                         emit_markov_ops();
+                    }
+                    if (async_tail) {
+                        dsp_pend_async = true;
+                        dsp_pend_T = T;
+                        dsp_pend_anchor = anchor;
+                        dsp_pend_pos = pos;
+                        dsp_pend_dv = dv_on;
+                        dsp_pend_ms = ms_since(t_start);
+                        dsp_pend_pool = st.ms_pool - pool0;
+                        dsp_pend_mk = ms_since(t_mk);
+                        return true;
                     }
                     if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "DSpark: the Markov head failed");
                     for (int i = 0; i < T; ++i) {
@@ -1470,20 +1533,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                     for (int i = 0; i < produced; ++i) fprintf(stderr, " %d:%.3f", dsp_tok[i], dsp_prob[i]);
                     fprintf(stderr, "\n");
                 }
-                if (timing) {
-                    t_markov += ms_since(t_mk);
-                    t_pool += st.ms_pool - pool0;
-                    t_all += dsp_last_ms;
-                    if (++t_cnt % 20 == 0)
-                        fprintf(stderr, "strata-x: DSpark draft step (%d positions, graph): %.1f ms, of which its experts on the CPU %.1f ms, "
-                                        "the Markov head %.1f ms (mean of %d)\n",
-                                T, t_all / t_cnt, t_pool / t_cnt, t_markov / t_cnt, t_cnt);
-                    if (dv_on && t_cnt % 100 == 0)
-                        fprintf(stderr, "strata-x: DSpark experts in VRAM: %lld of %lld routed pairs on the GPU, %lld of %lld blocks with no "
-                                        "CPU expert, %lld uploads\n",
-                                (long long) dv.hit_pairs, (long long) (dv.hit_pairs + dv.miss_pairs), (long long) dv.blocks_gpu,
-                                (long long) dv.blocks, (long long) dv.uploads);
-                }
+                if (timing) draft_timing_note(T, ", graph", dsp_last_ms, st.ms_pool - pool0, ms_since(t_mk), dv_on ? &dv : nullptr);
                 dsp_n = produced;
             } catch (const std::exception& e) {
                 return m.fail(err, std::string("DSpark draft (graph): ") + e.what());
@@ -1550,7 +1600,8 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                 float cum = 1.0f;
                 for (int i = 0; i < T; ++i) {
                     float* li = dsp_logits + (size_t) i * V;
-                    if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
+                    if (d.w2_q4 && d.w1_bf16) markov_step_q4_0(d.w2_q4, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
+                    else if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
                     else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
                     if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);
                     if (spec_prob_on && spec_q_d)
@@ -1581,7 +1632,8 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
             } else {
                 for (int i = 0; i < T; ++i) {
                     float* li = dsp_logits + (size_t) i * V;
-                    if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
+                    if (d.w2_q4 && d.w1_bf16) markov_step_q4_0(d.w2_q4, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
+                    else if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
                     else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
                     if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);
                     if (spec_prob_on && spec_q_d)
@@ -1616,7 +1668,8 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
             cudaMemcpyAsync(dsp_dprev, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, s);
             for (int i = 0; i < T; ++i) {
                 float* li = dsp_logits + (size_t) i * V;
-                if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
+                if (d.w2_q4 && d.w1_bf16) markov_step_q4_0(d.w2_q4, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
+                else if (d.w2_bf16 && d.w1_bf16) markov_step_bf16(d.w2_bf16, d.w1_bf16, dsp_dprev + i, (int) d.rank, V, li, s);
                 else markov_step(d.w2, d.w1, dsp_dprev + i, (int) d.rank, V, li, s);
                 if (d.ernie) ernie_multimax_w(li, V, 1, V, m.mmax, s);
                 argmax_prob_w(li, V, dsp_dprev + i + 1, dsp_dprob + i, 1, s, dsp_ap_scratch);
@@ -1634,7 +1687,7 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
                     for (int i = 0; i < T; ++i) {
                         const int32_t pv = i == 0 ? anchor : dsp_tok[i - 1];
                         cudaMemcpyAsync(dsp_cin + (size_t) i * R2 + n, d.w1 + (size_t) pv * d.rank, (size_t) d.rank * sizeof(float),
-                                        cudaMemcpyDeviceToDevice, s);
+                                        d.w1_host ? cudaMemcpyDefault : cudaMemcpyDeviceToDevice, s);   // (W1_HOST: w1 is mapped RAM)
                     }
                 }
                 gemv_t(d.conf.f(), dsp_cin, dsp_cout, R2, 1, T);
@@ -1650,18 +1703,38 @@ bool Stage::dspark_draft(int32_t anchor, int64_t pos, int n_draft, std::string& 
             for (int i = 0; i < dsp_n; ++i) fprintf(stderr, " %d:%.3f", dsp_tok[i], dsp_prob[i]);
             fprintf(stderr, "\n");
         }
-        if (timing) {
-            t_markov += ms_since(t_mk);
-            t_pool += st.ms_pool - pool0;
-            t_all += dsp_last_ms;
-            if (++t_cnt % 20 == 0)
-                fprintf(stderr, "strata-x: DSpark draft step (%d positions): %.1f ms, of which its experts on the CPU %.1f ms, the "
-                                "Markov head %.1f ms (mean of %d)\n", T, t_all / t_cnt, t_pool / t_cnt, t_markov / t_cnt, t_cnt);
-        }
+        if (timing) draft_timing_note(T, "", dsp_last_ms, st.ms_pool - pool0, ms_since(t_mk), nullptr);
     } catch (const std::exception& e) {
         attn_noncausal = attn_block = false;
         return m.fail(err, std::string("DSpark draft: ") + e.what());
     }
+    return true;
+}
+
+bool Stage::dspark_draft_finish(std::string& err) {
+    if (!dsp_pend_async) return true;
+    dsp_pend_async = false;
+    const auto t_fin = clk::now();
+    m.set_dev(dev);
+    if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "DSpark: the Markov head failed");
+    const int T = dsp_pend_T;
+    for (int i = 0; i < T; ++i) {
+        dsp_tok[i] = *(volatile int32_t*) (dsp_tok_h + 1 + i);
+        dsp_prob[i] = *(volatile float*) (dsp_prob_h + i);
+        dsp_conf[i] = *(volatile float*) (dsp_conf_h + i);
+    }
+    const double ms_fin = ms_since(t_fin);
+    dsp_last_ms = dsp_pend_ms + ms_fin;   // (the host's part - its launch and this wait: the rest ran behind the upkeep; the gate's cost)
+    if (dsp_pend_dv && !dspark_vram_promote(err)) return false;
+    if (draft_timing_on())
+        draft_timing_note(T, ", graph, overlapped", dsp_last_ms, dsp_pend_pool, dsp_pend_mk + ms_fin, dsp_pend_dv ? &m.dsp->vram : nullptr);
+    static const bool print = std::getenv("STRATA_X_DSPARK_PRINT") != nullptr;
+    if (print) {
+        fprintf(stderr, "strata-x: DSpark round at %lld (anchor %d):", (long long) dsp_pend_pos, dsp_pend_anchor);
+        for (int i = 0; i < T; ++i) fprintf(stderr, " %d:%.3f", dsp_tok[i], dsp_prob[i]);
+        fprintf(stderr, "\n");
+    }
+    dsp_n = T;
     return true;
 }
 

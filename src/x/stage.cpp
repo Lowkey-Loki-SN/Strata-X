@@ -80,11 +80,15 @@ Stage::~Stage() {
             cudaEventSynchronize(e);
             cudaEventDestroy(e);
         }
-    for (void* p : {(void*) h_ids, (void*) h_grp, (void*) h_hand[0], (void*) h_hand[1], (void*) h_embd}) host_free(p);
+    for (void* p : {(void*) h_ids, (void*) h_grp, (void*) h_hand[0], (void*) h_hand[1], (void*) h_embd, (void*) lw_h_ids}) host_free(p);
+    for (cudaEvent_t e : lw_ev)
+        if (e) cudaEventDestroy(e);
     if (tok_buf) cudaFree(tok_buf);
     if (in_tok_h) cudaFreeHost(in_tok_h);
     if (!lmh_lent)   // (moex, §63: a host window's rows - not when the SSD cache lent them -, its copy streams and events)
         for (uint8_t* p : lmh) host_free(p);
+    lm_wave_free();
+    lm_mix_free();
     for (cudaStream_t cst : lm_cs)
         if (cst) cudaStreamDestroy(cst);
     for (auto* evs : {&lm_up_ev, &lm_done_ev, &lm_dn_ev})
@@ -162,7 +166,8 @@ struct Lay {   // carves 256-byte aligned buffers out of a region (base null: on
 };
 
 void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, uint8_t* base, int rows, int sub, size_t* bytes,
-                int cand_rows = 1, int ik_chunks = 0, int ik_blks = -1, int b3_chunks = 1, int m5_chunks = 1) {
+                int cand_rows = 1, int ik_chunks = 0, int ik_blks = -1, int b3_chunks = 1, int m5_chunks = 1,
+                int64_t m5_ctx = 0) {
     const int64_t n = hp.n_embd, H = hp.n_head, D = hp.hd_kda, din = H * D;
     const int64_t Lq = hp.q_lora, Lkv = hp.kv_lora, Dk = hp.k_mla, Dv = hp.v_mla, IH = hp.idx_heads, ID = hp.idx_dim;
     const int64_t max_in = max_proj_in(hp);
@@ -244,8 +249,9 @@ void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, ui
         x.dsel = c.take<int32_t>((size_t) (hp.v41 ? rows : sub) * hp.idx_topk);
         x.doa = c.take<float>((size_t) sub * hp.o_groups * hp.o_lora);
         x.doa_hm = c.take<float>((size_t) sub * hp.o_groups * hp.o_lora);
-        size_t ap = 0;   // the split-K partials: any batch of 1 .. 31 rows (a decode window, a chunk's last sub-batch)
-        for (int tt = 1; tt <= std::min(sub, 31); ++tt) ap = std::max(ap, dsv4_attn_scratch_bytes(tt));
+        size_t ap = 0;   // the split-K partials: any batch a call may hold (31 rows and fewer split by default; with
+                         // STRATA_DSV4_ATTN_SPLITS=auto more do on a GPU of more than 128 SMs)
+        for (int tt = 1; tt <= sub; ++tt) ap = std::max(ap, dsv4_attn_scratch_bytes(tt));
         x.dapart = c.take<float>(ap / sizeof(float) + 1);
         x.dhash = c.take<int32_t>((size_t) rows * hp.n_used);
         if (hp.v41) {   // taken after V4's buffers: a deepseek4 GGUF's layout is unchanged
@@ -265,6 +271,8 @@ void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, ui
             if (dsv41_cand_keys() && (cand_rows & 2) && hp.cand_src >= 0 && hp.cand_blocks > 0 && hp.cand_bsize > 0)
                 x.dckeys = c.take<uint32_t>((size_t) std::min(sub, kDsv41ScoreRows) *
                                             (size_t) dsv41_cand_key_stride((int) lid_rows, hp.cand_bsize));
+            if (lid_rows > 32768)
+                x.dsel_ws = c.take<uint32_t>((size_t) std::min(sub, kDsv41ScoreRows) * (size_t) kDsv4LidSelWsWords);
         }
     }
     if (hp.arch == Arch::hy4 || ernie) {   // hy4.cpp's buffers (H = n_head, the most heads a layer has)
@@ -344,12 +352,15 @@ void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, ui
         x.m5_iq = c.take<float>((size_t) sub * IH * ID);
         x.m5_ik = c.take<float>((size_t) sub * ID);
         x.m5_iw = c.take<float>((size_t) sub * IH);
-        x.m5_scores = c.take<float>((size_t) std::min(sub, 32) * (size_t) n_ctx);
+        const int64_t sc_ctx = (m5_ctx > 0 && sub > kTmax) ? std::min<int64_t>(n_ctx, m5_ctx) : n_ctx;
+        x.m5_scores_ctx = sc_ctx;
+        x.m5_scores = c.take<float>((size_t) std::min(sub, 32) * (size_t) sc_ctx);
         x.m5_sel = c.take<int32_t>((size_t) sub * hp.idx_topk);
         x.m5_sel_cnt = c.take<int32_t>((size_t) sub);
         x.m5_part = (sub <= kTmax && m5_chunks > 1)
                         ? c.take<float>((size_t) sub * (size_t) H * (size_t) m5_chunks * (size_t) (hp.hd_k + 2))
                         : nullptr;
+        x.xq_hit = (sub <= kTmax) ? c.take<uint8_t>(kn::native_q8_1_bytes((int) (hp.ex() * sub))) : nullptr;
     }
     if (bytes) *bytes = c.off + 256;
 }
@@ -358,7 +369,7 @@ void carve_into(const Hparams& hp, int64_t n_ctx, int gqa_chunks, Scratch& x, ui
 size_t Stage::scratch_bytes(const Engine::Impl& m, int rows, int sub, int cand_rows, int ik_blks) {
     Scratch x;
     size_t b = 0;
-    carve_into(m.hp, m.opt.n_ctx, m.gqa_chunks, x, nullptr, rows, sub, &b, cand_rows, m.ik_chunks, ik_blks, m.b3_chunks, m.m5_chunks);
+    carve_into(m.hp, m.opt.n_ctx, m.gqa_chunks, x, nullptr, rows, sub, &b, cand_rows, m.ik_chunks, ik_blks, m.b3_chunks, m.m5_chunks, m.prompt_m5_ctx);
     return b;
 }
 
@@ -377,7 +388,7 @@ size_t Stage::lend_bytes(int64_t k) const {
 }
 
 void Stage::carve(Scratch& x, uint8_t* base, int rows, int sub) const {
-    carve_into(hp, opt.n_ctx, m.gqa_chunks, x, base, rows, sub, nullptr, cand_rows(), m.ik_chunks, ik_blk_cap(), m.b3_chunks, m.m5_chunks);
+    carve_into(hp, opt.n_ctx, m.gqa_chunks, x, base, rows, sub, nullptr, cand_rows(), m.ik_chunks, ik_blk_cap(), m.b3_chunks, m.m5_chunks, m.prompt_m5_ctx);
 }
 
 void Stage::use(const Scratch& x) {
@@ -392,7 +403,7 @@ void Stage::use(const Scratch& x) {
     dq = x.dq; dkv = x.dkv; dakv = x.dakv; dgs = x.dgs; dlakv = x.dlakv; dlgs = x.dlgs; diq = x.diq; dw = x.dw;
     dscore = x.dscore; datt = x.datt; doa = x.doa; doa_hm = x.doa_hm; dapart = x.dapart; dsel = x.dsel; dhash = x.dhash;
     cpre = x.cpre; dlat = x.dlat; dik = x.dik; dcand = x.dcand; cpre_b = x.cpre_b;
-    dclist = x.dclist; dccount = x.dccount; dckeys = x.dckeys;
+    dclist = x.dclist; dccount = x.dccount; dckeys = x.dckeys; dsel_ws = x.dsel_ws;
     hqf = x.hqf; hgate = x.hgate; hkv = x.hkv; hiv = x.hiv; hxl = x.hxl; hml = x.hml; hegr = x.hegr; hegkv = x.hegkv; hpart = x.hpart;
     ecnt = x.ecnt;
     ik_blk = x.ik_blk; ik_mix = x.ik_mix; ik_q = x.ik_q; ik_k = x.ik_k; ik_v = x.ik_v;
@@ -401,6 +412,7 @@ void Stage::use(const Scratch& x) {
     m5_sc_x = x.m5_sc_x; m5_qkv = x.m5_qkv; m5_qkv_c = x.m5_qkv_c; m5_gate = x.m5_gate; m5_decay = x.m5_decay;
     m5_beta = x.m5_beta; m5_o = x.m5_o; m5_k = x.m5_k; m5_v = x.m5_v; m5_iq = x.m5_iq; m5_ik = x.m5_ik;
     m5_iw = x.m5_iw; m5_scores = x.m5_scores; m5_part = x.m5_part; m5_sel = x.m5_sel; m5_sel_cnt = x.m5_sel_cnt;
+    xq_hit = x.xq_hit; m5_scores_ctx = x.m5_scores_ctx;
     SB = x.sub;
 }
 
@@ -555,48 +567,65 @@ void Stage::mmq_dense(const DT& w, const float* x, float* y_, int T) {
     mmq_dense_q(w, y_, T);
 }
 
-void Stage::pj(const DT& w, const float* x, const void* xqn, float* y_, int T) {
+void Stage::pj(const DT& w, const float* x, const void* xqn, float* y_, int T, int ldy) {
     // moex (the GGUF set): an F32 / BF16 matrix - llama.cpp's lossless set keeps DeepSeek-V4.1's FP8 projections so, exactly - by
     // gemv_dt on the F32 input (the release's weights, F32 arithmetic); the quantized ones as before
     if (w.type == 0 || w.type == GGML_TYPE_BF16 || w.type == kDtFP8) {   // (moex §70: or those FP8 values, STRATA_DSV41_DENSE_FP8)
-        gemv_dt(w, x, y_, (int) w.n_in(), (int) w.n_out(), T);
+        gemv_dt(w, x, y_, (int) w.n_in(), (int) w.n_out(), T, ldy);
         return;
     }
+    if (ldy > 0 && ldy != (int) w.n_out()) throw std::runtime_error("pj: a quantized matrix writes its rows one after another");
     if (T > kTmax && mmq_ok(w)) mmq_dense(w, x, y_, T);
     else mm_t(w, xqn, y_, T);
 }
 
 bool Stage::pj_multi(int T, const float* x, std::initializer_list<PjOut> ps) {
-    // (pj -> gemv_dt -> gemv_bf16_w / gemv_fp8_w for a BF16 / FP8 matrix in a decode window: the launchers check the rest)
+    // (pj -> gemv_dt -> gemv_bf16_w / gemv_fp8_w for BF16 / FP8 matrices in a decode window: the launchers check the rest)
     if (T < 1 || T > kTmax || ps.size() < 2 || ps.size() > (size_t) kMultiMax) return false;
     MultiSeg sg[kMultiMax];
-    int n = 0, type = -1, n_in = -1;
+    int n = 0, n_in = -1;
+    bool has_bf16 = false, has_fp8 = false;
     for (const auto& p : ps) {
         const DT* w = p.w;
         if (!w || !*w || (w->type != GGML_TYPE_BF16 && w->type != kDtFP8)) return false;
-        if (type >= 0 && w->type != type) return false;
         if (n_in >= 0 && (int) w->n_in() != n_in) return false;
-        type = w->type;
         n_in = (int) w->n_in();
-        sg[n++] = MultiSeg{w->d, static_cast<const uint8_t*>(w->s), p.y, (int) w->n_out(), p.ldy};
+        if (w->type == GGML_TYPE_BF16) has_bf16 = true;
+        else has_fp8 = true;
+        sg[n++] = MultiSeg{w->d, w->type == kDtFP8 ? static_cast<const uint8_t*>(w->s) : nullptr, p.y, (int) w->n_out(), p.ldy};
     }
-    return type == GGML_TYPE_BF16 ? gemv_bf16_multi(sg, n, x, n_in, T, s) : gemv_fp8_multi(sg, n, x, n_in, T, s);
+    if (has_bf16 && has_fp8) return gemv_mixed_multi(sg, n, x, n_in, T, s);
+    return has_bf16 ? gemv_bf16_multi(sg, n, x, n_in, T, s) : gemv_fp8_multi(sg, n, x, n_in, T, s);
 }
 
-void Stage::gemv_t(const float* W, const float* x, float* y_, int n_in, int n_out, int T) {
+namespace {
+/// A plain kernel's T rows at y's stride: the kernels write their rows one after another, so a wider stride goes a token at a time
+template <class Run>
+void rows_at(float* y, int n_out, int ldc, int T, Run&& run) {
+    if (ldc == n_out) run(0, T, y);
+    else
+        for (int t = 0; t < T; ++t) run(t, 1, y + (size_t) t * ldc);
+}
+}  // namespace
+
+void Stage::gemv_t(const float* W, const float* x, float* y_, int n_in, int n_out, int T, int ldy) {
+    const int ldc = ldy > 0 ? ldy : n_out;
+    auto plain = [&] {
+        rows_at(y_, n_out, ldc, T, [&](int t0, int nt, float* y) { gemv_f32_w(W, x + (size_t) t0 * n_in, y, n_in, n_out, nt, s); });
+    };
     if (T <= kTmax || !blas) {
-        gemv_f32_w(W, x, y_, n_in, n_out, T, s);
+        plain();
         return;
     }
-    // row-major y (T, n_out) = x (T, n_in) W^T, W row-major (n_out, n_in): column-major y^T = W^T' x^T'
+    // row-major y (T, ldc) = x (T, n_in) W^T, W row-major (n_out, n_in): column-major y^T = W^T' x^T'
     cublasHandle_t hb = (cublasHandle_t) blas;
     const float one = 1.0f, zero = 0.0f;
     if (cublasSetStream(hb, s) != CUBLAS_STATUS_SUCCESS ||
-        cublasSgemm(hb, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &one, W, n_in, x, n_in, &zero, y_, n_out) != CUBLAS_STATUS_SUCCESS) {
+        cublasSgemm(hb, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &one, W, n_in, x, n_in, &zero, y_, ldc) != CUBLAS_STATUS_SUCCESS) {
         // a GEMM cuBLAS refused left y_ as it was (the routers' logits of an earlier chunk): the plain kernel instead
         static std::atomic<int> said{0};
         if (said.fetch_add(1) == 0) fprintf(stderr, "strata-x: cuBLAS refused an F32 GEMM (%d x %d x %d): the plain kernel ran it\n", n_out, T, n_in);
-        gemv_f32_w(W, x, y_, n_in, n_out, T, s);
+        plain();
     }
 }
 
@@ -622,7 +651,8 @@ void split_bf16_planes(const float* x, uint16_t* parts, size_t n, int planes, cu
 }
 }  // namespace
 
-void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out, int T) {
+void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out, int T, int ldy) {
+    const int ldc = ldy > 0 ? ldy : n_out;
     // moex (ERNIE55_PLAN, the hill-climb; opt-in STRATA_X_TC3=1): a prompt sub-batch's BF16 / FP8 projection on the tensor
     // cores - the weights' exact BF16 values (FP8: fp8_bf16), x split into 3/2/1 BF16 planes, GEMMs with F32 accumulation,
     // the small planes first (y = W lo; y += W mid; y += W hi).  The products are exact for 3 planes; the sums are F32 in
@@ -682,14 +712,32 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
                     wb = dst ? dst : reinterpret_cast<const uint16_t*>(sc);
                 }
                 uint16_t* xp = reinterpret_cast<uint16_t*>(sc + wbytes);
+                bool cached_x = false;
+                if (Tb == T && tc_x_src == x && tc_x_n == n_in && tc_x_T == T) {
+                    const size_t x_bytes = (((size_t) T * tok_xb) + 255) & ~(size_t) 255;
+                    const size_t w_sc = (w.type == kDtFP8 && (!wb || wb == reinterpret_cast<const uint16_t*>(sc) || d_wc_bad)) ? wbytes : 0;
+                    if (w_sc + x_bytes <= scb) {
+                        xp = reinterpret_cast<uint16_t*>(sc + scb - x_bytes);
+                        cached_x = true;
+                    }
+                }
+                if (!cached_x) tc_x_ready = false;
                 bool ok = cublasSetStream(hb, s) == CUBLAS_STATUS_SUCCESS;
                 for (int t0 = 0; ok && t0 < T; t0 += Tb) {
                     const int nt = std::min(Tb, T - t0);
-                    split_bf16_planes(x + (size_t) t0 * n_in, xp, (size_t) nt * n_in, tc_planes, s);
+                    if (cached_x) {
+                        if (!tc_x_ready || tc_x_planes != tc_planes) {
+                            split_bf16_planes(x, xp, (size_t) nt * n_in, tc_planes, s);
+                            tc_x_ready = true;
+                            tc_x_planes = tc_planes;
+                        }
+                    } else {
+                        split_bf16_planes(x + (size_t) t0 * n_in, xp, (size_t) nt * n_in, tc_planes, s);
+                    }
                     for (int p = tc_planes - 1; ok && p >= 0; --p)
                         ok = cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, n_out, nt, n_in, &one, wb, CUDA_R_16BF, n_in,
                                           xp + (size_t) p * nt * n_in, CUDA_R_16BF, n_in, p == tc_planes - 1 ? &zero : &one,
-                                          y_ + (size_t) t0 * n_out, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F,
+                                          y_ + (size_t) t0 * ldc, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F,
                                           CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
                 }
                 if (ok) return;
@@ -697,6 +745,7 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
                 if (said.fetch_add(1) == 0) fprintf(stderr, "strata-x: cuBLAS refused a BF16 GEMM (STRATA_X_TC3): the F32 path ran it\n");
             }
         } else if (tiles && w.type == kDtFP8 && row_wb > 0 && scb >= 64 * row_wb + (size_t) min_tb * tok_xb) {
+            tc_x_ready = false;
             // Case 2: huge FP8 matrix (e.g. engram_kv 6144x25600 = 300 MiB > 192 MiB scratch): tile both tokens Tb and output rows R.
             size_t max_tb = std::min<size_t>((size_t) T, (scb / 2) / tok_xb);
             if (max_tb < (size_t) T && max_tb >= 64) max_tb &= ~(size_t) 63;
@@ -722,7 +771,7 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
                         for (int p = tc_planes - 1; ok && p >= 0; --p)
                             ok = cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, nr, nt, n_in, &one, wb, CUDA_R_16BF, n_in,
                                               xp + (size_t) p * nt * n_in, CUDA_R_16BF, n_in, p == tc_planes - 1 ? &zero : &one,
-                                              y_ + (size_t) t0 * n_out + r0, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F,
+                                              y_ + (size_t) t0 * ldc + r0, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F,
                                               CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
                     }
                 }
@@ -735,15 +784,20 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
     if (w.type == kDtFP8) {   // moex (DSV41_PLAN §70): the BF16 path below, step for step, from the FP8 copy of the same values
         const uint8_t* wq = static_cast<const uint8_t*>(w.d);
         const uint8_t* ws = static_cast<const uint8_t*>(w.s);
+        auto plain = [&] {
+            rows_at(y_, n_out, ldc, T, [&](int t0, int nt, float* y) { gemv_fp8_w(wq, ws, x + (size_t) t0 * n_in, y, n_in, n_out, nt, s); });
+        };
         if (T <= kTmax || !blas || !bf16_f32 || bf16_f32_n < (size_t) n_in) {
-            gemv_fp8_w(wq, ws, x, y_, n_in, n_out, T, s);
+            plain();
             return;
         }
         if ((size_t) n_in * n_out <= bf16_f32_n) {
+            tc_x_ready = false;
             fp8_widen(wq, ws, bf16_f32, (size_t) n_in * n_out, s);
-            gemv_t(bf16_f32, x, y_, n_in, n_out, T);
+            gemv_t(bf16_f32, x, y_, n_in, n_out, T, ldy);
             return;
         }
+        tc_x_ready = false;
         cublasHandle_t hb = (cublasHandle_t) blas;
         const int R = (int) std::min<size_t>(bf16_f32_n / (size_t) n_in, (size_t) n_out);
         const float one = 1.0f, zero = 0.0f;
@@ -751,18 +805,18 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
             const int nr = std::min(R, n_out - r0);
             fp8_widen(wq + (size_t) r0 * n_in, ws + (size_t) r0 * (n_in / 32), bf16_f32, (size_t) nr * n_in, s);
             if (cublasSetStream(hb, s) != CUBLAS_STATUS_SUCCESS ||
-                cublasSgemm(hb, CUBLAS_OP_T, CUBLAS_OP_N, nr, T, n_in, &one, bf16_f32, n_in, x, n_in, &zero, y_ + r0, n_out) !=
+                cublasSgemm(hb, CUBLAS_OP_T, CUBLAS_OP_N, nr, T, n_in, &one, bf16_f32, n_in, x, n_in, &zero, y_ + r0, ldc) !=
                     CUBLAS_STATUS_SUCCESS) {
                 static std::atomic<int> said{0};
                 if (said.fetch_add(1) == 0) fprintf(stderr, "strata-x: cuBLAS refused a widened FP8 GEMM block: the plain kernel ran the matrix\n");
-                gemv_fp8_w(wq, ws, x, y_, n_in, n_out, T, s);
+                plain();
                 return;
             }
         }
         return;
     }
     if (w.type != GGML_TYPE_BF16) {
-        gemv_t(w.f(), x, y_, n_in, n_out, T);
+        gemv_t(w.f(), x, y_, n_in, n_out, T, ldy);
         return;
     }
     const uint16_t* wb = static_cast<const uint16_t*>(w.d);
@@ -774,17 +828,22 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
         gemv_bf16_w(wb, bf16_f32, y_, n_in, n_out, T, s);
         return;
     }
+    auto plain = [&] {
+        rows_at(y_, n_out, ldc, T, [&](int t0, int nt, float* y) { gemv_bf16_w(wb, x + (size_t) t0 * n_in, y, n_in, n_out, nt, s); });
+    };
     if (T <= kTmax || !blas || !bf16_f32 || bf16_f32_n < (size_t) n_in) {
-        gemv_bf16_w(wb, x, y_, n_in, n_out, T, s);
+        plain();
         return;
     }
     if ((size_t) n_in * n_out <= bf16_f32_n) {
+        tc_x_ready = false;
         bf16_widen(wb, bf16_f32, (size_t) n_in * n_out, s);   // (stream order: the GEMM before has read it)
-        gemv_t(bf16_f32, x, y_, n_in, n_out, T);
+        gemv_t(bf16_f32, x, y_, n_in, n_out, T, ldy);
         return;
     }
+    tc_x_ready = false;
     // moex (the GGUF set's BF16 projections): a matrix larger than the scratch (the engram's wkv, 157M values; the head, 662M)
-    // in blocks of rows - each block widened, then its output rows by one GEMM (y's leading dimension stays n_out)
+    // in blocks of rows - each block widened, then its output rows by one GEMM (y's leading dimension stays ldc)
     cublasHandle_t hb = (cublasHandle_t) blas;
     const int R = (int) std::min<size_t>(bf16_f32_n / (size_t) n_in, (size_t) n_out);
     const float one = 1.0f, zero = 0.0f;
@@ -792,17 +851,18 @@ void Stage::gemv_dt(const DT& w, const float* x, float* y_, int n_in, int n_out,
         const int nr = std::min(R, n_out - r0);
         bf16_widen(wb + (size_t) r0 * n_in, bf16_f32, (size_t) nr * n_in, s);
         if (cublasSetStream(hb, s) != CUBLAS_STATUS_SUCCESS ||
-            cublasSgemm(hb, CUBLAS_OP_T, CUBLAS_OP_N, nr, T, n_in, &one, bf16_f32, n_in, x, n_in, &zero, y_ + r0, n_out) !=
+            cublasSgemm(hb, CUBLAS_OP_T, CUBLAS_OP_N, nr, T, n_in, &one, bf16_f32, n_in, x, n_in, &zero, y_ + r0, ldc) !=
                 CUBLAS_STATUS_SUCCESS) {
             static std::atomic<int> said{0};
             if (said.fetch_add(1) == 0) fprintf(stderr, "strata-x: cuBLAS refused a widened BF16 GEMM block: the plain kernel ran the matrix\n");
-            gemv_bf16_w(wb, x, y_, n_in, n_out, T, s);
+            plain();
             return;
         }
     }
 }
 
-void Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_in, int n_out, int T, const float* gate) {
+bool Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_in, int n_out, int T, const float* gate,
+                     bool row_major_out) {
     if (gate && !(w.type == kDtFP8 && T == 1 && n_in % 32 == 0))   // (the gate rides gemv_fp8_heads, at one token only)
         throw std::runtime_error("heads_mm: a gate needs FP8 heads, one token and n_in a multiple of 32");
     if (w.type == 0 || w.type == GGML_TYPE_BF16 || w.type == kDtFP8) {   // moex (the GGUF set): each head's rows by gemv_dt on its F32 rows (head-major)
@@ -811,8 +871,8 @@ void Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_i
         // moex (DSV41_BACKLOG #138, DSV41_PLAN §75): the FP8 heads in one launch - the same rows, products and sums as the
         // loop below, which the eight separate launches of a decode layer cost ~14 us (§34's WOA_BATCH on Q8_0)
         if (f8 && T >= 1 && T <= 8 && n_in % 32 == 0) {
-            gemv_fp8_heads(static_cast<const uint8_t*>(w.d), static_cast<const uint8_t*>(w.s), x_hm, y_hm, n_in, n_out, T, H, s, gate);
-            return;
+            return gemv_fp8_heads(static_cast<const uint8_t*>(w.d), static_cast<const uint8_t*>(w.s), x_hm, y_hm, n_in,
+                                  n_out, T, H, s, gate, row_major_out);
         }
 #if !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)   // (CUDA only: the AMD compat layer has no strided-batched GEMM)
         // Opt-in STRATA_X_TC3_HEADS=1 (with STRATA_X_TC3 >= 1): the heads' prompt products as batched strided BF16 tensor-core
@@ -821,11 +881,39 @@ void Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_i
         static const bool tc3_heads = std::getenv("STRATA_X_TC3_HEADS") && std::getenv("STRATA_X_TC3_HEADS")[0] == '1';
         const int tc_planes = tc_planes_env();
         if (tc3_heads && tc_planes > 0 && T > kTmax && H > 1 && blas && bf16_f32 && (f8 || w.type == GGML_TYPE_BF16) && (!f8 || (n_in & 31) == 0)) {
+            tc_x_ready = false;
             const size_t scb = bf16_f32_n * sizeof(float);
             const size_t w_per_h = f8 ? (size_t) n_out * n_in * sizeof(uint16_t) : 0;
             const size_t x_per_h = (size_t) tc_planes * (size_t) T * n_in * sizeof(uint16_t);
-            const size_t per_h = w_per_h + x_per_h;
+            const size_t per_h = w_per_h + x_per_h;   // (with the weights cached too: the same batches, so the cache changes no bit)
             const int Hb = (per_h > 0 && scb > 256) ? std::min<int>(H, (int) ((scb - 256) / per_h)) : 0;
+            // The widened FP8 heads kept in wcache across a layer-major window's chunks: a chunk after the first widens none.
+            const size_t all_wbytes = f8 ? (((size_t) H * w_per_h + 255) & ~(size_t) 255) : 0;
+            uint16_t* wc_all = nullptr;
+            if (Hb >= 2 && f8 && wcache && lent > 0 && all_wbytes <= wcache_cap) {
+                bool hit = false;
+                for (const auto& en : wcache_ent)
+                    if (en.d == w.d && en.s == w.s && en.n_in == n_in && en.n_out == H * n_out) {
+                        wc_all = en.dst;
+                        hit = true;
+                        break;
+                    }
+                if (!hit) {
+                    if (wcache_used + all_wbytes > wcache_cap) {
+                        wcache_used = 0;
+                        wcache_ent.clear();
+                    }
+                    wc_all = reinterpret_cast<uint16_t*>(wcache + wcache_used);
+                    wcache_used += all_wbytes;
+                    wcache_ent.push_back({w.d, w.s, n_in, H * n_out, wc_all});
+                    fp8_bf16(static_cast<const uint8_t*>(w.d), static_cast<const uint8_t*>(w.s),
+                             wc_all, (size_t) H * n_out * n_in, s);
+                } else if (d_wc_bad && all_wbytes <= scb) {
+                    fp8_bf16(static_cast<const uint8_t*>(w.d), static_cast<const uint8_t*>(w.s),
+                             reinterpret_cast<uint16_t*>(bf16_f32), (size_t) H * n_out * n_in, s);
+                    words_diff(wc_all, bf16_f32, (int64_t) ((size_t) H * n_out * n_in / 2), d_wc_bad, s);
+                }
+            }
             if (Hb >= 2) {
                 cublasHandle_t hb_blas = (cublasHandle_t) blas;
                 const float one = 1.0f, zero = 0.0f;
@@ -833,9 +921,10 @@ void Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_i
                 bool ok = cublasSetStream(hb_blas, s) == CUBLAS_STATUS_SUCCESS;
                 for (int h0 = 0; ok && h0 < H; h0 += Hb) {
                     const int nh = std::min(Hb, H - h0);
-                    const size_t wb_bytes = f8 ? (((size_t) nh * w_per_h + 255) & ~(size_t) 255) : 0;
-                    const uint16_t* wb = static_cast<const uint16_t*>(w.d) + (size_t) h0 * n_out * n_in;
-                    if (f8) {
+                    const size_t wb_bytes = (f8 && !wc_all) ? (((size_t) nh * w_per_h + 255) & ~(size_t) 255) : 0;
+                    const uint16_t* wb = wc_all ? (wc_all + (size_t) h0 * n_out * n_in)
+                                                : (static_cast<const uint16_t*>(w.d) + (size_t) h0 * n_out * n_in);
+                    if (f8 && !wc_all) {
                         fp8_bf16(static_cast<const uint8_t*>(w.d) + (size_t) h0 * hb,
                                  static_cast<const uint8_t*>(w.s) + (size_t) h0 * (hb >> 5),
                                  reinterpret_cast<uint16_t*>(sc), (size_t) nh * n_out * n_in, s);
@@ -851,7 +940,7 @@ void Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_i
                                  p == tc_planes - 1 ? &zero : &one, y_hm + (size_t) h0 * T * n_out, CUDA_R_32F, n_out,
                                  (long long) T * n_out, nh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
                 }
-                if (ok) return;
+                if (ok) return false;
                 static std::atomic<int> said_b{0};
                 if (said_b.fetch_add(1) == 0)
                     fprintf(stderr, "strata-x: cuBLAS refused a batched BF16 heads GEMM (STRATA_X_TC3_HEADS): falling back to per-head loop\n");
@@ -868,7 +957,7 @@ void Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_i
             v.bytes = hb;
             gemv_dt(v, x_hm + (size_t) hh * T * n_in, y_hm + (size_t) hh * T * n_out, n_in, n_out, T);
         }
-        return;
+        return false;
     }
     const size_t head_w = (size_t) n_out * kn::native_mmvq_weight_bytes(w.type, n_in, 1);
     if (T > kTmax && mq && mb.xq && mmq::supported(w.type) && n_in % 256 == 0 && mmq::fits(w.type, n_out)) {
@@ -894,7 +983,7 @@ void Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_i
         p.dst = y_hm;
         p.ld_dst = n_out;
         mq->run(p, s);
-        return;
+        return false;
     }
     quant(x_hm, xq, H * T * n_in, 1);
     if (w.type == 8) {   // Q8_0: every head in one launch
@@ -912,6 +1001,7 @@ void Stage::heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_i
                                 n_in, n_out, std::min(kTmax, T - c0), s);
         }
     }
+    return false;
 }
 
 // ------------------------------------------------------------------ a layer's parts
@@ -977,7 +1067,7 @@ void Stage::mhc_half(int il, int T, const float* Rr, float* cur_r, float* coef_r
         float* cp_out = ((half & 1) ? cpre : cpre_b) + off;   // this half's: the next half's read
         cudaEventRecord(mix_fork, s);
         cudaStreamWaitEvent(s3, mix_fork, 0);
-        rms_norm(Rr, nullptr, flat, T, 4 * n, rms_eps(), s3);
+        if (!flat_valid) rms_norm(Rr, nullptr, flat, T, 4 * n, rms_eps(), s3);
         gemv_f32_split(fn.f(), flat, mixes, hc_part, 4 * n, 24, T, s3);
         mhc_coef_w(mixes, sc.f(), bs.f(), coef_r, hp.hc_eps, (int) hp.sinkhorn_iters, T, s3, cp_out);
         cudaEventRecord(mix_join, s3);
@@ -1254,7 +1344,8 @@ void Stage::mix_out(int il, int T, const float* x, float* Rr, const float* coef_
             mix_wait = false;
         }
         if (add_in || make_flat) {
-            mhc_post_rms_eo_w(x, add_in, Rr, coef_r, make_flat ? flat : nullptr, n, rms_eps(), T, s);
+            mhc_post_rms_eo_w(x, add_in, Rr, coef_r, make_flat ? flat : nullptr, n, rms_eps(), T, s,
+                              hp.arch == Arch::ernie);
             return;
         }
         mhc_post_w(x, Rr, coef_r, n, T, s);
@@ -1307,10 +1398,14 @@ void Stage::swiglu_ffn(int il, int T, const DT& gate, const DT& up, const DT& do
                               T == 1 && gate.type == kDtFP8 && up.type == kDtFP8 &&
                               gemv_pair_w(gate.d, static_cast<const uint8_t*>(gate.s), true, fg, nf,
                                           up.d, static_cast<const uint8_t*>(up.s), true, fu, nf, in, (int) hp.n_embd, T, s);
+        const bool fp8_multi = !fp8_pair && hp.arch == Arch::dsv4 && hp.v41 && T >= 2 && T <= kTmax && !m.rec &&
+                               gate.type == kDtFP8 && up.type == kDtFP8 &&
+                               pj_multi(T, in, {{&up, fu}, {&gate, fg}});
         const bool q8_pair_ok = (hp.arch == Arch::bailingmoe3 && T >= 2 && T <= kTmax) ||
                                 (hp.arch == Arch::dsv4 && hp.v41 && v41_pair && T >= 2 && T <= 3);
-        if (!fp8_pair && !(q8_pair_ok && gate.type == 8 && up.type == 8 &&
+        if (!fp8_pair && !fp8_multi && !(q8_pair_ok && gate.type == 8 && up.type == 8 &&
                            kn::native_mmvq_pair(8, gate.d, up.d, xq, fg, fu, (int) hp.n_embd, nf, T, s))) {
+            TcXScope tcx(*this, in, (int) hp.n_embd, T);
             pj(up, in, xq, fu, T);
             pj(gate, in, xq, fg, T);
         }
@@ -1328,7 +1423,7 @@ void Stage::swiglu_ffn(int il, int T, const DT& gate, const DT& up, const DT& do
 /// there by the shared expert), the clamped SwiGLU, down into `row_out`.
 void Stage::gpu_expert(int il, int t, const uint8_t* slot, float* row_out) {
     const kc::NativeFmt& f = L[(size_t) il].fmt;
-    const int n = (int) hp.ex(), nf = (int) hp.n_ff_exp;   // (Hy4-flash / Mistral 5: the latent's columns)
+    const int n = (int) hp.ex(), nf = (int) hp.ff_exp(il);   // (Hy4-flash / Mistral 5: the latent's columns)
     const uint8_t* xt = static_cast<const uint8_t*>(xq) + (size_t) t * q8(n);
     if (f.non_gated) {
         kn::native_mmvq(f.gu_type, slot, xt, eg, n, nf, 1, s);
@@ -1355,19 +1450,20 @@ bool Stage::moe_window(int il, int T, std::string& err) {
     const bool lat = (bool) l.r_down;   // (Hy4-flash's, ERNIE-5.5's, and Mistral 5's latent MoE)
     const int nx = lat ? (int) hp.ex() : n;
     const float* r_in = (hp.arch == Arch::mistral5 && l.m5_sc_norm) ? m5_sc_x : cur;
-    gemv_dt(l.gate_inp, r_in, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: its two routers' 2 E logits)
+    const bool fused_lat = lat && T <= kTmax && !m.rec && (int) l.gate_inp.n_out() == E &&
+                           pj_multi(T, r_in, {{&l.gate_inp, router}, {&l.r_down, hxl}});
+    if (!fused_lat) gemv_dt(l.gate_inp, r_in, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: its two routers' 2 E logits)
     probe("ffn_moe_logits", il, router, E);
     route(il, T, d_toks, m.route_pen_for(il));
     probe_i32("ffn_moe_topk", il, ids, k);
     probe("ffn_moe_weights_scaled", il, wts, 1, k);
-    if (lat) hy4_moe_in(il, T, r_in);
+    if (lat && !fused_lat) hy4_moe_in(il, T, r_in);
     cudaMemcpyAsync(m.h_x, lat ? hxl : cur, (size_t) T * nx * sizeof(float), cudaMemcpyDeviceToHost, s);
     if (m.ahead_from(il)) ahead_predict(il, T);   // DeepSeek-V4.1: the next layer's experts guessed (db_pred, mapped)
     cudaMemcpyAsync(m.h_ids, ids, (size_t) T * k * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
     cudaEventRecord(ev, s);
     if (hp.shexp) swiglu_ffn(il, T, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur, shared, /*keep_xq=*/!lat);
-    else quant(cur, xq, n, T);   // the VRAM hits' Q8_1 columns (the shared expert leaves them otherwise)
-    if (lat) quant(hxl, xq, nx, T);   // ... the latent's
+    bool xq_ready = hp.shexp && !lat;
     const auto t0 = clk::now();
     if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "router readback failed");
     st.ms_wait += ms_since(t0);
@@ -1390,6 +1486,10 @@ bool Stage::moe_window(int il, int T, std::string& err) {
             }
             const int32_t slot = m.n_slots ? m.resident[key] : -1;
             if (slot >= 0) {
+                if (!xq_ready) {
+                    quant(lat ? hxl : cur, xq, nx, T);
+                    xq_ready = true;
+                }
                 gpu_expert(il, t, m.slot_ptr(slot), parts + ((size_t) t * k + j) * nx);
                 st.hits++;
                 if (m.spec_filter_tier || m.spec_filter_ssd) m.spec_picks.push_back({(int32_t) key, (uint8_t) t, 0u, 1u});
@@ -1432,15 +1532,21 @@ bool Stage::moe_window(int il, int T, std::string& err) {
             }
         }
         std::vector<int32_t> pred;
-        if (m.ahead_from(il) && db_pred) pred.assign(db_pred, db_pred + T * (int) hp.k_of(il + m.ahead_d));
-        if (!m.run_cpu_jobs(il, jobs, keys, err, pred.empty() ? nullptr : &pred, il + m.ahead_d)) return false;
+        const int64_t pt = m.ahead_from(il) ? m.ahead_target(il) : -1;
+        if (pt >= 0 && db_pred) pred.assign(db_pred, db_pred + T * (int) hp.k_of(pt));
+        if (!m.run_cpu_jobs(il, jobs, keys, err, pred.empty() ? nullptr : &pred, pt)) return false;
     } else if (m.ahead_from(il) && db_pred) {
-        m.ssd_ahead(il + m.ahead_d, db_pred, T * (int) hp.k_of(il + m.ahead_d));
+        const int64_t pt = m.ahead_target(il);
+        m.ssd_ahead(pt, db_pred, T * (int) hp.k_of(pt));
     }
     st.ms_pool += ms_since(t1);
-    for (int r : m.miss_rows)
-        cudaMemcpyAsync(parts + (size_t) r * nx, m.h_parts + (size_t) r * nx, (size_t) nx * sizeof(float),
-                        cudaMemcpyHostToDevice, s);
+    if ((int) m.miss_rows.size() == T * k && T * k > 0) {
+        cudaMemcpyAsync(parts, m.h_parts, (size_t) T * k * nx * sizeof(float), cudaMemcpyHostToDevice, s);
+    } else {
+        for (int r : m.miss_rows)
+            cudaMemcpyAsync(parts + (size_t) r * nx, m.h_parts + (size_t) r * nx, (size_t) nx * sizeof(float),
+                            cudaMemcpyHostToDevice, s);
+    }
     probe("ffn_moe_down", il, parts, nx, k);
     if (lat) {   // the weighted sum in the latent, then routed_up, the shared expert and the MLP's post-norm (hy4.cpp)
         moe_combine_w(parts, wts, nullptr, hml, nx, k, T, s);
@@ -1504,15 +1610,20 @@ bool Stage::layer_window(int il, int T, int64_t pos0, bool keep, std::string& er
 /// The head over a window: the streams' mean, the norm, the logits (of the last token only, or every token).
 void Stage::head(int T, bool last_only) {
     const int n = (int) hp.n_embd;
+    m.logits_stale = false;
     if (hp.arch == Arch::inkling2) {
         inkling2_head_pre(T);
         ik_dspark_capture((int) hp.n_layer, 0, T, false);   // tap n_layer: post-output_norm hidden state
     } else if (hp.arch == Arch::mistral5) {
         m5_wide_read_rms(R, m.m5_wide_readout.f(), m.output_norm.f(), h, T, n, (int) hp.hc, hp.rms_eps, s);
     } else if (hp.v41) {   // DeepSeek-V4.1: the streams collapsed with the last FFN's pre-mix (model.py: layer.hc_pre(h, pre_mix))
-        mhc_pre_w(R, cpre, h, n, T, s);
-        probe("hc_head", -1, h, n);
-        rms_norm(h, m.output_norm.f(), h, T, n, hp.rms_eps, s);
+        if (!m.rec && n <= 5120) {
+            mhc_pre_rms_norm_w(R, cpre, h, m.output_norm.f(), n, hp.rms_eps, T, s);
+        } else {
+            mhc_pre_w(R, cpre, h, n, T, s);
+            probe("hc_head", -1, h, n);
+            rms_norm(h, m.output_norm.f(), h, T, n, hp.rms_eps, s);
+        }
     } else if (hp.arch == Arch::dsv4 || hp.arch == Arch::hy4 || hp.arch == Arch::ernie) {   // DSV4_SPEC 4 (Hy4-flash's, ERNIE's the same): the streams' learned
                                                                    // reduce - RMS of the flat streams, 4 mixes, sigmoid weights
         const int hcn = (int) hp.hc * n;
@@ -1564,7 +1675,12 @@ void Stage::head(int T, bool last_only) {
             g0.quant(g0.hs_h, g0.hs_xq, n, Rw);
             head_mm_q(g0, m.output_lo, g0.hs_xq, g0.hs_lo, Rw);
         }
-        store_mapped(g0.hs_lo, m.hs_lo_d, (size_t) Rw * V0, g0.s);
+        const bool hs_fast = m.head_split_fast && !last_only && m.hs_lo_d != nullptr && Rw <= kTmax;
+        if (hs_fast) {
+            kn::sample_shard_best(g0.hs_lo, Rw, V0, 0, V, m.head_split_p, reinterpret_cast<int32_t*>(m.hs_lo_d), g0.s);
+        } else {
+            store_mapped(g0.hs_lo, m.hs_lo_d, (size_t) Rw * V0, g0.s);
+        }
         cudaEventRecord(g0.hs_ev, g0.s);
         m.set_dev(dev);
         float* hi = Rw == 1 ? logits + V0 : hs_hi;   // (one row: straight to its place)
@@ -1573,6 +1689,14 @@ void Stage::head(int T, bool last_only) {
         } else {
             quant(hx, xq, n, Rw);
             head_mm_q(*this, m.output_hi, xq, hi, Rw);
+        }
+        if (hs_fast) {
+            kn::sample_shard_best(hi, Rw, V1, V0, V, m.head_split_p, reinterpret_cast<int32_t*>(m.hs_lo_d) + 4 * kTmax, s);
+            cudaStreamWaitEvent(s, g0.hs_ev, 0);
+            m.logit_rows = Rw;
+            m.head_split_done = true;
+            m.logits_stale = true;   // (each GPU kept its own rows' logits)
+            return;
         }
         cudaStreamWaitEvent(s, g0.hs_ev, 0);
         if (Rw == 1) {

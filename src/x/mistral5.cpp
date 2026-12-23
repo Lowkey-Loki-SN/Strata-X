@@ -142,6 +142,8 @@ bool Engine::Impl::load_hparams_mistral5(std::string& err) {
     b("mtp.shortcut_moe", h.m5_mtp_shortcut, false);
     b("mtp.fp8_indexer", h.m5_mtp_fp8_indexer, h.m5_fp8_indexer);
     b("mtp.fp8_kv_cache", h.m5_mtp_fp8_kv, false);
+    b("dense_mxfp8", h.m5_dense_mxfp8, false);
+    b("idx_q_fp8", h.m5_idx_q_fp8, true);
 
     // Optional runtime override for FP16 KV / indexer A/B verification
     if (const char* e = std::getenv("STRATA_M5_FP8_KV"); e && *e) {
@@ -172,6 +174,17 @@ bool Engine::Impl::load_hparams_mistral5(std::string& err) {
     h.clamp_exp.assign((size_t) h.n_layer_all, 0.0f);
     h.clamp_sh.assign((size_t) h.n_layer_all, 0.0f);
 
+    if (!per_layer_i("expert_feed_forward_lengths", h.m5_ff_exp_l, false)) return false;
+    if (!h.m5_ff_exp_l.empty()) {
+        for (int64_t il = 0; il < h.n_layer_all; ++il) {
+            if (!h.is_moe(il)) continue;
+            const int64_t ff = h.ff_exp(il);
+            if (ff <= 0 || ff % 32 != 0)
+                return fail(err, "mistral5: expert_feed_forward_lengths[" + std::to_string(il) + "] must be a positive multiple of 32");
+            h.n_ff_exp = std::max(h.n_ff_exp, ff);
+        }
+    }
+
     // Kernel geometry checks
     if (h.gdp_dk != 128 || h.gdp_hh < 1 || h.gdp_hh > 4 || h.d_conv < 1 || h.d_conv > 8)
         return fail(err, "mistral5: unsupported GDP geometry (expected dk=128, 1<=hh<=4, 1<=conv<=8)");
@@ -193,6 +206,7 @@ bool Engine::Impl::bind_layers_mistral5(std::string& err) {
     // (the same bits; STRATA_DSV41_PRELOAD=0 turns them off): the GDP projections, latents, routers and the BF16 head, most of
     // a token's bytes, which the one-value-a-thread loop reads far below the cards' bandwidth
     gemv_bf16_w_preload_default(true);
+    gemv_bf16_w_wide_default(true);
     gemv_f32_w_preload_default(true);
     gemv_bf16_warp_short_default(true);   // (moex: its latent up-projection and GDP output rows, 768 / 1,536 values: one warp a row)
 #if !defined(STRATA_HIP_GFX906)
@@ -615,21 +629,47 @@ void Stage::mistral5_gdp(int il, int T, const float* in, float* out_r, bool keep
     // m5_qkv's rows of C (m5_copy_slices' layout: the same values, without its launch); else one pj each and the copy
     if (!pj_multi(T, in, {{&l.wq, m5_qkv, C}, {&l.wk, m5_qkv + q_dim, C}, {&l.wv, m5_qkv + q_dim + k_dim, C},
                           {&l.g_a, m5_gate}, {&l.f_a, m5_decay}, {&l.beta, m5_beta}})) {
-        pj(l.wq, in, xq, q_tmp, T);
-        pj(l.wk, in, xq, k_tmp, T);
-        pj(l.wv, in, xq, v_tmp, T);
-        m5_copy_slices(q_tmp, q_dim, k_tmp, k_dim, v_tmp, v_dim, m5_qkv, T, s);
-
-        pj(l.g_a, in, xq, m5_gate, T);
-        pj(l.f_a, in, xq, m5_decay, T);
-        pj(l.beta, in, xq, m5_beta, T);
+        // Mixed-type GDP (e.g. Flash MXFP8 {wq, wk, wv, g_a} + BF16 {f_a, beta}): fuse each type separately so q/k/v still
+        // land straight in m5_qkv (no m5_copy_slices) and decay/beta share one launch — bit-exact with individual pj calls.
+        TcXScope tcx(*this, in, n, T);
+        if (!pj_multi(T, in, {{&l.wq, m5_qkv, C}, {&l.wk, m5_qkv + q_dim, C}, {&l.wv, m5_qkv + q_dim + k_dim, C},
+                              {&l.g_a, m5_gate}})) {
+            // A prompt's sub-batch: cuBLAS writes q, k and v straight into m5_qkv's rows of C, without m5_copy_slices.  The same
+            // products, but no test compares cuBLAS's bits for the two layouts yet: Flash's path (STRATA_M5_GDP_STRIDED=0: the copy),
+            // opt-in for the others (=1), which keep theirs
+            static const int strided_env = [] {
+                const char* e = std::getenv("STRATA_M5_GDP_STRIDED");
+                return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1;
+            }();
+            const bool strided = strided_env >= 0 ? strided_env == 1 : hp.m5_dense_mxfp8;
+            if (strided && T > kTmax && blas && !m5_needs_q(l.wq) && !m5_needs_q(l.wk) && !m5_needs_q(l.wv)) {
+                pj(l.wq, in, xq, m5_qkv, T, C);
+                pj(l.wk, in, xq, m5_qkv + q_dim, T, C);
+                pj(l.wv, in, xq, m5_qkv + q_dim + k_dim, T, C);
+            } else {
+                pj(l.wq, in, xq, q_tmp, T);
+                pj(l.wk, in, xq, k_tmp, T);
+                pj(l.wv, in, xq, v_tmp, T);
+                m5_copy_slices(q_tmp, q_dim, k_tmp, k_dim, v_tmp, v_dim, m5_qkv, T, s);
+            }
+            pj(l.g_a, in, xq, m5_gate, T);
+        }
+        if (!pj_multi(T, in, {{&l.f_a, m5_decay}, {&l.beta, m5_beta}})) {
+            pj(l.f_a, in, xq, m5_decay, T);
+            pj(l.beta, in, xq, m5_beta, T);
+        }
     }
 
     const bool save = keep && l.snaps != nullptr && l.conv_prev != nullptr;
-    m5_gdp_conv_silu(m5_qkv, l.m5_gdp_conv.f(), l.conv, save ? l.conv_prev : nullptr, m5_qkv_c, C, Kc, T, save, s);
-    m5_gdp_recur(m5_qkv_c, m5_decay, m5_beta, l.a.f(), l.dt_b.f(), l.S, save ? l.snaps : nullptr, m5_o,
-                 H, Dk, Dv, n_hh, hp.m5_gdp_decay_lb, T, save, s);
-    m5_gdp_gated_rmsnorm(m5_o, m5_gate, l.o_norm.f(), m5_o, T, H, Dv, hp.rms_eps, s);
+    if (!m5_gdp_fused_decode(m5_qkv, l.m5_gdp_conv.f(), l.conv, save ? l.conv_prev : nullptr,
+                             m5_decay, m5_beta, l.a.f(), l.dt_b.f(), l.S, save ? l.snaps : nullptr,
+                             m5_gate, l.o_norm.f(), m5_o,
+                             H, Dk, Dv, n_hh, Kc, hp.m5_gdp_decay_lb, hp.rms_eps, T, save, s)) {
+        m5_gdp_conv_silu(m5_qkv, l.m5_gdp_conv.f(), l.conv, save ? l.conv_prev : nullptr, m5_qkv_c, C, Kc, T, save, s);
+        m5_gdp_recur(m5_qkv_c, m5_decay, m5_beta, l.a.f(), l.dt_b.f(), l.S, save ? l.snaps : nullptr, m5_o,
+                     H, Dk, Dv, n_hh, hp.m5_gdp_decay_lb, T, save, s);
+        m5_gdp_gated_rmsnorm(m5_o, m5_gate, l.o_norm.f(), m5_o, T, H, Dv, hp.rms_eps, s);
+    }
     if (m5_needs_q(l.wo)) quant(m5_o, xq2, o_dim, T);
     pj(l.wo, m5_o, xq2, out_r, T);
     probe("attn_out", il, out_r, n);
@@ -651,9 +691,12 @@ void Stage::mistral5_mqa(int il, int64_t pos0, int T, const float* in, float* ou
     // Sparse MQA Q, K, V projections + KV store (NoPE) - moex (the hill-climb): a decode window's three in one launch
     // (pj_multi: the same bits; k's and v's 256 rows no longer 16 blocks on their own)
     if (!pj_multi(T, in, {{&l.wq, m5_gate}, {&l.wk, m5_k}, {&l.wv, m5_v}})) {
+        TcXScope tcx(*this, in, n, T);
         pj(l.wq, in, xq, m5_gate, T);
-        pj(l.wk, in, xq, m5_k, T);
-        pj(l.wv, in, xq, m5_v, T);
+        if (!pj_multi(T, in, {{&l.wk, m5_k}, {&l.wv, m5_v}})) {
+            pj(l.wk, in, xq, m5_k, T);
+            pj(l.wv, in, xq, m5_v, T);
+        }
     }
     m5_mqa_kv_store(m5_k, m5_v, kc, vc, l.m5_k_sc, l.m5_v_sc, T, hd, pos0, gpos, fp8_kv, s);
 
@@ -663,19 +706,25 @@ void Stage::mistral5_mqa(int il, int64_t pos0, int T, const float* in, float* ou
     pj(l.idx_q_b, m5_qkv, xq2, m5_iq, T);
     // (moex, the hill-climb: the indexer's k and weights projections of `in` in one launch, pj_multi - the same bits)
     const bool ik_multi = pj_multi(T, in, {{&l.idx_k, m5_ik}, {&l.idx_proj, m5_iw}});
-    if (!ik_multi) pj(l.idx_k, in, xq, m5_ik, T);
-    m5_layernorm(m5_ik, l.idx_k_norm.f(), l.idx_k_norm_b.f(), m5_ik, T, ID, hp.ln_eps, s);
-    if (!ik_multi) pj(l.idx_proj, in, xq, m5_iw, T);
+    if (!ik_multi) {
+        TcXScope tcx(*this, in, n, T);
+        pj(l.idx_k, in, xq, m5_ik, T);
+        m5_layernorm(m5_ik, l.idx_k_norm.f(), l.idx_k_norm_b.f(), m5_ik, T, ID, hp.ln_eps, s);
+        pj(l.idx_proj, in, xq, m5_iw, T);
+    } else {
+        m5_layernorm(m5_ik, l.idx_k_norm.f(), l.idx_k_norm_b.f(), m5_ik, T, ID, hp.ln_eps, s);
+    }
     m5_idx_q_prep(m5_iq, m5_iw, m5_iq, m5_iw, T, IH, ID, fp8_idx, s);
     m5_idx_k_store(m5_ik, ikc, l.m5_ik_sc, T, ID, pos0, gpos, fp8_idx, s);
 
     // Causal top-k selection (in blocks of kM5ScoreBlock rows on prompt sub-batches to bound m5_scores VRAM)
+    const int64_t sc_ctx = m5_scores_ctx > 0 ? m5_scores_ctx : m.opt.n_ctx;
     const int blk = (T <= kTmax || gpos != nullptr) ? T : kM5ScoreBlock;
     for (int t0 = 0; t0 < T; t0 += blk) {
         const int tn = std::min(blk, T - t0);
         m5_idx_scores_topk(m5_iq + (size_t) t0 * IH * ID, m5_iw + (size_t) t0 * IH, ikc, l.m5_ik_sc,
                            m5_scores, m5_sel + (size_t) t0 * topk, m5_sel_cnt + t0,
-                           tn, IH, ID, topk, m.opt.n_ctx, pos0 + t0, gpos, fp8_idx, s, m5_sel_ws);
+                           tn, IH, ID, topk, sc_ctx, pos0 + t0, gpos, fp8_idx, s, m5_sel_ws);
     }
 
     // Sparse MQA attention over selected positions (split-K on decode windows, 1 block per (H_blk, t) on prompt)
@@ -698,10 +747,14 @@ void Stage::mistral5_mqa_kv_only(int il, int64_t pos0, int T, const float* in) {
     void* ikc = fp8_idx ? static_cast<void*>(l.m5_ik_u8) : static_cast<void*>(l.lcache);
 
     if (m5_needs_q(l.wk) || m5_needs_q(l.wv) || m5_needs_q(l.idx_k)) quant(in, xq, n, T);
-    pj(l.wk, in, xq, m5_k, T);
-    pj(l.wv, in, xq, m5_v, T);
+    if (!pj_multi(T, in, {{&l.wk, m5_k}, {&l.wv, m5_v}, {&l.idx_k, m5_ik}})) {
+        if (!pj_multi(T, in, {{&l.wk, m5_k}, {&l.wv, m5_v}})) {
+            pj(l.wk, in, xq, m5_k, T);
+            pj(l.wv, in, xq, m5_v, T);
+        }
+        pj(l.idx_k, in, xq, m5_ik, T);
+    }
     m5_mqa_kv_store(m5_k, m5_v, kc, vc, l.m5_k_sc, l.m5_v_sc, T, hd, pos0, gpos, fp8_kv, s);
-    pj(l.idx_k, in, xq, m5_ik, T);
     m5_layernorm(m5_ik, l.idx_k_norm.f(), l.idx_k_norm_b.f(), m5_ik, T, ID, hp.ln_eps, s);
     m5_idx_k_store(m5_ik, ikc, l.m5_ik_sc, T, ID, pos0, gpos, fp8_idx, s);
 }

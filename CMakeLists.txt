@@ -823,15 +823,23 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME mmvq_grouped_parity COMMAND mmvq_grouped_parity)
     add_test(NAME mmvq_grouped_parity_1280 COMMAND mmvq_grouped_parity 1280)
     add_test(NAME mmvq_grouped_parity_1536 COMMAND mmvq_grouped_parity 1536)
-    # moex (Mistral 5's switches): its 768-wide expert rows by the short-row kernels - two rows a block (PACK), and one warp a
-    # row at 1, 2 and 4 rows a warp (WARP) - against the single-column calls, bit for bit
-    add_test(NAME mmvq_grouped_parity_768_pack COMMAND mmvq_grouped_parity 768)
-    set_tests_properties(mmvq_grouped_parity_768_pack PROPERTIES
-                         ENVIRONMENT "STRATA_MMVQ_GROUPED_ROWS=8;STRATA_MMVQ_GROUPED_PACK=1;STRATA_MMVQ_GROUPED_SHORT=1")
-    foreach(_strata_w 1 2 4)
-      add_test(NAME mmvq_grouped_parity_768_warp${_strata_w} COMMAND mmvq_grouped_parity 768)
-      set_tests_properties(mmvq_grouped_parity_768_warp${_strata_w} PROPERTIES
-                           ENVIRONMENT "STRATA_MMVQ_GROUPED_ROWS=8;STRATA_MMVQ_GROUPED_PACK=1;STRATA_MMVQ_GROUPED_SHORT=1;STRATA_MMVQ_GROUPED_WARP=${_strata_w}")
+    # moex: 1,027 output rows - from 1,024 the coalesced kernels take two rows a warp, and an odd count leaves one alone - of
+    # 8 and of 9 blocks of 256 values (the odd last block has a branch of its own).  Those kernels are in a build with
+    # STRATA_COALESCED_GROUPED=ON; the test says when they are not
+    add_test(NAME mmvq_grouped_parity_2048_1027 COMMAND mmvq_grouped_parity 2048 1027)
+    add_test(NAME mmvq_grouped_parity_2304_1027 COMMAND mmvq_grouped_parity 2304 1027)
+    # moex (Mistral 5's switches): its expert rows, 768 wide on Nano and 1,536 on Flash, by the short-row kernels - two rows a
+    # block (PACK, for the formats a row of which is short enough at that width; the others by the kernel for any row), and one
+    # warp a row at 1, 2 and 4 rows a warp (WARP) - against the single-column calls, bit for bit
+    foreach(_strata_n 768 1536)
+      add_test(NAME mmvq_grouped_parity_${_strata_n}_pack COMMAND mmvq_grouped_parity ${_strata_n})
+      set_tests_properties(mmvq_grouped_parity_${_strata_n}_pack PROPERTIES
+                           ENVIRONMENT "STRATA_MMVQ_GROUPED_ROWS=8;STRATA_MMVQ_GROUPED_PACK=1;STRATA_MMVQ_GROUPED_SHORT=1")
+      foreach(_strata_w 1 2 4)
+        add_test(NAME mmvq_grouped_parity_${_strata_n}_warp${_strata_w} COMMAND mmvq_grouped_parity ${_strata_n})
+        set_tests_properties(mmvq_grouped_parity_${_strata_n}_warp${_strata_w} PROPERTIES
+                             ENVIRONMENT "STRATA_MMVQ_GROUPED_ROWS=8;STRATA_MMVQ_GROUPED_PACK=1;STRATA_MMVQ_GROUPED_SHORT=1;STRATA_MMVQ_GROUPED_WARP=${_strata_w}")
+      endforeach()
     endforeach()
     # moex: the MXFP4 decode MMVQ (DeepSeek-V4 / MiMo native-FP4 experts) against ggml's dequantizer (GPU, synthetic)
     add_executable(mxfp4_parity src/kernels/mxfp4_parity.cpp)
@@ -846,19 +854,23 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # moex: the GLM-5.3-Flash decode kernels against moex/ref/glm_ref.cpp's arithmetic (GPU, synthetic)
     add_executable(x_kernels_parity src/x/kernels_parity.cpp)
     target_include_directories(x_kernels_parity PRIVATE ${_strata_gpu_include_directories})
-    target_link_libraries(x_kernels_parity PRIVATE strata_x_kernels strata_kernels strata_mmq ${_strata_gpu_runtime_target})
+    target_link_libraries(x_kernels_parity PRIVATE strata_x_kernels strata_bailingmoe3_kernels strata_kernels strata_mmq
+                          ${_strata_gpu_runtime_target})
     add_test(NAME x_kernels_parity COMMAND x_kernels_parity)
     set_tests_properties(x_kernels_parity PROPERTIES SKIP_RETURN_CODE 77)
     # moex: the GEMV paths an engine turns on by default (multi-matrix launches, BF16 short rows a warp each, the FP8 inline
     # decode and per-shape kernels) against the calls they stand for, bit for bit (GPU, synthetic); again with
-    # STRATA_X_FP8_MMA=3, where the FP8 pipe kernels run
+    # STRATA_X_FP8_MMA=3, where the FP8 pipe kernels run, and with 4, whose one-row products have kernels of their own: there
+    # the multi-matrix launches alone, to 1e-5
     add_executable(x_gemv_paths_parity src/x/gemv_paths_parity.cpp)
     target_include_directories(x_gemv_paths_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(x_gemv_paths_parity PRIVATE strata_x_kernels strata_kernels strata_mmq ${_strata_gpu_runtime_target})
     add_test(NAME x_gemv_paths_parity COMMAND x_gemv_paths_parity)
     add_test(NAME x_gemv_paths_parity_mma3 COMMAND x_gemv_paths_parity)
+    add_test(NAME x_gemv_paths_parity_mma4 COMMAND x_gemv_paths_parity)
     set_tests_properties(x_gemv_paths_parity PROPERTIES SKIP_RETURN_CODE 77)
     set_tests_properties(x_gemv_paths_parity_mma3 PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_X_FP8_MMA=3")
+    set_tests_properties(x_gemv_paths_parity_mma4 PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_X_FP8_MMA=4")
     # moex: the DeepSeek-V4-Flash attention-side kernels against CPU references transcribed from ggml-cpu (GPU, synthetic)
     add_executable(dsv4_kernels_parity src/x/dsv4_kernels_parity.cpp)
     target_include_directories(dsv4_kernels_parity PRIVATE ${_strata_gpu_include_directories})
@@ -993,6 +1005,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   set_tests_properties(sampler_parity_one_block PROPERTIES ENVIRONMENT "STRATA_OLD_SAMPLER=0;STRATA_SAMPLER_ONE_BLOCK=1")
   add_test(NAME sampler_parity_old COMMAND sampler_parity --selftest)
   set_tests_properties(sampler_parity_old PROPERTIES ENVIRONMENT "STRATA_OLD_SAMPLER=1;STRATA_SAMPLER_ONE_BLOCK=0")
+  # moex: a whole-vocabulary request's coupled draft from the whole vocabulary (opt-in; from the 64 best: in sampler_parity)
+  add_test(NAME sampler_parity_coupled_full COMMAND sampler_parity --coupled)
+  set_tests_properties(sampler_parity_coupled_full PROPERTIES
+                       ENVIRONMENT "STRATA_OLD_SAMPLER=0;STRATA_SAMPLER_ONE_BLOCK=0;STRATA_SPEC_COUPLED_FULL=1")
   # S19: the decode QSA top-k and the greedy argmax on thread-block clusters (sm_90+) vs the one-CTA kernels, bitwise,
   # captured in a graph too (GPU, synthetic, no model; skips below sm_90); --bench: per-call times
   if(STRATA_ENABLE_CUDA)
@@ -1460,6 +1476,10 @@ if(STRATA_NATIVE_EXPERTS)
     add_test(NAME x_park_policy_test COMMAND x_park_policy_test)
     add_executable(x_dsv41_policy_test src/x/dsv41_policy_test.cpp)
     add_test(NAME x_dsv41_policy_test COMMAND x_dsv41_policy_test)
+    # moex: the SSD tier's reader on a small file: the bytes, and when a two-phase read's first phase may be used (no GPU)
+    add_executable(expert_io_test moex/tools/dsv41/expert_io_test.cpp)
+    target_link_libraries(expert_io_test PRIVATE Threads::Threads)
+    add_test(NAME expert_io_test COMMAND expert_io_test)
     if(STRATA_BUILD_TESTS)
       add_executable(inkling2_kernels_parity src/x/inkling2_kernels_parity.cpp)
       target_include_directories(inkling2_kernels_parity PRIVATE include ${_strata_gpu_include_directories})
@@ -1474,9 +1494,13 @@ if(STRATA_NATIVE_EXPERTS)
       target_link_libraries(ling32_vision_parity PRIVATE strata_bailingmoe3_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
       add_executable(mistral5_kernels_parity src/x/mistral5_kernels_parity.cpp)
       target_include_directories(mistral5_kernels_parity PRIVATE include ${_strata_gpu_include_directories})
-      target_link_libraries(mistral5_kernels_parity PRIVATE strata_mistral5_kernels CUDA::cudart)
+      target_link_libraries(mistral5_kernels_parity PRIVATE strata_mistral5_kernels strata_kernels strata_mmq CUDA::cudart)
       add_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
       set_tests_properties(mistral5_kernels_parity PROPERTIES SKIP_RETURN_CODE 77)
+      # ... and with the tensor-core indexer and attention (opt-in: rounding of their own) against the FP32 references
+      add_test(NAME mistral5_kernels_parity_mma COMMAND mistral5_kernels_parity)
+      set_tests_properties(mistral5_kernels_parity_mma PROPERTIES SKIP_RETURN_CODE 77
+                           ENVIRONMENT "STRATA_M5_IDX_MMA=1;STRATA_M5_MQA_MMA=1")
       add_executable(mistral5_vision_parity src/x/mistral5_vision_parity.cpp)
       target_include_directories(mistral5_vision_parity PRIVATE include ${_strata_gpu_include_directories})
       target_link_libraries(mistral5_vision_parity PRIVATE strata_mistral5_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
@@ -1542,8 +1566,21 @@ if(STRATA_NATIVE_EXPERTS)
   # moex: the multi-token MXFP4 rows (mx_avx2.cpp) and the native expert entry points against ggml-cpu, bit for bit
   add_executable(mx_avx2_parity src/kernels/cpu/mx_avx2_parity.cpp)
   target_link_libraries(mx_avx2_parity PRIVATE strata_kernels_cpu)
+  # moex: the pool's native batches - every pipeline form and the split gate/up and down calls - against one thread's rows
+  add_executable(native_pool_test src/kernels/cpu/native_pool_test.cpp)
+  target_link_libraries(native_pool_test PRIVATE strata_kernels_cpu)
   if(STRATA_BUILD_TESTS)
     add_test(NAME mx_avx2_parity COMMAND mx_avx2_parity)
+    add_test(NAME native_pool_test COMMAND native_pool_test)
+    # ... and both again with the opt-in AVX-512BW rows (they fall back to ggml's on a CPU without it)
+    foreach(_q3 1 2)
+      set(_mx_env STRATA_MX512_V=2 STRATA_MX512_MIN=1 STRATA_Q2K_MT=1 STRATA_Q3K_MT=${_q3})
+      add_test(NAME mx_avx2_parity_v2_q3k${_q3} COMMAND ${CMAKE_COMMAND} -E env ${_mx_env} $<TARGET_FILE:mx_avx2_parity>)
+      add_test(NAME native_pool_test_v2_q3k${_q3} COMMAND ${CMAKE_COMMAND} -E env ${_mx_env} $<TARGET_FILE:native_pool_test>)
+    endforeach()
+    # ... and how far the two approximate activations (opt-in, not the default's bits) are from their formulas
+    add_test(NAME mx_avx2_parity_approx COMMAND ${CMAKE_COMMAND} -E env STRATA_MX512_V=2 STRATA_MX512_MIN=1
+             STRATA_M5_AVX512_TANH=1 STRATA_MX512_FAST_GLU=1 $<TARGET_FILE:mx_avx2_parity> --approx)
   endif()
   if(STRATA_BUILD_TESTS)
     add_test(NAME iq_avx2_parity COMMAND iq_avx2_parity)

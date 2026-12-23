@@ -53,7 +53,10 @@ struct Dev {
     ~Dev() { cudaFree(p); }
     Dev(const Dev&) = delete;
     Dev& operator=(const Dev&) = delete;
-    void up(const std::vector<T>& v) { CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); }
+    void up(const std::vector<T>& v) {
+        CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+        CK(cudaStreamSynchronize(nullptr));   // (a pageable copy can return before its last piece has landed: the tests launch on
+    }                                         // streams of their own, which do not wait for it)
     std::vector<T> down(size_t m = 0) const {
         std::vector<T> v(m ? m : n);
         CK(cudaDeviceSynchronize());
@@ -1063,6 +1066,64 @@ void test_attn() {
     for (const AttnCase& c : cases) attn_case(c);
 }
 
+// moex: two tokens of a window without compressed rows sharing one read of their raw rows (attn_mma_raw_shared_kernel; on by
+// default for a prompt's windows from 32 rows and for DeepSeek-V4.1's DSpark block) against a block a token, bit for bit:
+// starts on both sides of the 128-position window and of the key chunks' edges, odd counts, rings that wrap inside the
+// window, tokens of a pair whose queries differ by powers of two (each token's own FP16 scales).  And the same window by a
+// position in device memory, as the engine's DSpark block gives it: the launch then cannot know that a window has few keys,
+// so an early window's bits agree only while the host position's launch keeps the splits' merge (two splits at least)
+void test_attn_raw_share() {
+    if (!g::dsv4_mma_supported()) {
+        printf("attn raw share: skipped, no sm_80 tensor cores here (or STRATA_DSV4_MMA=0)\n");
+        return;
+    }
+    const int H = 64, D = 512;
+    const float scale = 1.0f / sqrtf(512.0f);
+    int cases = 0, bad = 0;
+    auto one = [&](int nc, int T, int64_t pos0, int raw_rows) {
+        auto q = randn((size_t) T * H * D);
+        for (int t = 0; t < T; ++t) {
+            const float m = std::ldexp(1.0f, (t * 7) % 11 - 5);
+            for (int i = 0; i < H * D; ++i) q[(size_t) t * H * D + i] *= m;
+        }
+        const auto raw = to_f16(randn((size_t) raw_rows * D, 1.0f));
+        const auto sinks = randn(H, 2.0f);
+        Dev<float> dq(q), dsink(sinks), a((size_t) T * H * D), b((size_t) T * H * D), c((size_t) T * H * D);
+        Dev<uint16_t> draw(raw);
+        Dev<int64_t> dpos(std::vector<int64_t>{pos0});
+        Dev<float> scratch(std::max<size_t>(g::dsv4_attn_scratch_bytes(T) / sizeof(float), 1));
+        CK(cudaMemset(a.p, 0x7F, a.n * 4));
+        CK(cudaMemset(b.p, 0x3F, b.n * 4));
+        CK(cudaMemset(c.p, 0x5F, c.n * 4));
+        g::dsv4_attn_raw_share_set(1);
+        const bool r1 = g::dsv4_attn_mma(dq.p, draw.p, raw_rows, nullptr, 0, nullptr, 0, dsink.p, scale, a.p, scratch.p, pos0, T, nullptr,
+                                         nullptr, nc);
+        const bool rp = g::dsv4_attn_mma(dq.p, draw.p, raw_rows, nullptr, 0, nullptr, 0, dsink.p, scale, c.p, scratch.p, -12345, T, nullptr,
+                                         dpos.p, nc);
+        g::dsv4_attn_raw_share_set(0);
+        const bool r0 = g::dsv4_attn_mma(dq.p, draw.p, raw_rows, nullptr, 0, nullptr, 0, dsink.p, scale, b.p, scratch.p, pos0, T, nullptr,
+                                         nullptr, nc);
+        g::dsv4_attn_raw_share_set(-1);
+        const auto va = a.down(), vb = b.down(), vc = c.down();
+        ++cases;
+        if (!r1 || !r0 || !rp || !bitwise(va.data(), vb.data(), va.size() * 4) || !bitwise(vc.data(), vb.data(), vc.size() * 4)) {
+            size_t n = 0, np = 0;
+            for (size_t i = 0; i < va.size(); ++i) n += memcmp(&va[i], &vb[i], 4) != 0, np += memcmp(&vc[i], &vb[i], 4) != 0;
+            if (++bad <= 8) printf("  attn raw share: mode %d, %d rows at %lld, ring %d: %zu of %zu values differ, %zu by a device "
+                                   "position\n", nc, T, (long long) pos0, raw_rows, n, va.size(), np);
+        }
+    };
+    for (const int T : {32, 33, 64, 97})
+        for (const int64_t pos0 : {0, 5, 31, 100, 120, 127, 128, 1000})
+            for (const int ring : {512, T + 128}) one(0, T, pos0, ring);
+    for (const int T : {2, 3, 5, 8})
+        for (const int64_t pos0 : {0, 3, 100, 127, 128, 900})
+            for (const int ring : {256, 512}) one(2, T, pos0, ring);
+    char detail[64];
+    snprintf(detail, sizeof detail, "(%d cases, %d differ)", cases, bad);
+    report_bool("attn: two tokens a block = one (bitwise)", bad == 0, detail);
+}
+
 // ================================================================== 6. head hyper-connection reduce
 
 void test_hc_head() {
@@ -1396,6 +1457,7 @@ int main() {
     test_select();
     test_indexer();
     test_attn();
+    test_attn_raw_share();
     test_hc_head();
     test_router();
     test_router_exact();

@@ -201,6 +201,39 @@ Two ways to give it the model:
   KLD (`90.98%` same top-1, `PPL 5.0247`, ratio `0.9996`); unset `STRATA_SSD_ROUTE_BIAS*` for exact routing. End-to-end
   KLD against llama.cpp has not been recorded yet for either Ling-3.1-flash or Ling-3.2-flash.
 
+## Mistral 5 (NemoChonk)
+
+- **Files**: a `mistral5` GGUF set made from a consolidated Hugging Face safetensors release by
+  `convert_gguf_mistral5 --model HF_DIR --out PREFIX --vision-out FILE` (`moex/tools/mistral5/convert_gguf.cpp`). The
+  file holds the values the release runs with, and the converter stops at one it could not store exactly, or at a scale it
+  has no use for: a matrix that the
+  release keeps in FP8 or MXFP4 is stored as it is, and one that it keeps in BF16 beside a `qscale_weight` (112 of
+  Nano's dense matrices) is rounded to FP8 at that scale, which is what the scale is for. The exception is Flash's
+  `w_beta` and `w_decay`: the release keeps them in BF16, a scale beside them, and they are stored unrounded. Two releases
+  are read:
+  - **Nano**: `mistralai/NemoChonk-Nano-95B-A7B-Preview`.
+  - **Flash**: `TTGAI/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300`, a third party's quantization: MXFP4 experts that the
+    release itself has narrowed ("pruned") in 16 of its layers, and MXFP8 dense matrices. Those are the release's choices
+    and part of the set. About 218 GB for the model, so its experts stream from the drive (`--ssd-cache-gib`).
+- **Dense weights**: BF16 or F32; dense matrices backed by `qscale_weight` in the release (Sparse MQA projections,
+  dense FFN, shared experts, `nextn.eh_proj`; on Nano DSA `idx_wq_b` too, on Flash the GDP and latent MoE projections) are
+  stored as exact OCP E4M3FN values in BF16 and packed bit-for-bit into `kDtFP8` at load. **Experts**: non-gated 2-matrix
+  (`ffn_up_exps` + `ffn_down_exps`, no `ffn_gate_exps`) `MXFP4` bit-repacked losslessly from the release's OCP MXFP4
+  routed experts, with clamped squared-ReLU activation (`relu(16 * tanh(x / 16))^2`).
+- **Tokenizer**: Tekken v15 exported from `tekken.json` with zero `tiktoken` dependency:
+  `"$STRATA_PYTHON" tools/strata_tokenizer_families.py --tekken HF_DIR/tekken.json --out "$STRATA_X_DATA/tokenizers/mistral5"`.
+- **Builtin 3-token MTP**: enabled with `--spec N` (the Nano template runs `--spec 2`, one draft a step, the Flash one
+  `--spec 4`, up to three) when the GGUF carries `blk.<n_layer>`
+  (`STRATA_M5_MTP_CPU=1` keeps its experts off VRAM on the CPU pool).
+- **Vision (Pixtral)**: in-engine GPU encoder (`src/x/mistral5_vision.cu`, `"vision": {"mmproj": ".../mistral5-vision.safetensors",
+  "model": ".../params.json", "gpu": true}`), keeping weights (~3.11 GiB BF16) in pinned RAM and borrowing GPU
+  workspace only during `VENC` encoding (0 idle VRAM), with `[IMG]` / `[IMG_BREAK]` / `[IMG_END]` grid expansion.
+- **Templates**: `moex/configs/strata-mistral5-nano-mxfp4.json` with `launch-mistral5-nano.sh`, and
+  `moex/configs/strata-mistral5-flash-mxfp4.json` with `launch-mistral5-flash.sh`. The Flash template trades exact routing
+  and rounding for speed; which of its switches do, and how to get the exact outputs, is in
+  [`TUNING.md`](TUNING.md#5-exact-outputs-vs-speed-tuned-trade-offs). No KLD against another engine has been recorded for
+  either release.
+
 ## Qwen3.8-Flash-Next (upstream Strata's engine)
 
 Upstream's `setup.py` downloads the sets it supports, each pinned by its SHA-256: GSQ-RCO's Q2_0, IQ2_XS, IQ3_XXS and IQ3_S,
@@ -214,4 +247,4 @@ The gaps a download can fall into, so that nobody downloads into them - each is 
 - Q4_0, Q4_1, Q5_0 and Q5_1 experts on the batched prompt path in the default build; Q4_1, TQ1_0, TQ2_0 and Q1_0 on the GPU.
 - MiMo-V2.6 files with separate Q / K / V; DeepSeek-V4 files with NextN blocks.
 - DeepSeek-V4.1 sets with a BF16 or Q6_K Engram table, without a second file's table.
-- ERNIE-5.5 from any converter but this repo's.
+- ERNIE-5.5 and Mistral 5 from any converter but this repo's (`convert_gguf_ernie55`, `convert_gguf_mistral5`).

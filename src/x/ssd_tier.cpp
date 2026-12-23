@@ -165,9 +165,10 @@ bool Engine::Impl::load_experts_gguf(std::string& err) {
     xg_has.assign((size_t) n_xl, 0);
     for (int64_t il = hp.n_dense; il < n_xl; ++il) {
         auto nm = [&](const char* r) { return "blk." + std::to_string(il) + ".ffn_" + r + "_exps.weight"; };
-        const bool sep = idx.count(nm("gate")) && idx.count(nm("up")) && idx.count(nm("down"));
-        const bool fused = idx.count(nm("gate_up")) && idx.count(nm("down"));
-        xg_has[(size_t) il] = sep || fused;
+        const bool ng = hp.arch == Arch::mistral5 && idx.count(nm("up")) && idx.count(nm("down"));
+        const bool sep = !ng && idx.count(nm("gate")) && idx.count(nm("up")) && idx.count(nm("down"));
+        const bool fused = !ng && idx.count(nm("gate_up")) && idx.count(nm("down"));
+        xg_has[(size_t) il] = sep || fused || ng;
     }
     if (!opt.pack.empty() && !load_record_layers(err)) return false;
     {   // the drive's O_DIRECT limits: 512-byte sectors, buffers aligned to at most 32 bytes (the slices' places allow no more)
@@ -194,15 +195,17 @@ bool Engine::Impl::load_experts_gguf(std::string& err) {
     if ((int64_t) hp.rec_dtype.size() < n_xl) hp.rec_dtype.resize((size_t) n_xl, -1);
     const int64_t NE = hp.n_expert;
     const int64_t ex = hp.ex();
-    int n_gguf = 0, n_pack = 0, n_fused = 0;
+    int n_gguf = 0, n_pack = 0, n_fused = 0, n_nongated = 0;
     for (int64_t il = hp.n_dense; il < n_xl; ++il) {
         if (!hp.is_moe(il)) continue;
         Layer& l = L[(size_t) il];
+        const int64_t nf = hp.ff_exp(il);
         auto nm = [&](const char* r) { return "blk." + std::to_string(il) + ".ffn_" + r + "_exps.weight"; };
         const auto igu = idx.find(nm("gate_up")), ig = idx.find(nm("gate")), iu = idx.find(nm("up")), id = idx.find(nm("down"));
-        const bool fused = igu != idx.end() && id != idx.end();
-        const bool sep = !fused && ig != idx.end() && iu != idx.end() && id != idx.end();
-        if (!fused && !sep) {
+        const bool nongated = hp.arch == Arch::mistral5 && iu != idx.end() && id != idx.end();
+        const bool fused = !nongated && igu != idx.end() && id != idx.end();
+        const bool sep = !nongated && !fused && ig != idx.end() && iu != idx.end() && id != idx.end();
+        if (!nongated && !fused && !sep) {
             if (opt.pack.empty()) return fail(err, "--experts-gguf: no " + nm("*") + " in the set's files there are (and no --pack)");
             ++n_pack;   // (its record from the pack: load_record_layers)
             continue;
@@ -210,27 +213,71 @@ bool Engine::Impl::load_experts_gguf(std::string& err) {
         const strata::TensorInfo* d = id->second.second;
         int gu_type = -1, u_type = -1;
         kc::NativeFmt f;
+        uint64_t pg = 0, pu = 0, pd = 0;
+        if (nongated) {
+            const strata::TensorInfo* u = iu->second.second;
+            gu_type = u_type = (int) u->type;
+            if (u->shape.size() != 3 || d->shape.size() != 3 || (int64_t) u->shape[0] != ex ||
+                (int64_t) u->shape[1] != nf || (int64_t) u->shape[2] != NE ||
+                (int64_t) d->shape[0] != nf || (int64_t) d->shape[1] != ex || (int64_t) d->shape[2] != NE)
+                return fail(err, nm("up") + " / " + nm("down") + ": unexpected mistral5 non-gated expert tensor shapes");
+            if (!kc::native_fmt_nongated(gu_type, (int) d->type, ex, nf, hp.m5_relu2_clamp, f, err))
+                return fail(err, nm("*") + ": " + err);
+            pg = f.gu_row * (uint64_t) nf;
+            pu = 0;
+            pd = f.d_row * (uint64_t) ex;
+            if (pg % 512 || pd % 512)
+                return fail(err, nm("*") + ": an expert's slices are no whole 512-byte sectors (" + std::to_string(pg) + ", " +
+                                 std::to_string(pd) + " bytes): no O_DIRECT reads of them");
+            const size_t sh_u = iu->second.first, sh_d = id->second.first;
+            const strata::GgufFile &gf_u = *xg[sh_u], &gf_d = *xg[sh_d];
+            l.f_shard[0] = l.f_shard[1] = sh_u;
+            l.f_shard[2] = sh_d;
+            l.f_off[0] = l.f_off[1] = gf_u.data_start() + u->offset;
+            l.f_off[2] = gf_d.data_start() + d->offset;
+            if (l.f_off[0] + pg * (uint64_t) NE > gf_u.file_size())
+                return fail(err, gf_u.path() + ": " + u->name + " runs past its end");
+            if (l.f_off[2] + pd * (uint64_t) NE > gf_d.file_size())
+                return fail(err, gf_d.path() + ": " + d->name + " runs past its end");
+            const uint64_t head = (l.f_off[0] % 512) | (l.f_off[2] % 512);
+            f.up_off = 0;
+            if (!head) {
+                f.down_off = (pg + 4095) & ~(uint64_t) 4095;
+                f.bytes = f.down_off + pd;
+                l.rec_stride = (f.bytes + 4095) & ~(uint64_t) 4095;
+            } else {
+                f.down_off = (pg + 1024 + 4095) & ~(uint64_t) 4095;
+                f.bytes = f.down_off + pd;
+                l.rec_stride = (f.bytes + 512 + 4095) & ~(uint64_t) 4095;
+            }
+            l.eg = xg[sh_u]->tensor_data(*u);
+            l.eu = l.eg;
+            l.ed = xg[sh_d]->tensor_data(*d);
+            l.rec_fused = false;
+            ++n_nongated;
+        } else {
         if (fused) {
             const strata::TensorInfo* gu = igu->second.second;
             gu_type = u_type = (int) gu->type;
             if (gu->shape.size() != 3 || d->shape.size() != 3 || (int64_t) gu->shape[0] != ex ||
-                (int64_t) gu->shape[1] != 2 * hp.n_ff_exp || (int64_t) gu->shape[2] != NE ||
-                (int64_t) d->shape[0] != hp.n_ff_exp || (int64_t) d->shape[1] != ex || (int64_t) d->shape[2] != NE)
+                (int64_t) gu->shape[1] != 2 * nf || (int64_t) gu->shape[2] != NE ||
+                (int64_t) d->shape[0] != nf || (int64_t) d->shape[1] != ex || (int64_t) d->shape[2] != NE)
                 return fail(err, nm("gate_up") + " / " + nm("down") + ": unexpected expert tensor shapes");
         } else {
             const strata::TensorInfo *g = ig->second.second, *u = iu->second.second;
             gu_type = (int) g->type;
             u_type = (int) u->type;
             if (g->shape.size() != 3 || u->shape != g->shape || d->shape.size() != 3 || (int64_t) g->shape[0] != ex ||
-                (int64_t) g->shape[1] != hp.n_ff_exp || (int64_t) g->shape[2] != NE || (int64_t) d->shape[0] != hp.n_ff_exp ||
+                (int64_t) g->shape[1] != nf || (int64_t) g->shape[2] != NE || (int64_t) d->shape[0] != nf ||
                 (int64_t) d->shape[1] != ex || (int64_t) d->shape[2] != NE)
                 return fail(err, nm("*") + ": not [ex, n_ff, n_expert] / [n_ff, ex, n_expert]");
         }
-        if (!kc::native_fmt(gu_type, u_type, (int) d->type, ex, hp.n_ff_exp, f, err)) return fail(err, nm("*") + ": " + err);
+        if (!kc::native_fmt(gu_type, u_type, (int) d->type, ex, nf, f, err)) return fail(err, nm("*") + ": " + err);
         f.swiglu_limit = hp.clamp_exp[(size_t) il];
         f.post_silu_clamp = (hp.arch == Arch::bailingmoe3);
-        const uint64_t pg = f.gu_row * (uint64_t) hp.n_ff_exp, pu = f.up_row() * (uint64_t) hp.n_ff_exp,
-                       pd = f.d_row * (uint64_t) ex;
+        pg = f.gu_row * (uint64_t) nf;
+        pu = f.up_row() * (uint64_t) nf;
+        pd = f.d_row * (uint64_t) ex;
         if (fused) {
             const strata::TensorInfo* gu = igu->second.second;
             if ((2 * pg) % 512 || pd % 512)
@@ -296,6 +343,7 @@ bool Engine::Impl::load_experts_gguf(std::string& err) {
             l.ed = xg[sh3[2]]->tensor_data(*d);
             l.rec_fused = false;
         }
+        }
         l.fmt = f;
         l.sg = (size_t) pg;
         l.su = (size_t) pu;
@@ -305,14 +353,16 @@ bool Engine::Impl::load_experts_gguf(std::string& err) {
         hp.rec_type[(size_t) il] = gu_type;
         hp.rec_dtype[(size_t) il] = (int) d->type;
         blob_max = std::max(blob_max, l.fmt.bytes);
-        if (il < hp.n_layer) {
+        if (il < hp.n_layer || hp.arch == Arch::mistral5) {
             if (mmq::built() && mmq::supported(l.fmt.gu_type) && mmq::supported(l.fmt.up_type()) && mmq::supported(l.fmt.d_type)) {
-                const size_t gu_need = l.fmt.mixed_gu()
-                                           ? mmq::matrix_bytes(l.fmt.gu_type, hp.n_ff_exp, ex) +
-                                                 mmq::matrix_bytes(l.fmt.up_type(), hp.n_ff_exp, ex) + 4096 + 256
-                                           : mmq::matrix_bytes(l.fmt.gu_type, 2 * hp.n_ff_exp, ex);
+                const size_t gu_need = l.fmt.non_gated
+                                           ? mmq::matrix_bytes(l.fmt.gu_type, nf, ex)
+                                           : l.fmt.mixed_gu()
+                                                 ? mmq::matrix_bytes(l.fmt.gu_type, nf, ex) +
+                                                       mmq::matrix_bytes(l.fmt.up_type(), nf, ex) + 4096 + 256
+                                                 : mmq::matrix_bytes(l.fmt.gu_type, 2 * nf, ex);
                 gub_max = std::max(gub_max, gu_need);
-                db_max = std::max(db_max, mmq::matrix_bytes(l.fmt.d_type, ex, hp.n_ff_exp));
+                db_max = std::max(db_max, mmq::matrix_bytes(l.fmt.d_type, ex, nf));
             } else {
                 mmq_all = false;
             }
@@ -321,7 +371,10 @@ bool Engine::Impl::load_experts_gguf(std::string& err) {
     }
     if (opt.verbose)
         fprintf(stderr, "strata-x: routed experts of %d layers (%s) from the GGUF set %s (%zu files, %zu there)%s\n", n_gguf,
-                n_fused == n_gguf ? "2-slice fused gate_up/down" : n_fused > 0 ? "mixed fused/separate" : "3-slice gate/up/down",
+                n_nongated == n_gguf ? "2-slice non-gated up/down"
+                : n_fused == n_gguf  ? "2-slice fused gate_up/down"
+                : (n_fused > 0 || n_nongated > 0) ? "mixed expert layouts"
+                                                  : "3-slice gate/up/down",
                 opt.experts_gguf.c_str(), paths.size(),
                 (size_t) std::count_if(xg.begin(), xg.end(), [](const auto& p) { return p != nullptr; }),
                 n_pack ? (", " + std::to_string(n_pack) + " layers' records from the pack " + opt.pack).c_str() : "");
@@ -637,14 +690,15 @@ bool Engine::Impl::rec_io_init(std::string& err) {
         std::map<uint64_t, uint64_t> share;   // stride -> total record bytes in this pool
         uint64_t all = 0;
         const bool b3_mtp_cpu = std::getenv("STRATA_B3_MTP_CPU") && std::getenv("STRATA_B3_MTP_CPU")[0] == '1';
-        const bool b3_nx_vram = hp.arch == Arch::bailingmoe3 && mtp_on && !b3_mtp_cpu;
-        const bool b3_nx_pin_ram = hp.arch == Arch::bailingmoe3 && mtp_on && b3_mtp_cpu;
-        const uint64_t nx_st = (hp.arch == Arch::bailingmoe3 && mtp_on && n_xl > hp.n_layer)
-                                   ? L[(size_t) hp.n_layer].rec_stride
-                                   : 0;
+        const bool m5_mtp_cpu = std::getenv("STRATA_M5_MTP_CPU") && std::getenv("STRATA_M5_MTP_CPU")[0] == '1';
+        const bool has_nx_exps = mtp_on && n_xl > hp.n_layer &&
+                                 (hp.arch == Arch::bailingmoe3 || (hp.arch == Arch::mistral5 && hp.is_moe(hp.n_layer)));
+        const bool nx_vram = has_nx_exps && (hp.arch == Arch::bailingmoe3 ? !b3_mtp_cpu : !m5_mtp_cpu);
+        const bool nx_want_pin = has_nx_exps && (hp.arch == Arch::bailingmoe3 ? b3_mtp_cpu : m5_mtp_cpu);
+        const uint64_t nx_st = has_nx_exps ? L[(size_t) hp.n_layer].rec_stride : 0;
         for (int64_t il = hp.n_dense; il < n_xl; ++il)
             if (const uint64_t st = L[(size_t) il].rec_stride) {
-                if ((b3_nx_vram || b3_nx_pin_ram) && il >= hp.n_layer) continue;
+                if ((nx_vram || nx_want_pin) && il >= hp.n_layer) continue;
                 share[st] += st;
                 all += st;
             }
@@ -659,23 +713,90 @@ bool Engine::Impl::rec_io_init(std::string& err) {
                     bytes / 1073741824.0, room / 1073741824.0, (double) avail / 1073741824.0, head / 1073741824.0);
             bytes = room;
         }
-        double trunk_bytes = bytes;
-        if (b3_nx_pin_ram && nx_st > 0) {
-            const double nx_need = (double) hp.n_expert * (double) nx_st;
-            if (trunk_bytes > nx_need + 1073741824.0) trunk_bytes -= nx_need;
+        // the drafter's own pool (STRATA_B3_MTP_CPU / STRATA_M5_MTP_CPU) comes out of the cache's budget.  A budget that cannot hold
+        // it and 1 GiB for the trunk gives it none: its layer then shares the trunk's pools like any other, instead of its pool
+        // being pinned beyond the budget
+        const double nx_need = nx_want_pin ? (double) hp.n_expert * (double) nx_st : 0.0;
+        const bool nx_pin_ram = nx_need > 0.0 && bytes > nx_need + 1073741824.0;
+        const double trunk_bytes = nx_pin_ram ? bytes - nx_need : bytes;
+        if (nx_need > 0.0 && !nx_pin_ram) {
+            fprintf(stderr, "strata-x: SSD tier: a cache of %.1f GiB has no room for the MTP experts' own pool (%.1f GiB): they share "
+                            "the trunk's\n", bytes / 1073741824.0, nx_need / 1073741824.0);
+            for (int64_t il = hp.n_layer; il < n_xl; ++il)
+                if (const uint64_t st = L[(size_t) il].rec_stride) {
+                    share[st] += st;
+                    all += st;
+                }
         }
-        for (const auto& [st, b] : share) {
+        // One pool per record size.  Opt-in STRATA_SSD_POOL_BUCKETS=1: sizes close to each other share a pool of the largest
+        // one's slots, for sets whose layers' experts come in many sizes (Mistral 5 Flash's pruned early layers), where a pool
+        // of its own leaves a layer few slots - the price: a smaller record leaves a part of its slot unused, so the same RAM
+        // holds fewer of them.
+        const bool bucket_on = ssd_env_flag("POOL_BUCKETS", false);
+        std::vector<std::pair<uint64_t, uint64_t>> pools_spec;   // ascending (pool_stride, total_record_bytes)
+        if (bucket_on && share.size() > 2) {
+            struct SInfo {
+                uint64_t st, min_st, bytes, nl;
+            };
+            std::vector<SInfo> sv;
+            sv.reserve(share.size());
+            for (const auto& [st, b] : share) sv.push_back({st, st, b, b / std::max<uint64_t>(1, st)});
+            std::vector<SInfo> bk;   // built top-down so full-width layers keep 0% slack; reversed below
+            for (size_t i = sv.size(); i-- > 0;) {
+                if (bk.empty() || sv[i].st * 100 < bk.back().st * 72) {
+                    bk.push_back(sv[i]);
+                } else {
+                    bk.back().min_st = sv[i].min_st;
+                    bk.back().bytes += sv[i].bytes;
+                    bk.back().nl += sv[i].nl;
+                }
+            }
+            while (bk.size() >= 2 && bk.back().nl <= 2 && bk.back().min_st * 165 >= bk[bk.size() - 2].st * 100) {
+                bk[bk.size() - 2].min_st = bk.back().min_st;
+                bk[bk.size() - 2].bytes += bk.back().bytes;
+                bk[bk.size() - 2].nl += bk.back().nl;
+                bk.pop_back();
+            }
+            std::reverse(bk.begin(), bk.end());
+            pools_spec.reserve(bk.size());
+            for (const auto& b : bk) pools_spec.push_back({b.st, b.bytes});
+            if (opt.verbose && pools_spec.size() < share.size())
+                fprintf(stderr, "strata-x: SSD tier: the layers' %zu record sizes share %zu pools (STRATA_SSD_POOL_BUCKETS)\n",
+                        share.size(), pools_spec.size());
+        } else {
+            pools_spec.reserve(share.size());
+            for (const auto& [st, b] : share) pools_spec.push_back({st, b});
+        }
+        for (const auto& [st, b] : pools_spec) {
             r->pool_stride.push_back(st);
             const uint64_t want = (uint64_t) (trunk_bytes * (double) b / (double) std::max<uint64_t>(1, all) / (double) st);
             pool_n.push_back(std::max<uint64_t>(16, want));
         }
-        if (nx_st > 0 && share.find(nx_st) == share.end()) {
+        const size_t n_trunk_pools = r->pool_stride.size();
+        const auto trunk_end = r->pool_stride.begin() + (ptrdiff_t) n_trunk_pools;
+        if (nx_pin_ram && nx_st > 0) {
+            r->nx_pool = (int) r->pool_stride.size();
             r->pool_stride.push_back(nx_st);
-            pool_n.push_back(b3_nx_pin_ram ? (uint64_t) hp.n_expert : 16ull);
+            pool_n.push_back((uint64_t) hp.n_expert);
+        } else if (nx_st > 0 &&
+                   (bucket_on ? (std::lower_bound(r->pool_stride.begin(), trunk_end, nx_st) == trunk_end)
+                              : (share.find(nx_st) == share.end()))) {
+            r->pool_stride.push_back(nx_st);
+            pool_n.push_back(16ull);
         }
         for (int64_t il = hp.n_dense; il < n_xl; ++il)
-            if (const uint64_t st = L[(size_t) il].rec_stride)
-                r->layer_pool[(size_t) il] = (int) (std::find(r->pool_stride.begin(), r->pool_stride.end(), st) - r->pool_stride.begin());
+            if (const uint64_t st = L[(size_t) il].rec_stride) {
+                if (il >= hp.n_layer && r->nx_pool >= 0) {
+                    r->layer_pool[(size_t) il] = r->nx_pool;
+                } else if (il < hp.n_layer || bucket_on) {
+                    auto end_it = r->pool_stride.begin() + (ptrdiff_t) (il < hp.n_layer ? n_trunk_pools : r->pool_stride.size());
+                    auto it = std::lower_bound(r->pool_stride.begin(), end_it, st);
+                    r->layer_pool[(size_t) il] = (int) (it - r->pool_stride.begin());
+                } else {
+                    auto it = std::find(r->pool_stride.begin(), r->pool_stride.end(), st);
+                    r->layer_pool[(size_t) il] = (int) (it - r->pool_stride.begin());
+                }
+            }
     } else {
         r->pool_stride.push_back(r->slot);
         pool_n.push_back(64);
@@ -797,11 +918,12 @@ bool Engine::Impl::rec_io_init(std::string& err) {
         std::vector<size_t> w(np, 0), target(np, 0);
         size_t wsum = 0;
         for (size_t pi = 0; pi < np; ++pi) {
+            if ((int) pi == r->nx_pool) continue;
             w[pi] = r->pool_slots[pi].size();
             wsum += w[pi];
         }
         for (size_t pi = 0; pi < np; ++pi)
-            target[pi] = (brefs.size() * w[pi] + wsum / 2) / std::max<size_t>(1, wsum);
+            target[pi] = (int) pi == r->nx_pool ? 0 : (brefs.size() * w[pi] + wsum / 2) / std::max<size_t>(1, wsum);
         // Assign largest-stride pools first from bounce buffers big enough to hold them, then spill leftovers into
         // the largest compatible pool with remaining deficit (or largest compatible pool overall).
         std::vector<size_t> pool_order(np);
@@ -836,6 +958,7 @@ bool Engine::Impl::rec_io_init(std::string& err) {
         for (size_t bi = 0; bi < brefs.size(); ++bi) {
             if (used[bi]) continue;
             for (size_t pi : pool_order) {
+                if ((int) pi == r->nx_pool) continue;
                 if (brefs[bi].stride >= r->pool_stride[pi]) {
                     attach(bi, pi);
                     break;
@@ -1095,27 +1218,57 @@ uint64_t Engine::Impl::lend_buf_max_bytes() const {
 
 void Engine::Impl::lend_buf_begin_prompt() {
     std::unique_lock<std::mutex> lk(lend_mu);
-    lend_cv.wait(lk, [&] { return !lend_reclaiming; });
+    lend_cv.wait(lk, [&] { return !lend_reclaiming && lend_readers == 0; });   // (the entries may move below: no reader in them)
     lend_active = true;
     if (lend_persist_on() && lend_buf && !lend_where.empty()) {
-        // Reclaim stale entries (experts swapped out of VRAM in prior turns) before parallel lend if approaching cap;
-        // pages remain faulted (lend_buf_peak preserved) so re-populating incurs zero 4 KiB page faults.
+        // Near the cap, stale entries (experts swapped out of VRAM in prior turns) make room: the whole buffer goes, or with
+        // LEND_KEEP only they do and the live ones move together. Pages stay faulted either way (lend_buf_peak preserved).
         const size_t max_b = (size_t) std::min<uint64_t>(lend_buf_cap, lend_buf_max_bytes());
         if (lend_buf_used + (128ull << 20) > max_b) {
-            bool any_stale = false;
-            for (const auto& kv : lend_where)
-                if (kv.first < 0 || (size_t) kv.first >= resident.size() || resident[(size_t) kv.first] < 0) {
-                    any_stale = true;
-                    break;
+            struct LiveEnt {
+                size_t off;
+                int64_t key;
+                size_t aligned;
+            };
+            std::vector<LiveEnt> live;
+            std::vector<int64_t> stale;
+            size_t live_b = 0;
+            live.reserve(lend_where.size());
+            const int64_t NE = hp.n_expert;
+            for (const auto& kv : lend_where) {
+                const int64_t k = kv.first;
+                if (k >= 0 && (size_t) k < resident.size() && resident[(size_t) k] >= 0) {
+                    const size_t bytes = L[(size_t) (k / NE)].fmt.bytes;
+                    const size_t aligned = (bytes + 4095) & ~(size_t) 4095;
+                    live.push_back({(size_t) (kv.second - lend_buf), k, aligned});
+                    live_b += aligned;
+                } else {
+                    stale.push_back(k);
                 }
-            if (any_stale) {
-                lend_buf_used = 0;
-                lend_where.clear();
-                lend_nonempty.store(false, std::memory_order_release);
-                std::fill(lend_in_buf.begin(), lend_in_buf.end(), 0);
+            }
+            if (!lend_keep_on() && !stale.empty()) {
+                for (const LiveEnt& e : live) stale.push_back(e.key);
+                live.clear();
+            }
+            // (less than used: holes a failed loan's entries left, lend_buf_erase)
+            if (!stale.empty() || (lend_keep_on() && live_b < lend_buf_used)) {
+                for (int64_t k : stale) {
+                    lend_where.erase(k);
+                    if (k >= 0 && (size_t) k < lend_in_buf.size()) lend_in_buf[(size_t) k] = 0;
+                }
+                std::sort(live.begin(), live.end(), [](const LiveEnt& a, const LiveEnt& b) { return a.off < b.off; });
+                size_t new_off = 0;
+                for (const LiveEnt& e : live) {
+                    if (e.off != new_off) std::memmove(lend_buf + new_off, lend_buf + e.off, e.aligned);
+                    lend_where[e.key] = lend_buf + new_off;
+                    new_off += e.aligned;
+                }
+                lend_buf_used = new_off;
+                if (lend_where.empty()) lend_nonempty.store(false, std::memory_order_release);
             }
         }
     }
+    if (lend_where.empty()) lend_buf_used = 0;   // (no entry left: what failed loans' entries took, lend_buf_erase, is free again)
     lend_active_bytes.store((uint64_t) lend_buf_used, std::memory_order_relaxed);
 }
 
@@ -1211,7 +1364,7 @@ bool Engine::Impl::lend_buf_copy(int64_t key, void* dst, size_t bytes) {
         src_p = it->second;
         ++lend_readers;
     }
-    std::memcpy(dst, src_p, bytes);
+    bounce_copy_par(dst, src_p, bytes);
     {
         std::lock_guard<std::mutex> lk(lend_mu);
         if (--lend_readers == 0) lend_cv.notify_all();
@@ -1288,6 +1441,7 @@ bool Engine::Impl::elastic_cache_init(const std::vector<int32_t>& plan_slot, std
         // block_n, slot_block, and cache_lend invariants stay intact and pin_thr remains race-free.
         size_t moved_slots = 0, moved_blocks = 0;
         for (size_t src = np; src-- > 0;) {
+            if ((int) src == r.nx_pool) continue;
             const size_t keep = std::max<size_t>(16, r.pool_non_vram[src]);
             size_t ded_slots = 0;
             for (int si : r.pool_slots[src])
@@ -1298,7 +1452,7 @@ bool Engine::Impl::elastic_cache_init(const std::vector<int32_t>& plan_slot, std
                 int best = -1;
                 double best_ratio = 0.0;
                 for (size_t dst = 0; dst < np; ++dst) {
-                    if (dst == src || r.pool_stride[dst] > cap_stride) continue;
+                    if (dst == src || (int) dst == r.nx_pool || r.pool_stride[dst] > cap_stride) continue;
                     if (r.pool_slots[dst].size() >= r.pool_non_vram[dst]) continue;
                     const double ratio = (double) (r.pool_non_vram[dst] - r.pool_slots[dst].size()) /
                                          (double) std::max<size_t>(1, r.pool_non_vram[dst]);
@@ -1342,6 +1496,16 @@ bool Engine::Impl::elastic_cache_init(const std::vector<int32_t>& plan_slot, std
                 for (size_t pi = 0; pi < np; ++pi) {
                     r.keep_cap[pi] = (int) (f * (double) r.pool_slots[pi].size());
                     r.keep_cap_long[pi] = (int) (fl * (double) r.pool_slots[pi].size());
+                }
+            }
+            if (const char* ct = ssd_env("CACHE_TRACE"); ct && ct[0] && ctrace) {
+                if (FILE* pf = std::fopen((std::string(ct) + ".pools").c_str(), "w")) {
+                    std::fprintf(pf, "%lld %lld %zu v2\n", (long long) n_xl, (long long) hp.n_expert, r.pool_stride.size());
+                    for (size_t pi = 0; pi < r.pool_stride.size(); ++pi)
+                        std::fprintf(pf, "%llu %zu\n", (unsigned long long) r.pool_stride[pi], r.pool_slots[pi].size());
+                    for (size_t il = 0; il < r.layer_pool.size(); ++il)
+                        std::fprintf(pf, "%d%c", r.layer_pool[il], il + 1 < r.layer_pool.size() ? ' ' : '\n');
+                    std::fclose(pf);
                 }
             }
             if (opt.verbose) {
@@ -1394,7 +1558,9 @@ bool Engine::Impl::elastic_cache_init(const std::vector<int32_t>& plan_slot, std
         if (L[(size_t) il].rec_stride && il >= min_layer) pool_deep[(size_t) r.layer_pool[(size_t) il]] = 1;
     std::vector<uint64_t> need(np, 0), add_slots(np, 0);
     for (size_t pi = 0; pi < np; ++pi)
-        need[pi] = r.pool_non_vram[pi] > r.pool_slots[pi].size() ? (uint64_t) (r.pool_non_vram[pi] - r.pool_slots[pi].size()) : 0;
+        need[pi] = ((int) pi == r.nx_pool || r.pool_non_vram[pi] <= r.pool_slots[pi].size())
+                       ? 0
+                       : (uint64_t) (r.pool_non_vram[pi] - r.pool_slots[pi].size());
     // (opt-in STRATA_SSD_ELASTIC_REBAL=1: every elastic slot at the widest pool's stride, so a free block can move to any pool -
     // the price: fewer slots for the same RAM in the narrower pools, whether or not a block ever moves)
     const bool rebal_on = ssd_env_flag("ELASTIC_REBAL", false) && np >= 2;
@@ -1620,7 +1786,7 @@ void Engine::Impl::elastic_watchdog_start() {
                         int dst = -1;
                         double best_rate = 0.0;
                         for (size_t pi = 0; pi < np_rebal; ++pi) {
-                            if (delta[pi] < 64 || active_cnt[pi] >= rr.pool_non_vram[pi]) continue;
+                            if ((int) pi == rr.nx_pool || delta[pi] < 64 || active_cnt[pi] >= rr.pool_non_vram[pi]) continue;
                             const double rate = (double) delta[pi] / (double) std::max<size_t>(1, active_cnt[pi]);
                             if (rate > best_rate) {
                                 best_rate = rate;
@@ -1738,8 +1904,10 @@ void Engine::Impl::elastic_ensure_room(uint64_t need_bytes, bool allow_lend_recl
         if (avail == 0) return 0;
         free_b = mem_free_bytes();
         uint64_t sf = avail < want_avail ? want_avail - avail : 0;
-        // Before a large anonymous burst (lend_buf / prompt handoff), also keep MemFree above kswapd's watermark
-        if (need_bytes >= (256ull << 20) && free_b > 0) {
+        // Before a large anonymous burst (lend_buf / prompt handoff), also keep MemFree above kswapd's watermark -
+        // with LEND_KEEP not while MemAvailable has ample (>= 4 GiB) reclaimable page-cache headroom above want_avail
+        // (avoids parking warm Tier-2b cache whose recovery is throttled to 1 block/sec).
+        if (need_bytes >= (256ull << 20) && free_b > 0 && (!lend_keep_on() || avail < want_avail + (4ull << 30))) {
             const uint64_t want_free = need_bytes + (2ull << 30);
             if (free_b < want_free) sf = std::max<uint64_t>(sf, want_free - free_b);
         }
@@ -1783,6 +1951,13 @@ dsv41::ExpertIo::Handle Engine::Impl::rec_submit(int64_t il, int64_t e, uint8_t*
     return rec_io(il, e, dst, dsv41::IoClass::Demand);
 }
 
+/// Opt-in STRATA_SSD_SPLIT_IO=1: a decode miss' gate and up rows are computed as soon as they have been read, while its down
+/// rows still are (run_cpu_jobs); a record's read is cut there for it (rec_io)
+static bool split_io_on() {
+    static const bool on = ssd_env_flag("SPLIT_IO", false);
+    return on;
+}
+
 /// moex (the GGUF set): expert e of layer il read into dst, a slot of rec_stride bytes (4 KiB aligned) - a pack's record in
 /// one extent; a GGUF set's virtual record (load_experts_gguf) in its three slices, each into its place (0, up_off,
 /// down_off): a slice that starts inside a sector is read from that sector's start, the bytes before it landing in the gap
@@ -1795,16 +1970,21 @@ dsv41::ExpertIo::Handle Engine::Impl::rec_io(int64_t il, int64_t e, uint8_t* dst
         if (pi < r.pool_rec_reads_n) r.pool_rec_reads[pi].fetch_add(1, std::memory_order_relaxed);
     }
     const Layer& l = L[(size_t) il];
-    if (!l.rec_gguf) return r.io->submit(r.fd[(size_t) il], (uint64_t) e * l.rec_stride, l.rec_stride, dst, cls);
+    const bool split = split_io_on() && !l.fmt.non_gated;   // (only then a read has a first phase: gate + up, before down)
+    if (!l.rec_gguf) {
+        const uint64_t p1_b = (split && l.fmt.down_off > 0 && l.fmt.down_off < l.rec_stride) ? (uint64_t) l.fmt.down_off : 0ull;
+        return r.io->submit(r.fd[(size_t) il], (uint64_t) e * l.rec_stride, l.rec_stride, dst, cls, p1_b);
+    }
     dsv41::ExpertIo::Seg seg[dsv41::ExpertIo::kMaxSegs];
     dsv41::ExpertIo::Fix fix;
     int n = 0;
-    const int n_parts = l.rec_fused ? 2 : 3;
-    const int sh_idx[3] = {0, l.rec_fused ? 2 : 1, 2};
+    const bool two_part = l.rec_fused || l.fmt.non_gated;
+    const int n_parts = two_part ? 2 : 3;
+    const int sh_idx[3] = {0, two_part ? 2 : 1, 2};
     const uint64_t len[3] = {l.rec_fused ? 2 * (uint64_t) l.sg : (uint64_t) l.sg,
-                             l.rec_fused ? (uint64_t) l.sd : (uint64_t) l.su,
+                             two_part ? (uint64_t) l.sd : (uint64_t) l.su,
                              (uint64_t) l.sd};
-    const size_t place[3] = {0, l.rec_fused ? l.fmt.down_off : l.fmt.up_off, l.fmt.down_off};
+    const size_t place[3] = {0, two_part ? l.fmt.down_off : l.fmt.up_off, l.fmt.down_off};
     for (int k = 0; k < n_parts; ++k) {
         const int si = sh_idx[k];
         const int fd = r.xfd[l.f_shard[si]];
@@ -1822,7 +2002,8 @@ dsv41::ExpertIo::Handle Engine::Impl::rec_io(int64_t il, int64_t e, uint8_t* dst
             seg[n++] = {lo, end - lo, dst + place[k] - h, fd, h + len[k]};
         }
     }
-    return r.io->submit(r.xfd[l.f_shard[0]], seg, n, fix.seg >= 0 ? &fix : nullptr, cls);
+    const int p1_s = (split && n >= 2) ? (n - 1) : 0;   // (down is the last extent)
+    return r.io->submit(r.xfd[l.f_shard[0]], seg, n, fix.seg >= 0 ? &fix : nullptr, cls, p1_s);
 }
 
 namespace {
@@ -1894,7 +2075,7 @@ int Engine::Impl::ssd_victim(int64_t key, int64_t below, bool pinned_only, bool 
     };
     if (below >= 0)   // (moex, KEEP_DONE: an empty slot of its pool (or a larger one unless own_pool_only) first, whatever its tick)
         for (size_t pi = pi0; pi < pi_end; ++pi) {
-            if (r.pool_stride[pi] < need) continue;
+            if ((il_k < hp.n_layer && (int) pi == r.nx_pool) || r.pool_stride[pi] < need) continue;
             for (const int i : r.pool_slots[pi]) {
                 const RecordIo::Slot& c = r.cs[(size_t) i];
                 if (c.eblock >= 0 && (pinned_only || r.elastic_parked[(size_t) c.eblock])) continue;
@@ -1909,7 +2090,7 @@ int Engine::Impl::ssd_victim(int64_t key, int64_t below, bool pinned_only, bool 
         size_t best_pi = pi_end;
         int prob_cnt = 0, active_cnt = 0;
         for (size_t pi = pi0; best_prob < 0 && best_prot < 0 && pi < pi_end; ++pi) {
-            if (r.pool_stride[pi] < need) continue;
+            if ((il_k < hp.n_layer && (int) pi == r.nx_pool) || r.pool_stride[pi] < need) continue;
             best_pi = pi;
             prob_cnt = 0;
             active_cnt = 0;
@@ -1952,7 +2133,7 @@ int Engine::Impl::ssd_victim(int64_t key, int64_t below, bool pinned_only, bool 
     const bool pcg = prompt_cache_guard();
     int best = -1, pref = -1;   // the least recently used slot; ... among those holding a layer >= prefer_ge (a long prompt's)
     for (size_t pi = pi0; best < 0 && pi < pi_end; ++pi) {
-        if (r.pool_stride[pi] < need) continue;
+        if ((il_k < hp.n_layer && (int) pi == r.nx_pool) || r.pool_stride[pi] < need) continue;
         for (const int i : r.pool_slots[pi]) {
             const RecordIo::Slot& c = r.cs[(size_t) i];
             if (c.eblock >= 0 && (pinned_only || r.elastic_parked[(size_t) c.eblock])) continue;
@@ -2340,9 +2521,11 @@ void Engine::Impl::prompt_keep_drop(int slot) {
 
 namespace {
 /// moex (§63 step 2): block k of the cache can be lent - its bytes hold `bytes`, and none of its slots is pinned by a decode
-/// layer's call, held, used by the running prompt, lent already or reading.  Under r.mu
+/// layer's call, held, used by the running prompt, lent already or reading; never one of the drafter's own pool, whose
+/// records no trunk read brings back.  Under r.mu
 bool block_free(const Engine::Impl::RecordIo& r, size_t k, size_t bytes) {
     const int f = r.block_first[k], n = r.block_n[k];
+    if (n > 0 && r.nx_pool >= 0 && r.cs[(size_t) f].pool == r.nx_pool) return false;
     if (n <= 0 || (size_t) n * r.pool_stride[(size_t) r.cs[(size_t) f].pool] < bytes) return false;
     for (int i = f; i < f + n; ++i) {
         const auto& c = r.cs[(size_t) i];
@@ -2698,7 +2881,7 @@ int Engine::Impl::ssd_take_for(int64_t key) {
 void Engine::Impl::ssd_warm(const std::vector<int64_t>& rank, size_t n_prof, const std::vector<int32_t>* planned) {
     warm_slot.clear();
     warm_done.clear();
-    if (!rio || !rio->io || n_prof == 0) return;
+    if (!rio || !rio->io || (n_prof == 0 && rio->nx_pool < 0)) return;   // (without a profile: the drafter's own pool alone)
     const char* e = ssd_env("CACHE_WARM");
     if (!(e && (e[0] == '1' || e[0] == '2'))) return;   // (a value that starts with 1 is mode 1, as before)
     const bool fused_pass = e[0] == '2';
@@ -2735,11 +2918,29 @@ void Engine::Impl::ssd_warm(const std::vector<int64_t>& rank, size_t n_prof, con
         const size_t pi0 = (size_t) r.layer_pool[(size_t) il];
         const size_t pi_end = own_only ? std::min(pi0 + 1, r.pool_stride.size()) : r.pool_stride.size();
         for (size_t pi = pi0; slot < 0 && pi < pi_end; ++pi)
-            if (r.pool_stride[pi] >= need && !free_slots[pi].empty()) {
+            if (!(il < hp.n_layer && (int) pi == r.nx_pool) && r.pool_stride[pi] >= need && !free_slots[pi].empty()) {
                 slot = free_slots[pi].back();
                 free_slots[pi].pop_back();
             }
         if (slot >= 0) warm_picks.push_back({key, slot});
+    }
+    // Pre-warm CPU-pinned NextN MTP experts (r.nx_pool) so draft steps do not wait for cold SSD reads: every one the profile's
+    // picks above do not hold already.
+    if (r.nx_pool >= 0 && !free_slots[(size_t) r.nx_pool].empty()) {
+        std::vector<uint8_t> picked((size_t) ((n_xl - hp.n_layer) * NE), 0);
+        for (const auto& [key, slot] : warm_picks)
+            if (key >= hp.n_layer * NE) picked[(size_t) (key - hp.n_layer * NE)] = 1;
+        for (int64_t il = hp.n_layer; il < n_xl; ++il) {
+            if (r.layer_pool[(size_t) il] != r.nx_pool || !L[(size_t) il].rec_stride) continue;
+            for (int64_t ex = 0; ex < NE && !free_slots[(size_t) r.nx_pool].empty(); ++ex) {
+                const int64_t key = il * NE + ex;
+                if (picked[(size_t) (key - hp.n_layer * NE)]) continue;
+                if (in_vram(key) || (!ram_off.empty() && ram_off[(size_t) key] >= 0) || r.where.count(key)) continue;
+                const int slot = free_slots[(size_t) r.nx_pool].back();
+                free_slots[(size_t) r.nx_pool].pop_back();
+                warm_picks.push_back({key, slot});
+            }
+        }
     }
     warm_t0 = clk::now();
     if (fused_pass) {
@@ -3148,7 +3349,7 @@ bool Engine::Impl::route_bias_init(std::string& err) {
     if (prompt_margin > 0.0f)
         fprintf(stderr, "strata-x: STRATA_DSV41_ROUTE_BIAS_PROMPT_MARGIN: the prompt's margin %g, the decode's %g\n", prompt_margin,
                 route_margin);
-    if (strong_cache_on()) {
+    if (strong_cache_on() && hp.arch != Arch::mistral5) {
         const char* rp = ssd_env("ROUTE_PUBLISH");
         if (!rp || rp[0] != '1')
             fprintf(stderr, "strata-x: warning: STRATA_DSV41_STRONG_CACHE without STRATA_DSV41_ROUTE_PUBLISH=1 treats every decode hit as strong\n");
@@ -3395,8 +3596,15 @@ bool Engine::Impl::ssd_has_nonblocking(int64_t key, bool require_ready) const {
     return true;
 }
 
+int64_t Engine::Impl::ahead_target(int64_t il) const {
+    int64_t t = il + ahead_d;
+    if (hp.arch == Arch::mistral5 && ahead_d == 1 && t < hp.n_layer && !hp.is_moe(t) && hp.m5_ffn(t) == 0)
+        ++t;
+    return t;
+}
+
 bool Engine::Impl::ahead_from(int64_t il) const {
-    const int64_t t = il + ahead_d;   // the layer guessed: on this layer's GPU (its router's weights are there)
+    const int64_t t = ahead_target(il);   // the layer guessed: on this layer's GPU (its router's weights are there)
     return rio && rio->ahead_on && t < hp.n_layer && hp.is_moe(t) && ldev[(size_t) t] == ldev[(size_t) il] && L[(size_t) t].rec_stride > 0;
 }
 
@@ -3567,7 +3775,8 @@ void Engine::Impl::lead_trace(int64_t il, int T, int k, const int32_t* ids, cons
         for (int64_t e = 0; e < E; ++e) {
             const float v = hp.v41 ? std::sqrt(x[e] > 20.0f ? x[e] : log1pf(expf(x[e]))) : (1.0f / (1.0f + expf(-x[e])));
             pv[(size_t) e] = std::isnan(v) ? -FLT_MAX : v;
-            sw[(size_t) e] = pv[(size_t) e] + bv[(size_t) e];
+            // (a router whose bias is on the logit ranks by that sum - Mistral 5 Flash, m5_strong_mark; its weights stay the sigmoid's)
+            sw[(size_t) e] = (hp.m5_bias_on_logits && !std::isnan(x[e]) ? x[e] : pv[(size_t) e]) + bv[(size_t) e];
         }
         float wsum = 0.0f;
         for (int j = 0; j < k; ++j)
@@ -3626,7 +3835,9 @@ void Engine::Impl::lead_trace(int64_t il, int T, int k, const int32_t* ids, cons
 }
 
 bool Engine::Impl::run_cpu_jobs(int64_t il, std::vector<kc::ExpertJobMulti>& jobs, const std::vector<int64_t>& keys, std::string& err,
-                                const std::vector<int32_t>* ahead, int64_t ahead_layer, const std::vector<uint8_t>* strong) {
+                                const std::vector<int32_t>* ahead, int64_t ahead_layer, const std::vector<uint8_t>* strong,
+                                const std::function<void()>& prep_act,
+                                const std::function<const std::vector<int32_t>*(bool)>& fetch_ahead) {
     const kc::NativeFmt& f = L[(size_t) il].fmt;
     struct LendReadGuard {
         Engine::Impl* m = nullptr;
@@ -3635,7 +3846,7 @@ bool Engine::Impl::run_cpu_jobs(int64_t il, std::vector<kc::ExpertJobMulti>& job
             Engine::Impl* p = m;
             m = nullptr;
             std::lock_guard<std::mutex> lk(p->lend_mu);
-            if (p->lend_readers > 0 && --p->lend_readers == 0 && p->lend_reclaiming) p->lend_cv.notify_all();
+            if (p->lend_readers > 0 && --p->lend_readers == 0) p->lend_cv.notify_all();   // (a reclaim or the next prompt waits)
         }
         ~LendReadGuard() { release(); }
     } lend_guard;
@@ -3681,13 +3892,19 @@ bool Engine::Impl::run_cpu_jobs(int64_t il, std::vector<kc::ExpertJobMulti>& job
         }
     }
     const bool pipe = pipe_active;
+    // whoever runs the pool holds pool_mu, the decode too: bounce_copy_par and route_pen_update_range only try the lock, from
+    // other threads, and may run the pool once they have it
     auto run_pool = [&](kc::ExpertJobMulti* jdata, int jn) {
-        if (pipe) {
-            std::lock_guard<std::mutex> lk(pipe_cpu_mu);
-            pool->run_split_multi_native(f, jdata, jn);
-        } else {
-            pool->run_split_multi_native(f, jdata, jn);
-        }
+        std::lock_guard<std::mutex> lk(pool_mu);
+        pool->run_split_multi_native(f, jdata, jn);
+    };
+    auto run_gu = [&](std::vector<kc::ExpertJobMulti>& j, const std::vector<int>& sl) {
+        std::lock_guard<std::mutex> lk(pool_mu);
+        pool->run_split_multi_native_gu(f, j.data(), (int) j.size(), sl.data());
+    };
+    auto run_dn = [&](std::vector<kc::ExpertJobMulti>& j, const std::vector<int>& sl) {
+        std::lock_guard<std::mutex> lk(pool_mu);
+        pool->run_split_multi_native_dn(f, j.data(), (int) j.size(), sl.data());
     };
     if (pipe) {
         std::lock_guard<std::mutex> lk(pipe_cpu_mu);
@@ -3697,9 +3914,52 @@ bool Engine::Impl::run_cpu_jobs(int64_t il, std::vector<kc::ExpertJobMulti>& job
         ssd_st.cpu_ram += (int64_t) ram.size();
         ssd_st.cpu_ssd += (int64_t) ssd.size();
     }
+    bool act_prepped = false;
+    struct SharedPackGuard {
+        bool active = false;
+        ~SharedPackGuard() { if (active) kc::native_shared_pack_clear(); }
+    } shared_pack_guard;
+    auto ensure_act = [&]() {
+        if (!act_prepped) {
+            act_prepped = true;
+            if (prep_act) prep_act();
+            if (!pipe) {
+                const void* uniq[kc::MAXT];
+                int nuniq = 0;
+                for (size_t i = 0; i < jobs.size() && nuniq < kc::MAXT; ++i) {
+                    for (int t = 0; t < jobs[i].nt && nuniq < kc::MAXT; ++t) {
+                        const void* p = jobs[i].nact[t];
+                        if (!p) continue;
+                        bool dup = false;
+                        for (int u = 0; u < nuniq; ++u)
+                            if (uniq[u] == p) { dup = true; break; }
+                        if (!dup) uniq[nuniq++] = p;
+                    }
+                }
+                if (nuniq > 0) {
+                    kc::native_shared_pack_set(f, uniq, nuniq);
+                    shared_pack_guard.active = true;
+                }
+            }
+        }
+    };
+    bool ahead_sent = false;
+    auto send_ahead = [&](bool blocking) {
+        if (ahead_sent) return;
+        const std::vector<int32_t>* ap = ahead;
+        if (!ap && fetch_ahead) ap = fetch_ahead(blocking);
+        if (ap) {
+            ahead_sent = true;
+            if (!ap->empty()) ssd_ahead(ahead_layer, ap->data(), (int) ap->size());
+        } else if (blocking) {
+            ahead_sent = true;
+        }
+    };
     if (ssd.empty()) {
-        if (ahead) ssd_ahead(ahead_layer, ahead->data(), (int) ahead->size());   // nothing to wait for here: the guesses at once
+        ensure_act();
+        if (hp.arch != Arch::mistral5) send_ahead(true);   // nothing to wait for here: the guesses at once
         if (!ram.empty()) run_pool(ram.data(), (int) ram.size());
+        if (hp.arch == Arch::mistral5) send_ahead(false);  // Shortcut MoE: non-blocking poll; decode.cpp finishes before doorbell release
         return true;
     }
     RecordIo& r = *rio;
@@ -3737,7 +3997,9 @@ bool Engine::Impl::run_cpu_jobs(int64_t il, std::vector<kc::ExpertJobMulti>& job
             slot.push_back(sl);
         }
         if (slot.empty()) return fail(err, "the SSD cache has no free slot (every one pinned or being read)");
-        if (ahead && b0 == 0) ssd_ahead(ahead_layer, ahead->data(), (int) ahead->size());   // queued behind this layer's demand
+        // Demand O_DIRECT reads are now in flight: overlap activation quantization behind NVMe DMA startup.
+        ensure_act();
+        if (b0 == 0 && hp.arch != Arch::mistral5) send_ahead(true);   // queued behind this layer's demand
         // Dispatch CPU jobs whose records are already in RAM or SSD cache while missing records are read from disk;
         // each job writes disjoint rows and the pool splits by rows, so execution order does not affect results.
         std::vector<kc::ExpertJobMulti> now, rest;
@@ -3772,10 +4034,89 @@ bool Engine::Impl::run_cpu_jobs(int64_t il, std::vector<kc::ExpertJobMulti>& job
             }
         }
         if (!now.empty()) run_pool(now.data(), (int) now.size());   // meanwhile
+        // Mistral 5: after the RAM and cached experts' jobs, a look for the next layers' reads that does not wait
+        if (b0 == 0 && hp.arch == Arch::mistral5) send_ahead(false);
         lend_guard.release();   // ram (lend_buf) jobs are done: release reader count before any SSD waits or error retries
         static const bool wait_any_on = ssd_env_flag("WAIT_ANY", false);
         double wait_ms = 0.0;
-        if (!wait_any_on || later.size() <= 1) {
+        if (split_io_on() && !pipe && !f.non_gated && !later.empty() && later.size() <= (size_t) kc::ExpertPool::kMaxSplitMulti) {
+            // Opt-in STRATA_SSD_SPLIT_IO=1: a record's first phase (gate, up, the gated product and its quantization) as soon as
+            // its gate and up rows have been read, its down rows once they are too - the same rows from the same kernels as in
+            // one call (native_pool_test compares the two bit for bit)
+            const size_t nl = later.size();
+            std::vector<uint8_t> p1_ran(nl, 0), dn_done(nl, 0);
+            size_t rem_cnt = nl;
+            std::vector<dsv41::ExpertIo::Handle> hs;
+            std::vector<uint8_t> p1_flags;
+            std::vector<kc::ExpertJobMulti> gu_jobs, dn_jobs, full_jobs;
+            std::vector<int> gu_slots, dn_slots, full_slots;
+            hs.reserve(nl);
+            p1_flags.reserve(nl);
+            gu_jobs.reserve(nl);
+            dn_jobs.reserve(nl);
+            full_jobs.reserve(nl);
+            gu_slots.reserve(nl);
+            dn_slots.reserve(nl);
+            full_slots.reserve(nl);
+            while (rem_cnt > 0) {
+                hs.clear();
+                p1_flags.clear();
+                for (size_t k = 0; k < nl; ++k) {
+                    if (dn_done[k]) continue;
+                    hs.push_back(r.cs[(size_t) slot[later[k]]].h);
+                    p1_flags.push_back(p1_ran[k]);
+                }
+                const auto tw = clk::now();
+                r.io->wait_any_ready(hs.data(), p1_flags.data(), hs.size());
+                wait_ms += ms_since(tw);
+                gu_jobs.clear(); gu_slots.clear();
+                dn_jobs.clear(); dn_slots.clear();
+                full_jobs.clear(); full_slots.clear();
+                size_t p1_pending_cnt = 0;
+                for (size_t k = 0; k < nl; ++k) {
+                    if (dn_done[k]) continue;
+                    const size_t i = later[k];
+                    const RecordIo::Slot& c = r.cs[(size_t) slot[i]];
+                    const bool is_done = !c.h || c.h->done.load(std::memory_order_acquire);
+                    if (is_done) {
+                        const bool had_err = c.h && c.h->error.load(std::memory_order_acquire) != 0;
+                        if (p1_ran[k] && !had_err) {
+                            kc::ExpertJobMulti& jb = ssd[b0 + i];
+                            jb.blob = c.p;
+                            jb.up = jb.down = nullptr;
+                            dn_jobs.push_back(jb);
+                            dn_slots.push_back((int) k);
+                        } else {
+                            if (!take(i, full_jobs)) return false;
+                            full_slots.push_back((int) k);
+                        }
+                        dn_done[k] = 1;
+                        --rem_cnt;
+                    } else if (!p1_ran[k] && c.h->p1_done.load(std::memory_order_acquire) &&
+                               c.h->error.load(std::memory_order_acquire) == 0) {
+                        kc::ExpertJobMulti& jb = ssd[b0 + i];
+                        jb.blob = c.p;
+                        jb.up = jb.down = nullptr;
+                        gu_jobs.push_back(jb);
+                        gu_slots.push_back((int) k);
+                        p1_ran[k] = 1;
+                        ++p1_pending_cnt;
+                    } else if (p1_ran[k]) {
+                        ++p1_pending_cnt;
+                    }
+                }
+                if (!dn_jobs.empty()) run_dn(dn_jobs, dn_slots);
+                if (!full_jobs.empty()) {
+                    if (p1_pending_cnt > 0) {
+                        run_gu(full_jobs, full_slots);
+                        run_dn(full_jobs, full_slots);
+                    } else {
+                        run_pool(full_jobs.data(), (int) full_jobs.size());
+                    }
+                }
+                if (!gu_jobs.empty()) run_gu(gu_jobs, gu_slots);
+            }
+        } else if (!wait_any_on || later.size() <= 1) {
             const auto tw = clk::now();
             for (size_t i : later) {
                 r.io->wait(r.cs[(size_t) slot[i]].h);
@@ -3783,6 +4124,7 @@ bool Engine::Impl::run_cpu_jobs(int64_t il, std::vector<kc::ExpertJobMulti>& job
             }
             wait_ms += ms_since(tw);
             if (!rest.empty()) run_pool(rest.data(), (int) rest.size());
+            if (b0 == 0 && hp.arch == Arch::mistral5) send_ahead(false);
         } else {
             // Overlap AVX-512 MoE execution of completed reads with remaining in-flight NVMe reads.
             // Each job writes disjoint output rows, so arrival-order dispatch is 100% bit-exact.
@@ -3807,6 +4149,7 @@ bool Engine::Impl::run_cpu_jobs(int64_t il, std::vector<kc::ExpertJobMulti>& job
                     }
                 }
                 if (!rest.empty()) run_pool(rest.data(), (int) rest.size());
+                if (b0 == 0 && hp.arch == Arch::mistral5) send_ahead(false);
                 rem.swap(still);
             }
         }

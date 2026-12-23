@@ -74,6 +74,7 @@ bool cpu_avx512_ok() {
 bool cpu_avx512bw_ok() {
     static const bool ok = [] {
         if (const char* f = std::getenv("STRATA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
+        if (cpu_isa_cap() < 3) return false;   // STRATA_FORCE_ISA, as cpu_avx512_ok
         unsigned r[4] = {0, 0, 0, 0};
         auto cpuid = [&](unsigned leaf, unsigned sub) {
 #if defined(_MSC_VER)
@@ -391,13 +392,22 @@ void act_quant_any(const float* x, int n, ActQ& a) {
 bool native_experts_available() noexcept { return false; }
 bool native_fmt(int, int, int64_t, int64_t, NativeFmt&, std::string& err) { err = "built without native experts"; return false; }
 bool native_fmt(int, int, int, int64_t, int64_t, NativeFmt&, std::string& err) { err = "built without native experts"; return false; }
+bool native_fmt_nongated(int, int, int64_t, int64_t, float, NativeFmt&, std::string& err) { err = "built without native experts"; return false; }
 void native_quant_act(const NativeFmt&, const float*, void*) { std::abort(); }
 void native_quant_h(const NativeFmt&, const float*, void*) { std::abort(); }
 int native_gu_mt_min(int) { return 2; }
 void native_gu_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
 void native_down_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
+void native_gu_rows_split(const NativeFmt&, const uint8_t*, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
+void native_down_rows_at(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
+int native_quant_h_slice_align(const NativeFmt&) noexcept { return 0; }
+void native_quant_h_slice(const NativeFmt&, const float*, void*, int, int) { std::abort(); }
+bool native_nongated_fused_q8_ok(const NativeFmt&, int) noexcept { return false; }
+void native_nongated_rows_q8(const NativeFmt&, const uint8_t*, const void* const*, int, void* const*, int, int) { std::abort(); }
 void native_act_pack_gen_set(uint64_t) noexcept {}
 uint64_t native_act_pack_gen() noexcept { return 0; }
+void native_shared_pack_set(const NativeFmt&, const void* const*, int) {}
+void native_shared_pack_clear() {}
 #endif
 
 bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {

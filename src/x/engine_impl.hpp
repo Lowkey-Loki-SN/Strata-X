@@ -327,6 +327,7 @@ struct Scratch {
     uint8_t* dcand = nullptr;
     int32_t *dclist = nullptr, *dccount = nullptr;   ///< moex (§56 C, CAND_ONLY): a score block's rows' candidate lists, counts
     uint32_t* dckeys = nullptr;                      ///< moex (CAND_KEYS): a score block's rows' block keys (dsv41_candidates)
+    uint32_t* dsel_ws = nullptr;                     ///< dsv4_lid_select's workspace for its multi-block kernels (kDsv4LidSelWsWords a row)
     // Hy4-flash (hy4.cpp), per sub-batch token: the attention's query rows [q_abs | q_pe] (H x 576), its gate (H x 256), the
     // kv_a row (576), the indexer's pooled-value projection (128), the latent MoE's input and combined output (per row of the
     // window / chunk: n_ex), the Engram's normed rows (cols x dim) and its fused projection (5 x n_embd); per decode window the
@@ -344,17 +345,21 @@ struct Scratch {
     float *m5_o = nullptr, *m5_k = nullptr, *m5_v = nullptr, *m5_iq = nullptr, *m5_ik = nullptr, *m5_iw = nullptr;
     float *m5_scores = nullptr, *m5_part = nullptr;
     int32_t *m5_sel = nullptr, *m5_sel_cnt = nullptr;
+    void* xq_hit = nullptr;   ///< moex: dedicated Q8_1 buffer for s2-overlapped Mistral 5 VRAM hits (decode only)
+    int64_t m5_scores_ctx = 0;   ///< moex: allocated row stride of m5_scores (opt.n_ctx for win, right-sized for pr)
 };
 
 /// The prompt path's MoE buffers for one chunk (Strata's prefill: GU / H / Hq / Dm / Xq, the group buffers, the
 /// grouping tables, the identity row map).
 struct MoeBufs {
     int64_t rows = 0;                 ///< T * k
+    int64_t cap_grp = 0;              ///< moex: max rows per MMQ group (gu/hq/xq sized for cap_grp when < rows)
     uint8_t *xq = nullptr, *hq = nullptr;
     float *gu = nullptr, *hb = nullptr, *dm = nullptr;
     int64_t ld_gu = 0;                ///< gu's row stride in floats: 2 nf, or n with STRATA_DSV41_DM_ALIAS (moex, §33)
     uint8_t *grp_gu = nullptr, *grp_d = nullptr;
     int32_t *ident = nullptr, *grp = nullptr;   ///< grp: [src (rows) | slot (rows) | bounds ...] on the device
+    size_t grp_cap = 0;               ///< capacity of grp in int32_t elements
 };
 
 struct Stream;   ///< a chunk's streamed experts (prompt.cpp)
@@ -469,6 +474,31 @@ public:
     };
     std::vector<WcacheEnt> wcache_ent;
     unsigned long long* d_wc_bad = nullptr;   ///< STRATA_X_WCACHE_CHECK=1: [0] words differing, [1] words compared, at hits
+    /// Scoped TC3 activation-plane cache in the tail of bf16_f32: avoids re-running split_bf16_planes across consecutive
+    /// projections of the same read-only input `x` (GDP 6-way, MQA, V4.1 KV compressor, SwiGLU up/gate).
+    const float* tc_x_src = nullptr;
+    int tc_x_n = 0, tc_x_T = 0, tc_x_planes = 0;
+    bool tc_x_ready = false;
+    struct TcXScope {
+        Stage& g;
+        bool active = false;
+        TcXScope(Stage& s_, const float* x, int n_in, int T, bool on = true) : g(s_), active(on) {
+            if (active) {
+                g.tc_x_src = x;
+                g.tc_x_n = n_in;
+                g.tc_x_T = T;
+                g.tc_x_ready = false;
+            }
+        }
+        void reset() {
+            if (active) {
+                g.tc_x_src = nullptr;
+                g.tc_x_ready = false;
+                active = false;
+            }
+        }
+        ~TcXScope() { reset(); }
+    };
     /// how many of the top slots the prompt path may borrow: 90% of them, 128 stay, and the drafter's pinned ones (the last
     /// stage's first) are never lent
     int64_t lendable() const;
@@ -585,7 +615,7 @@ public:
     /// kernel writes on `s` before the routing's readback; strong_take() counts them once that readback has landed
     uint8_t* h_smark = nullptr;
     int smark_il = -1;
-    void strong_mark(int il, int T);
+    void strong_mark(int il, int T, bool accumulate = false);
     void strong_take();
     int32_t* h_grp = nullptr;        ///< pinned: the grouping tables (mirrors mb.grp)
     float* h_hand[2] = {nullptr, nullptr};   ///< pinned: the residual rows handed to the next stage (double buffer)
@@ -611,7 +641,18 @@ public:
         int n_next = 0;
     };
     int lm_k = 0;                    ///< the window's chunks the next lend makes room for (Impl::prompt sets it; 0: off)
+    int lm_ring = 0;                 ///< per-stage layer-major ring capacity (0: default hp.n_expert; Mistral 5 wave mode: adaptive)
     std::vector<LmRows> lmw;         ///< [chunk of the window], carved by lend
+    // Mistral 5 wave-partitioned layer-major staging (allocated lazily only when a layer's routed experts exceed ring_n;
+    // freed on exit from prompt() so decode holds zero extra host RAM)
+    float* lm_hxl_h = nullptr;
+    float* lm_dm_h = nullptr;
+    size_t lm_hxl_cap = 0;
+    size_t lm_dm_cap = 0;
+    uint8_t* lm_snap_h = nullptr;
+    size_t lm_snap_h_bytes = 0;
+    bool lm_wave_ensure(size_t hxl_floats, size_t dm_floats, std::string& err);
+    void lm_wave_free();
     /// moex, opt-in STRATA_DSV41_WINDOW_GATE=1: a window's stream gated - each MoE layer's routing, every
     /// chunk's, before the layer's FFN halves (prompt_window), and the issuer reads the experts some chunk routes (the others'
     /// slots go back unread) in place of every non-resident one.  lw_ids / lw_wts: chunk c's ids and weights at c x lw_cap x k
@@ -620,10 +661,19 @@ public:
     int32_t* lw_ids = nullptr;
     float* lw_wts = nullptr;
     float* lw_cpre = nullptr;
+    int32_t* lw_h_ids = nullptr;     ///< pinned host copy of lw_ids (eliminates per-chunk D2H syncs & Pass-1 re-reads)
+    cudaEvent_t lw_ev[2] = {nullptr, nullptr};   ///< async D2H completion events for incremental WINDOW_GATE routing
     int64_t lw_cap = 0;              ///< the rows of a chunk's slice
     int lw_k = 0;                    ///< ... and the slices
     bool lw_off = false;             ///< ... could not be allocated once: this stage's windows stream ungated from then on
     bool lw_grow(int K, int64_t rows, std::string& err);   ///< the buffers for K chunks of up to `rows` rows
+    /// ... and, where the GPU has the free memory, the routing pass's FFN mixer rows for the FFN pass (prompt_window), at most
+    /// 256 MiB; a prompt call's, freed at its end
+    float* lm_mix = nullptr;
+    size_t lm_mix_bytes = 0;
+    size_t lm_mix_no = 0;            ///< the smallest size this call had no room for (0: none yet)
+    bool lm_mix_ensure(size_t bytes);
+    void lm_mix_free();
     /// moex (DSV41_PLAN §63), opt-in STRATA_DSV41_LM_HOST=1: a window of more chunks than the loan holds rows for - lm_win of
     /// them, their rows in pinned host memory (lmh: per chunk [R | the carried pre-mix | the top-k lists | the candidate masks],
     /// each part T rows long, so the first two are the hand-off's layout), the loan's lm_k sets their staging ring: (layer,
@@ -687,6 +737,7 @@ public:
     uint8_t* dcand = nullptr;
     int32_t *dclist = nullptr, *dccount = nullptr;   ///< moex (§56 C): CAND_ONLY's lists (Scratch)
     uint32_t* dckeys = nullptr;                      ///< moex: the candidates' block keys (Scratch)
+    uint32_t* dsel_ws = nullptr;                     ///< ... this scratch's
     float *hqf = nullptr, *hgate = nullptr, *hkv = nullptr, *hiv = nullptr, *hxl = nullptr, *hml = nullptr;   ///< Hy4 (Scratch)
     float *hegr = nullptr, *hegkv = nullptr, *hpart = nullptr;
     int32_t* ecnt = nullptr;         ///< ERNIE-5.5 (Scratch)
@@ -697,6 +748,8 @@ public:
     float *m5_o = nullptr, *m5_k = nullptr, *m5_v = nullptr, *m5_iq = nullptr, *m5_ik = nullptr, *m5_iw = nullptr;
     float *m5_scores = nullptr, *m5_part = nullptr;
     int32_t *m5_sel = nullptr, *m5_sel_cnt = nullptr;
+    void* xq_hit = nullptr;          ///< moex: dedicated Q8_1 buffer for s2-overlapped Mistral 5 VRAM hits
+    int64_t m5_scores_ctx = 0;       ///< moex: active row stride of m5_scores
     void* m5_sel_ws = nullptr;       ///< moex: the multi-block DSA selection's workspace (long contexts; alloc_state_mistral5)
     int SB = kTmax;                  ///< the active scratch's sub-batch
     // Hy4-flash (hy4.cpp): its attention, the latent MoE's ends, and the Engram's write into the streams of rows [r0, r0
@@ -796,7 +849,17 @@ public:
     /// The captured features' first `rows` rows (positions pos0..) into every drafter block's ring.
     bool dspark_inject(int rows, int64_t pos0, std::string& err, bool use_graph = false);
     /// A block of n drafts after `anchor` at position pos (dsp_tok / dsp_prob).
-    bool dspark_draft(int32_t anchor, int64_t pos, int n, std::string& err, float early_conf = 0.0f, float early_cum = 0.0f);
+    bool dspark_draft(int32_t anchor, int64_t pos, int n, std::string& err, float early_conf = 0.0f, float early_cum = 0.0f,
+                      bool async_tail = false);
+    /// `async_tail`: it may return with the head and the Markov chain still queued (dsp_pend_async; the captured graphs only) -
+    /// dspark_draft_finish then waits for them and reads the drafts.
+    bool dspark_draft_finish(std::string& err);
+    bool dsp_pend_async = false;
+    int dsp_pend_T = 0;
+    int32_t dsp_pend_anchor = 0;
+    int64_t dsp_pend_pos = 0;
+    bool dsp_pend_dv = false;
+    double dsp_pend_ms = 0.0, dsp_pend_pool = 0.0, dsp_pend_mk = 0.0;   ///< the launch's own time, its experts', its Markov part's
     /// STRATA_DSV41_DSPARK_VRAM_MIB: between draft steps, the drafter's most routed experts into its VRAM slots (dspark.cpp)
     bool dspark_vram_promote(std::string& err);
     bool dspark_moe(int il, int T, std::string& err);
@@ -934,10 +997,11 @@ public:
     bool mmq_ok(const DT& w) const;
     void mmq_dense(const DT& w, const float* x, float* y, int T);
     void mmq_dense_q(const DT& w, float* y, int T);   ///< mmq_dense reusing activations already quantized in mb.xq
-    void pj(const DT& w, const float* x, const void* xqn, float* y, int T);
+    void pj(const DT& w, const float* x, const void* xqn, float* y, int T, int ldy = 0);
     /// moex (the Mistral 5 hill-climb): pj of each (matrix, output) on the same x in one launch (gemv_bf16_multi /
-    /// gemv_fp8_multi: each row by the kernel its own pj would run - the same bits); false where a pj would take another
-    /// path (a quantized or mixed set, a prompt sub-batch, STRATA_X_MULTI=0): the caller runs the pj calls
+    /// gemv_fp8_multi / gemv_mixed_multi: each row by the kernel its own pj would run - the same bits; under
+    /// STRATA_X_FP8_MMA=4 rounding only, kernels.hpp); false where a pj would take another path (a quantized matrix, a prompt
+    /// sub-batch, STRATA_X_MULTI=0): the caller runs the pj calls
     struct PjOut {
         const DT* w;
         float* y;
@@ -945,13 +1009,14 @@ public:
     };
     bool pj_multi(int T, const float* x, std::initializer_list<PjOut> ps);
     /// y (T, n_out) = x (T, n_in) W^T for an F32 weight: gemv_f32_w on a window, cuBLAS SGEMM on a prompt sub-batch
-    void gemv_t(const float* W, const float* x, float* y, int n_in, int n_out, int T);
+    void gemv_t(const float* W, const float* x, float* y, int n_in, int n_out, int T, int ldy = 0);
     /// moex (DSV41_PLAN §62): gemv_t over an F32 weight or a BF16 one (STRATA_DSV41_BF16_W): on a window gemv_bf16_w, on a
     /// prompt sub-batch the F32 values widened into bf16_f32 and gemv_t's GEMM on them - the same bits either way
-    void gemv_dt(const DT& w, const float* x, float* y, int n_in, int n_out, int T);
+    void gemv_dt(const DT& w, const float* x, float* y, int n_in, int n_out, int T, int ldy = 0);
     /// per-head products (H heads of [n_out x n_in], head-major rows x_hm (H, T, n_in) -> y_hm (H, T, n_out)): one MMQ
     /// launch with the heads as experts on a prompt sub-batch; heads_q8_0 / per-head MMVQ on a window
-    void heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_in, int n_out, int T, const float* gate = nullptr);
+    bool heads_mm(const DT& w, const float* x_hm, float* y_hm, int H, int n_in, int n_out, int T, const float* gate = nullptr,
+                  bool row_major_out = false);
 
     // a layer's parts, T tokens (T <= SB for the mixers): rows passed explicitly
     void mhc_half(int il, int T, const float* Rr, float* cur_r, float* coef_r, bool attn, bool flat_valid = false);
@@ -960,6 +1025,8 @@ public:
     void gqa(int il, int64_t pos0, int T, const float* in, float* out_r);   ///< MiMo
     void dsv4(int il, int64_t pos0, int T, const float* in, float* out_r);  ///< DeepSeek-V4 (dsv4.cpp)
     void dsv41(int il, int64_t pos0, int T, const float* in, float* out_r); ///< DeepSeek-V4.1 (dsv41.cpp)
+    /// Opt-in STRATA_DSV41_L20_SKIP=1: populate KV/compressor/index caches on a KV-owner layer without attention/MoE.
+    void dsv41_kv_only(int il, int64_t pos0, int T, const float* in);
     /// DeepSeek-V4.1: the carried pre-mix at the start of a window - one-hot (stream 0) on every row
     void v41_pre_reset(int T);
     /// DeepSeek-V4.1's engram rows (the stage of the engram layers: the first): a window's (mapped, kTmax rows - the graphs
@@ -1094,6 +1161,10 @@ public:
     bool mtp_catchup(int T, const int32_t* toks, const float* h_src, int64_t pos0, int32_t& tok, float& prob, std::string& err);
     bool mtp_catchup_launch(int T, const int32_t* toks, const float* h_src, int64_t pos0, std::string& err);
     bool mtp_catchup_finish(int32_t& tok, float& prob, std::string& err);
+    bool mtp_m5_cpu_launch(int Tm, const int32_t* toks, const float* h_src, int64_t pos0, std::string& err);
+    bool mtp_m5_cpu_finish(int32_t& tok, float& prob, std::string& err);
+    bool mtp_ov_cpu = false;
+    int mtp_ov_Tm = 0;
     /// Draft j >= 1 of a window at pos (d: the drafts so far): GLM chains its one block on its own hidden; MiMo runs block j
     /// over rows pos .. pos + j - 1 (mainline's chained heads: block j's caches hold the catch-up's rows, not the drafts').
     bool mtp_chain_step(int j, const int32_t* d, int64_t pos, int32_t& tok, float& prob, std::string& err);
@@ -1152,6 +1223,9 @@ public:
     double ssd_sh_pend_bytes = 0.0;  ///< pending streamed bytes between ssd_sh_ev[0] and ssd_sh_ev[1]
     int ssd_sh_pend_n_ssd = 0;       ///< SSD-read experts in the pending layer (0 => RAM/PCIe link sample)
     int ssd_sh_pend_n_gpu = 0;       ///< GPU-streamed experts in the pending layer
+    double m5_wave_gpu_ms = 0.0;     ///< EMA of per-chunk GPU MoE time (ms) in m5_wave for PROMPT_CPU_SHARE budget
+    bool m5_wave_ev_pend = false;    ///< ssd_sh_ev[0..1] timing a non-first m5_wave chunk's GPU MoE on stream s
+    int m5_wave_ev_k = 1;            ///< ... or a whole window's in one pass: the chunks that time is of
     /// STRATA_X_SYNC_CHECK=1: sync this stage's stream and fail with `what` and the layer on a CUDA error (debugging)
     bool sync_check(const char* what, int il, std::string& err);
     /// ... and with STRATA_X_SYNC_CHECK=2 also scan `n` floats at d for NaN / Inf
@@ -1160,7 +1234,7 @@ public:
     bool prompt_nextn(int T, int n_next, int64_t pos0, const int32_t* next_toks, Stream& stream, std::string& err);
     bool prompt_mtp_mimo(int T, int n_next, int64_t pos0, const int32_t* next_toks, std::string& err);
     size_t own_prompt_bytes = 0;
-    size_t h_grp_cap = 0;
+    size_t h_grp_cap = 0, h_ids_cap = 0;   ///< (ints each)
     int h_hand_rows = 0;
     /// moex (DSV41_BACKLOG #78, Impl::stop_layers): this stage's running state (state_regions) at the start of its last
     /// chunks, device copies in the loan (lend) - stage si keeps n_stages - si of them (it runs at most that many chunks ahead
@@ -1168,11 +1242,13 @@ public:
     struct RunSnap {
         int64_t pos = -1;
         uint8_t* d = nullptr;
+        bool host = false;
     };
     std::vector<RunSnap> run_snaps;
     int run_snap_next = 0;
     int64_t run_pos = -1;
     const uint8_t* lm_snap_src = nullptr;   ///< per-stage layer-major snapshot source (race-free across stages)
+    bool lm_snap_host = false;              ///< true when lm_snap_src points to pinned host memory (Mistral 5 LM)
     /// moex (DSV41_PLAN §30), opt-in STRATA_DSV41_TAIL_BATCH=1: the bounded replay's tails of a call - the rows of the last
     /// replay_tail before each read start (a checkpoint cut, the call's end) through the layers from replay_layer on - run
     /// together once the call's chunks are done (prompt_tails), each of those layers streamed once for all of them instead
@@ -1299,6 +1375,17 @@ struct Engine::Impl {
     int64_t head_lo = 0;
     DT output_lo, output_hi;
     float *hs_x_h = nullptr, *hs_x_d = nullptr, *hs_lo_h = nullptr, *hs_lo_d = nullptr;
+    /// moex, opt-in STRATA_SSD_HEAD_SPLIT_FAST=1 / STRATA_DSV41_HEAD_SPLIT_FAST=1: with the head split, a window whose sampling
+    /// allows it (kn::shard_best_ok) has each GPU draw the winner of its own rows (kn::sample_shard_best) and 16 bytes a row
+    /// cross instead of a part's logits; sample_rows takes the better of the two - the token the joined logits would give.
+    /// head_split_fast: the coming window's head may do so (head_split_p: its sampling); head_split_done: it did
+    bool head_split_fast = false;
+    bool head_split_done = false;
+    kn::SamplerParams head_split_p{};
+    bool logits_stale = false;            ///< ... and then nothing joined the logits: Stage::logits holds an older window's
+    /// STRATA_DSV41_DRAFT_Q4_HEAD=1 (or STRATA_SSD_DRAFT_Q4_HEAD=1): the one reader of the switch - the head's split, the auto
+    /// layer split's room for it and the head itself follow the same value
+    static bool draft_q4_head_on() { return ssd_policy::ssd_env_flag("DRAFT_Q4_HEAD", false); }
     /// Opt-in Split/Single Q4_0 draft LM head (STRATA_DSV41_DRAFT_Q4_HEAD=1): quantized from output.weight at load
     /// for V4.1 DSpark drafting; trunk verification always keeps exact BF16 output.weight
     bool draft_q4_on = false;
@@ -1434,6 +1521,12 @@ struct Engine::Impl {
         }
     }
     void reset_dev_cache() const { dev_cache() = -1; }
+    /// ... and for a caller that may find another GPU current than the record says (a plain cudaSetDevice ran before): switched
+    /// whatever the record says, and recorded
+    void set_dev_now(int dev) const {
+        cudaSetDevice(dev);
+        dev_cache() = dev;
+    }
 
     // the VRAM expert tier: uniform slots of the largest blob; a residency table; decayed routing counts
     int64_t n_slots = 0;
@@ -1515,6 +1608,9 @@ struct Engine::Impl {
     uint8_t* nx_base = nullptr;
     size_t nx_bytes = 0;
     int64_t nx_count = 0;
+    /// the drafter's experts have a place of their own - that region, or an SSD cache pool (RecordIo::nx_pool): no plan, fill or
+    /// swap gives them one of the trunk's slots
+    bool nx_own_place() const { return nx_count > 0 || (rio && rio->nx_pool >= 0); }
     bool nx_requanted = false;          ///< true when nx_base was loaded/requantized via the DRAFT_EXPS_QTYPE (Ling: STRATA_DSV41_'s, Mistral 5: STRATA_SSD_'s)
     std::vector<int32_t> token_misses;
     using SpecPick = ssd_policy::SpecPick;
@@ -1645,6 +1741,10 @@ struct Engine::Impl {
         bool get(uint64_t row, uint8_t* out);
         void put(uint64_t row, const uint8_t* in);
         bool has(uint64_t row);   ///< (moex) held now, nothing copied or counted
+        /// the rows held, in a file (STRATA_DSV41_EG_CACHE_PATH) under the table's identity `sig`; load takes back only the rows of
+        /// batches whose checksum holds and whose numbers are `valid`, and none from another table's file
+        bool save(const char* path, uint64_t sig) const;
+        size_t load(const char* path, uint64_t sig, const std::function<bool(uint64_t)>& valid);
     };
     /// The Engram's table (per_layer_token_embd, FP8 E4M3 rows of `dim` bytes in the GGUF), the compressed id of every
     /// position read so far, and the staging of a window's rows ([slot j][cap][cols][dim]) and validity ([cap][cols])
@@ -1695,6 +1795,9 @@ struct Engine::Impl {
     void vmm_unmap_from(VmmArr& a, size_t bytes);
     void vmm_free(VmmArr& a);
     bool hy4_retire_slots(Stage& g, int64_t new_n, std::string& err);
+    /// opt-in STRATA_SSD_RETIRE_RESCUE=1: the most used experts of slots about to go move to others (kept, to_file: hy4_retire_slots's
+    /// counts of the experts that go, for the ones that lose their slot here)
+    void retire_rescue(Stage& g, int64_t new_n, int64_t& kept, int64_t& to_file);
     /// moex (2026-11-19): the later stages' Engram rows of a prompt chunk, gathered into the row cache while the first stage runs
     /// the chunk (by its first position; a later stage waits for its chunk's before its own gather)
     std::mutex eg_pf_mu;
@@ -1846,6 +1949,7 @@ struct Engine::Impl {
         std::vector<int> kept_layer;                 ///< moex (§59 P6): [layer] a long prompt's kept records (KEEP_SPREAD)
         bool long_now = false;                       ///< the running prompt is such a prompt
         int prefer_ge = -1;                          ///< ... the first layer its victims are taken from first (-1: plain LRU)
+        int nx_pool = -1;                            ///< dedicated pinned pool for CPU-resident MTP experts (never evicted by trunk)
         bool keep_on = false;
         std::atomic<int64_t> kept_total{0};          ///< records the prompts read into the cache (stats)
         std::atomic<int64_t> adm_free{0}, adm_hot{0};   ///< moex (§41): of them past the share, into free slots / routed by 1 / D
@@ -1883,7 +1987,9 @@ struct Engine::Impl {
     /// are read into the staging slots while the pool computes the RAM-resident ones, then the pool computes those
     bool run_cpu_jobs(int64_t il, std::vector<kc::ExpertJobMulti>& jobs, const std::vector<int64_t>& keys, std::string& err,
                       const std::vector<int32_t>* ahead = nullptr, int64_t ahead_layer = -1,
-                      const std::vector<uint8_t>* strong = nullptr);
+                      const std::vector<uint8_t>* strong = nullptr,
+                      const std::function<void()>& prep_act = nullptr,
+                      const std::function<const std::vector<int32_t>*(bool)>& fetch_ahead = nullptr);
     /// The SSD cache's slot for `key`, its read submitted when absent (demand or read-ahead); -1: every slot pinned or in flight
     int ssd_slot(int64_t key, bool demand, bool strong = true, bool hold_slot = false);
     /// The cache's victim for key's record: the least recently used slot of its pool (that pool full: a larger one) not pinned
@@ -1902,6 +2008,12 @@ struct Engine::Impl {
     /// (kept faulted between turns for fast lending; MADV_DONTNEED'd by watchdog first if OS needs RAM)
     static bool lend_buf_on();
     static bool lend_persist_on();
+    /// Opt-in STRATA_SSD_LEND_KEEP=1 / STRATA_DSV41_LEND_KEEP=1: a prompt's loan takes less of what RAM holds already
+    /// (lend_buf_begin_prompt, elastic_ensure_room).  What stays carries no route penalty: with a route bias the output can change.
+    static bool lend_keep_on() {
+        static const bool v = [] { return ssd_policy::ssd_env_flag("LEND_KEEP", false); }();
+        return v;
+    }
     static bool strong_cache_on();
     static int strong_prob_pct();   ///< STRATA_DSV41_STRONG_CACHE=2..50: Strong-SLRU probation % (2->10%; 0/1: off)
     mutable std::mutex lend_mu;
@@ -1925,6 +2037,7 @@ struct Engine::Impl {
     void lend_buf_erase(const std::vector<int64_t>& keys);
     const uint8_t* lend_buf_ptr(int64_t key) const;
     bool lend_buf_copy(int64_t key, void* dst, size_t bytes);
+    void bounce_copy_par(void* dst, const void* src, size_t bytes);
     void lend_buf_release();
     uint64_t lend_buf_reclaim_idle(bool* waited = nullptr);
     bool prompt_keep_has_pinned(int64_t key);
@@ -2045,6 +2158,13 @@ struct Engine::Impl {
         static const bool v = [] { return ssd_policy::ssd_env_flag("SWAP_CACHE", false); }();
         return v;
     }
+    /// Opt-in STRATA_SSD_SWAP_CACHE_CAP=1 / STRATA_DSV41_SWAP_CACHE_CAP=1 (with swap_cache): those swaps count towards the
+    /// round's 8 fills from the SSD cache like every other one.  Which experts VRAM holds changes, so with a route bias the
+    /// output can too.
+    static bool swap_cache_cap() {
+        static const bool v = [] { return ssd_policy::ssd_env_flag("SWAP_CACHE_CAP", false); }();
+        return v;
+    }
     /// Opt-in STRATA_SSD_FREE_REFILLED=1 / STRATA_DSV41_FREE_REFILLED=1 (with swap_cache and async_fill): free cache copies
     /// of lent VRAM experts after refill.
     static bool free_refilled() {
@@ -2067,8 +2187,11 @@ struct Engine::Impl {
     std::unique_ptr<Mistral5Vision> m5vision;
     bool encode_pictures(const std::vector<std::pair<std::string, std::string>>& files, std::vector<int64_t>& rows, double& ms,
                          std::string& how, std::string& err);
-    /// layer il predicts layer il + 1's experts on its GPU (DeepSeek-V4.1's records with read-ahead on, the next layer there)
+    /// layer il predicts its target MoE layer's experts on its GPU (Mistral 5 hops GDP + no-FFN blocks to reach Sparse MQA MoE)
+    int64_t ahead_target(int64_t il) const;
     bool ahead_from(int64_t il) const;
+    size_t wcache_bytes_want() const;
+    int64_t prompt_m5_ctx = 0;   ///< right-sized m5_scores row stride during prompt loans (0 = opt.n_ctx)
     /// moex (DSV41_PLAN §27): STRATA_DSV41_AHEAD=d - the read-ahead guesses layer il + d from layer il's rows (1: the next)
     int ahead_d = 1;
     EngineStats ssd_st;   ///< run_cpu_jobs' counters (cpu_ram, cpu_ssd, ms_ssd_wait), added into Engine::stats
@@ -2164,6 +2287,7 @@ struct Engine::Impl {
         /// read (slow in the drive's slow mode).  STRATA_DSV41_EG_ROW_CACHE_MIB sizes it (256; 0: none); its memory is touched at the load, before the SSD tier
         /// and the RAM copy are sized
         mutable EgRowCache cache;
+        uint64_t cache_sig = 0;   ///< the table's identity (its file and layout) for STRATA_DSV41_EG_CACHE_PATH's saved rows
         static uint64_t ckey(int j, int64_t row) { return ((uint64_t) j << 40) | (uint64_t) row; }
         /// moex (DSV41_BACKLOG #59), opt-in STRATA_DSV41_EG_READER=1: per engram layer, Strata's n-gram reader on the rows'
         /// and on the scales' table (Qwen's ngram/ple_reader: a chunk's pages deduplicated and sorted, a bounded number in
@@ -2225,6 +2349,7 @@ struct Engine::Impl {
         std::atomic<uint64_t> done_seq{0};      ///< the last job completely done (all engram layers)
         int64_t pos0 = 0;
         int T = 0, cap = 0, r0 = 0;
+        bool phase1_only = false;
         uint8_t* buf = nullptr;
         bool phase1_ok = true;
         std::string phase1_err;
@@ -2238,7 +2363,7 @@ struct Engine::Impl {
         uint32_t ring_val = 0;
     };
     std::unique_ptr<EgHelper> eg_help;
-    void eg_help_post(int64_t pos0, int T, uint8_t* buf, int cap, int r0);   ///< eg_rows on the helper
+    void eg_help_post(int64_t pos0, int T, uint8_t* buf, int cap, int r0, bool phase1_only = false);   ///< eg_rows on the helper
     /// moex (DSV41_BACKLOG #140, DSV41_PLAN §76; STRATA_DSV41_EG_RING=0: off): the first engram layer's rows' half too runs in
     /// the layer before (eg_pre_kv), behind the graph's wait for the rows - which the helper then releases itself as Phase 1
     /// ends, while the host is still in that layer's CPU experts.
@@ -2277,6 +2402,12 @@ struct Engine::Impl {
         bool has_conf = false;                      ///< confidence head present (v41 or ernie)
         DT conf;                                    ///< V4.1 / ERNIE: the confidence head, F32 [n_embd + rank] on the last GPU
         uint16_t *w1_bf16 = nullptr, *w2_bf16 = nullptr;   ///< opt-in BF16 copies of Markov embed/head (STRATA_DSV41_DSPARK_BF16_MARKOV=1)
+        void* w1_host = nullptr;                           ///< opt-in STRATA_DSV41_DSPARK_W1_HOST=1: w1 in mapped RAM (w1 / w1_bf16 point there)
+        uint8_t* w2_q4 = nullptr;                          ///< opt-in STRATA_DSV41_DSPARK_Q4_MARKOV=1: w2 as Q4_0
+        Dspark();
+        Dspark(const Dspark&) = delete;
+        Dspark& operator=(const Dspark&) = delete;
+        ~Dspark();   ///< frees w1_host (~Impl clears the stages first: no kernel still reads it); dspark.cpp
         /// opt-in STRATA_DSV41_DSPARK_VRAM_MIB=N (V4.1, the captured blocks graph): the most routed experts' blobs on the last
         /// GPU.  A block's routed pairs whose expert is resident run in the grouped GPU kernels, as the trunk's VRAM tier's
         /// hits do; the others in the CPU pool.  The host counts the routings (halved every 256 draft steps) and, between
@@ -2486,10 +2617,11 @@ struct Engine::Impl {
     bool route_bias_init(std::string& err);
     void route_pen_update();
     void route_pen_update_range(int64_t l0, int64_t l1);
-    const float* route_pen_for(int64_t il) const { return route_pen ? route_pen + il * hp.n_expert : nullptr; }
+    /// Layer il's penalties; none for a draft head's block (il >= n_layer): the tables hold the trunk's layers
+    const float* route_pen_for(int64_t il) const { return route_pen && il < hp.n_layer ? route_pen + il * hp.n_expert : nullptr; }
     /// ... a decode graph's: the stage's VRAM copy where there is one
     const float* route_pen_win(int64_t il) const {
-        if (!route_pen) return nullptr;
+        if (!route_pen || il >= hp.n_layer) return nullptr;
         if (!route_pen_dev.empty() && il < (int64_t) ldev.size() && route_pen_dev[(size_t) ldev[(size_t) il]])
             return route_pen_dev[(size_t) ldev[(size_t) il]] + il * hp.n_expert;
         return route_pen + il * hp.n_expert;
@@ -2600,6 +2732,11 @@ struct Engine::Impl {
         if ((size_t) g.di < upkeep_ordered.size()) upkeep_ordered[(size_t) g.di] = 0;
     }
     void order_copy_stream(Stage& g);
+    /// moex: every stage's order taken before the DSpark draft that overlaps the upkeep is queued: the slot copies wait for the
+    /// window's kernels, not for the drafter's head and Markov chain behind them (neither reads a slot).  order_copy_stream then
+    /// takes no other until work that does touch the slots is queued there (copy_order_stale)
+    void order_before_draft();
+    bool upkeep_pre_ordered = false;
     // serving: the live sequence, the checkpoints, the sampler's buffers
     std::vector<int32_t> live;                       ///< the tokens whose state the engine holds
     std::vector<ImageKey> live_imgs;                 ///< moex: the images inside `live`
@@ -2609,6 +2746,7 @@ struct Engine::Impl {
     std::vector<ImageSpan> img;
     bool first_top_pending = false;                  ///< STRATA_X_FIRST_TOP: the request's first sample is still to come
     void first_top_probe(const float* row, int64_t counter_pos);   ///< session.cpp
+    bool first_top_wants() const;                    ///< ... whether the probe will read the next sampled row's logits
     /// The encoder row for position `pos`, or nullptr (no image there).
     const float* image_row(int64_t pos) const {
         if (img.empty() || pos < 0) return nullptr;
@@ -2624,7 +2762,8 @@ struct Engine::Impl {
     int ck_deep = 4;                    ///< moex: deep checkpoints kept (0: every ck_every fresh tokens, in the LRU, as before)
     uint64_t ck_clock = 0;
     PromptCtl* pctl = nullptr;
-    /// moex (DSV41_BACKLOG #78), STRATA_DSV41_STOP_LAYERS=1 (DeepSeek-V4.1, two or more stages): a stop is looked for between
+    /// moex (DSV41_BACKLOG #78), STRATA_DSV41_STOP_LAYERS=1 (prompt.cpp names the families; two or more stages), and any
+    /// layer-major call of theirs: a stop is looked for between
     /// a chunk's layers too, not only between chunks - each stage keeps its running state as it was at the start of the
     /// chunks the last stage has not finished, and after a stop every stage is put back to where the last stage got
     bool stop_layers = false;

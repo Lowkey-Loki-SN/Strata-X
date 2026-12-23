@@ -21,6 +21,7 @@
 // This file is compiled for AVX2 and must not run anything before the engine's cpu_avx2_ok() check: no runtime
 // initializer at namespace scope (#391, 016ea2e), the switches are read on first use.
 #include "strata/kernels/cpu/iq_avx2.hpp"
+#include "strata/kernels/cpu/mx_avx2.hpp"
 #include "strata/kernels/glu_act.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
@@ -202,10 +203,11 @@ int prefetch_distance() {
     return d;
 }
 
+template <int BYTES = 128>
 inline void rows_ahead(const uint8_t* blk, int pf) {
     if (pf <= 0) return;
     _mm_prefetch((const char*) blk + pf, _MM_HINT_T0);
-    _mm_prefetch((const char*) blk + pf + 64, _MM_HINT_T0);
+    if constexpr (BYTES > 80) _mm_prefetch((const char*) blk + pf + 64, _MM_HINT_T0);
 }
 
 // ---- per format: one 32-value half (values 64*j + 32*half .. +31) -> grid magnitudes, sign vector, scales
@@ -569,17 +571,35 @@ template <> struct Fmt64<16> {   // IQ2_XXS (Fmt32<16>)
         sc0 = sc32(2 * (int) (w0 >> 28) + 1);
         sc1 = sc32(2 * (int) (w1 >> 28) + 1);
     }
-    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE __m512i prep_scales(const uint8_t*) { return _mm512_setzero_si512(); }
-    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode512(const uint8_t* b, int j, __m512i, __m512i& g, uint64_t& neg, __m512i& sc) {
+    // One 64B load deinterleaves all 32 grid bytes (low 256b) + vectorized even_signs256 for all 256 weights (high 256b).
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE __m512i prep_scales(const uint8_t* b) {
+        const __m512i raw = _mm512_loadu_si512((const void*) (b + 2));
+        const __m512i deint = _mm512_permutexvar_epi32(
+            _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15), raw);
+        const __m256i sgn = even_signs256(_mm512_extracti64x4_epi64(deint, 1));
+        return _mm512_inserti64x4(deint, sgn, 1);
+    }
+    STRATA_AVX512BW_FN static STRATA_ALWAYS_INLINE void decode512(const uint8_t* b, int j, __m512i prep, __m512i& g, uint64_t& neg, __m512i& sc) {
+        const __m256i grid = _mm512_castsi512_si256(prep);
+        const __m256i sgn = _mm512_extracti64x4_epi64(prep, 1);
+        __m128i gb;
+        if (j == 0) {
+            gb = _mm256_castsi256_si128(grid);
+            neg = (uint64_t) _mm_cvtsi128_si64(_mm256_castsi256_si128(sgn));
+        } else if (j == 1) {
+            gb = _mm_bsrli_si128(_mm256_castsi256_si128(grid), 8);
+            neg = (uint64_t) _mm_extract_epi64(_mm256_castsi256_si128(sgn), 1);
+        } else if (j == 2) {
+            gb = _mm256_extracti128_si256(grid, 1);
+            neg = (uint64_t) _mm_cvtsi128_si64(_mm256_extracti128_si256(sgn, 1));
+        } else {
+            gb = _mm_bsrli_si128(_mm256_extracti128_si256(grid, 1), 8);
+            neg = (uint64_t) _mm_extract_epi64(_mm256_extracti128_si256(sgn, 1), 1);
+        }
+        g = _mm512_i32gather_epi64(_mm256_cvtepu8_epi32(gb), (const long long*) iq2xxs_grid, 8);
         const uint8_t* q = b + 2 + 16 * j;
-        const __m128i v = _mm_loadu_si128((const __m128i*) q);
-        const __m256i idx = _mm256_cvtepu8_epi32(
-            _mm_shuffle_epi8(v, _mm_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1)));
-        g = _mm512_i32gather_epi64(idx, (const long long*) iq2xxs_grid, 8);
-        const uint32_t w0 = u32(q + 4), w1 = u32(q + 12);
-        neg = even_mask64(w0, w1);
-        sc = _mm512_mask_set1_epi32(_mm512_set1_epi32((int) odd_scale32.v[w0 >> 28]), 0xFF00u,
-                                    (int) odd_scale32.v[w1 >> 28]);
+        sc = _mm512_mask_set1_epi32(_mm512_set1_epi32((int) odd_scale32.v[q[7] >> 4]), 0xFF00u,
+                                    (int) odd_scale32.v[q[15] >> 4]);
     }
 };
 

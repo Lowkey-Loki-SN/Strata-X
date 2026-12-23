@@ -9,11 +9,11 @@
 // jobs arrive while others are still being computed.  Here they cannot: the host must SUM all ten outputs
 // before the next layer starts, so a layer is a barrier by construction and the queue never holds more than
 // one batch.  A ring would add a wrap-around to get wrong and buy nothing.  What is kept from the phase is
-// the part that matters: `head`/`done` are single fetch_add counters, one claim per worker, no lock.
+// the part that matters: `next_`/`done_` are single fetch_add counters, one claim per worker, no lock.
 //
 // THE COMPLETION PROTOCOL, because this is where a pool usually goes wrong.  `run()` waits for `done == n`
 // AND for every worker to PARK.  Waiting only for `done` is not enough: a worker can still be inside the
-// drain loop after its last `done` increment, and the host resetting `head` underneath it would let that
+// drain loop after its last `done` increment, and the host resetting `next_` underneath it would let that
 // worker claim a job from the NEXT batch before the next batch has been published.
 //
 // **AND `parked` IS NOT ENOUGH EITHER (issue #29).**  A worker that went to sleep (after `kSpinBeforeSleep`) is
@@ -21,10 +21,12 @@
 // idle.  On a card with most experts in VRAM the workers sleep in the middle of a request, tiny batches finish
 // before a sleeper is awake, and that moment comes round constantly: a late worker could claim from the NEXT
 // batch while the host was still writing it, run a job twice, or add to `done` after the host had reset it -
-// and `done != n` then never ended, with the GPU waiting on the pool forever.  So every claim carries its
-// batch: `head` is one 64-bit word `epoch | njobs | index`, a claim is a CAS that only succeeds for the epoch
-// the worker woke for, and a late worker's claim simply fails.  A claim that succeeds belongs to the current
-// batch, whose description the host cannot change until that job's `done` has landed.
+// and `done != n` then never ended, with the GPU waiting on the pool forever.  So a worker says that it is about
+// to look before it looks: it writes `kBetween` to its own state word, then reads `open_epoch_`, and joins only
+// if that is the epoch it woke for.  The host closes the batch (`open_epoch_` = 0) and then waits until every
+// worker's word reads parked or asleep before it touches the description.  The four accesses are seq_cst, so
+// either the worker sees the batch closed or the host sees the worker and waits: a late worker never claims, and
+// within a batch a claim is one `fetch_add` on `next_`.
 #pragma once
 
 #include "strata/kernels/cpu/expert.hpp"
@@ -193,6 +195,10 @@ public:
     void run_split_multi(ExpertJobMulti* jobs, int n);
     /// Plan v0.3 P6: the same for a native pack's layer (ggml-cpu arithmetic, `nact` activations).
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
+    /// Split Phase-1 (gate+up + intermediate quant) and Phase-2 (down) for NVMe split I/O overlap (STRATA_SSD_SPLIT_IO=1).
+    /// `slots` (length n, each in [0, kMaxSplitMulti)) maps each job to its persistent SplitBufMulti slot across GU -> DN.
+    void run_split_multi_native_gu(const NativeFmt& f, ExpertJobMulti* jobs, int n, const int* slots);
+    void run_split_multi_native_dn(const NativeFmt& f, ExpertJobMulti* jobs, int n, const int* slots);
     /// moex (DSV41_PLAN §35): fn(arg, i) for i in [0, n) on the workers and the host, returning when all are done - a
     /// batch like the others (one claim per task), for the host's own work between windows (the tier's record hashes)
     void run_tasks(void (*fn)(void*, int), void* arg, int n);
@@ -206,11 +212,11 @@ public:
     /// it.
     long long pauses() const { return 0; }
 
-    /// **WHERE `run()` SPENDS ITS TIME, in milliseconds accumulated over its lifetime.**  Three phases per
-    /// layer - wait for every worker to be parked, wait for the drain, wait for them to re-park - and until now
-    /// all three were reported as one number.  Without the split there is no way to tell a pool that is slow at
-    /// the WORK from one that is slow at the SYNCHRONISATION, and those need opposite fixes: the first is a
-    /// kernel problem and the second is a barrier problem.
+    /// **WHERE `run()` SPENDS ITS TIME, in milliseconds accumulated over its lifetime.**  Two phases per
+    /// layer - wait for the drain, wait for the workers to re-park.  Without the split there is no way to tell a
+    /// pool that is slow at the WORK from one that is slow at the SYNCHRONISATION, and those need opposite fixes:
+    /// the first is a kernel problem and the second is a barrier problem.  `wait_park`, once the wait for the
+    /// workers to park before a batch, is 0: every batch now ends with them parked (its place in the log line stays).
     ///
     /// Only the host thread touches these, in `run()`, so they need no atomics.
     void phase_ms(double& wait_park, double& drain, double& repark) const {
@@ -235,12 +241,14 @@ private:
     int phase_tasks(int64_t rows) const;
     int tasks_ = 0;
     void worker(int id);
-    void drain(int id, ExpertScratch& scratch, uint32_t epoch);
+    void drain(int id, ExpertScratch& scratch);
     void run_phase(int mode, int n_tasks);
-    /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
-    int claim(uint32_t epoch);
-    /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
-    uint32_t begin_batch(int n);
+    /// Claim the next job of the currently open batch via lock-free fetch_add, or -1 when exhausted.
+    int claim();
+    /// Publish the batch whose description the caller has just written: reset `done`/`next`, open epoch, bump `epoch_`.
+    uint64_t begin_batch(int n);
+    /// Close the active batch (prevents late sleepers from entering drain — issue #29) and wait for workers to park.
+    void close_and_wait_parked(const char* what);
     /// The host's waits, bounded by `kStall`.
     void wait_parked(const char* what);
     void wait_done(int n);
@@ -254,7 +262,7 @@ private:
     /// The host's own scratch when `host_works_`.  A separate object rather than a share of `scratch_[i]`,
     /// because a worker may own any index and the two must not be able to collide.
     ExpertScratch host_scratch_;
-    // `run()`'s three phases, accumulated.  Host-thread only; see `phase_ms`.
+    // `run()`'s phases, accumulated.  Host-thread only; see `phase_ms`.
     double ms_wait_park_ = 0.0;
     double ms_drain_ = 0.0;
     double ms_repark_ = 0.0;
@@ -280,10 +288,10 @@ private:
     std::unique_ptr<WorkerState[]> wstate_;
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
-    alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
+    alignas(64) std::atomic<uint32_t> next_{0};        // lock-free claim cursor (fetch_add)
     alignas(64) std::atomic<uint32_t> done_{0};
-    alignas(64) std::atomic<uint32_t> parked_{0};
-    alignas(64) std::atomic<uint32_t> epoch_{0};
+    alignas(64) std::atomic<uint64_t> open_epoch_{0};  // 64-bit Dekker gate: non-zero strictly while batch is open (issue #29)
+    alignas(64) std::atomic<uint64_t> epoch_{0};
     alignas(64) std::atomic<bool> stop_{false};
     // The sleep after `kSpinBeforeSleep`.  `sleepers_` is how `publish` knows whether anyone needs waking, so the
     // token path pays one uncontended load per publish and never takes the mutex while the workers spin.
@@ -303,6 +311,7 @@ private:
     std::vector<SplitBuf> split_;
     // run_split_multi state: mode 3 = gate/up row parts, 4 = down row parts
     ExpertJobMulti* mjobs_ = nullptr;
+    const int* mslots_ = nullptr;   // optional slot map into split_multi_ for split GU/DN calls (null => identity)
     int64_t mrows_ = 0;     // rows of the current multi phase across all its experts (n * FF, then n * H)
     int mtasks_ = 1;        // equal row ranges the phase is cut into
     /// moex (DSV41_PLAN §40), opt-in STRATA_POOL_SPREAD=1: a native multi phase's k-th claim takes row range (k * mspread_)

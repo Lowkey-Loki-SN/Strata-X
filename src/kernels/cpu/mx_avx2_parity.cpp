@@ -221,7 +221,7 @@ int check_q2k512(std::mt19937& rng, int n_embd, int n_ff, float lim) {
         std::vector<float*> op(nt), fp(nt);
         for (int t = 0; t < nt; ++t) { op[t] = out[t].data(); fp[t] = ff[t].data(); }
         cpu::q2k512_rows(blob.data(), q2_row, n_embd, ap.data(), nt, op.data(), 0, n_ff);
-        cpu::q2k512_gu_rows(blob.data(), q2_row, up_off, n_embd, ap.data(), nt, fp.data(), 0, n_ff, lim);
+        cpu::q2k512_gu_rows(blob.data(), blob.data() + up_off, q2_row, n_embd, ap.data(), nt, fp.data(), 0, n_ff, lim);
         for (int t = 0; t < nt; ++t)
             for (int r = 0; r < n_ff; ++r) {
                 float g = 0.f, u = 0.f;
@@ -669,6 +669,141 @@ int check_nongated_mxfp4(std::mt19937& rng, int n_embd, int n_ff, float clamp_sc
     return bad;
 }
 
+/// Activations with blocks of zeros, as a squared ReLU leaves them: the version-2 rows (STRATA_MX512_V=2) skip a block pair that
+/// is zero for every token, and read only the others once enough are.  Each pattern at every width against ggml-cpu's dot, bit
+/// for bit; the rows cover a chunk's end, the lengths an odd last block and more tokens than one pass over the packs holds.
+int check_sparse(std::mt19937& rng, int n, int rows) {
+    const auto* tm = ggml_get_type_traits_cpu(GGML_TYPE_MXFP4);
+    const auto* tq = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+    const size_t row = ggml_row_size(GGML_TYPE_MXFP4, n), arb = ggml_row_size(GGML_TYPE_Q8_0, n);
+    const auto w = random_mx_rows(rng, rows, n, false);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_real_distribution<float> u01(0.f, 1.f);
+    const char* names[] = {"half the pairs, each token its own", "most pairs, the same for all", "a tenth, the same for all",
+                           "one token dense, the others zero", "all zero", "single blocks"};
+    int bad = 0;
+    for (int pat = 0; pat < 6; ++pat) {
+        int pbad = 0;
+        for (int nt = 1; nt <= 8; ++nt) {
+            static uint64_t gen = 1ull << 40;
+            cpu::native_act_pack_gen_set(++gen);   // (new contents: no pack of an earlier buffer at this address)
+            const int nb = n / 32;
+            std::vector<uint8_t> shared((size_t) (nb + 1) / 2);
+            for (auto& z : shared) z = u01(rng) < (pat == 1 ? 0.95f : 0.1f);
+            std::vector<uint8_t> a((size_t) nt * arb);
+            std::vector<float> x((size_t) n);
+            for (int t = 0; t < nt; ++t) {
+                for (int b = 0; b < nb; ++b) {
+                    if ((b & 1) == 0 && pat == 0 && t >= 0) shared[(size_t) b / 2] = u01(rng) < 0.5f;
+                    const bool z = pat <= 2 ? shared[(size_t) b / 2] != 0
+                                 : pat == 3 ? t != nt / 2
+                                 : pat == 4 ? true : u01(rng) < 0.5f;
+                    for (int i = 0; i < 32; ++i) x[(size_t) (b * 32 + i)] = z ? 0.0f : nd(rng);
+                }
+                tq->from_float(x.data(), a.data() + (size_t) t * arb, n);
+            }
+            std::vector<const void*> ap(nt);
+            std::vector<std::vector<float>> o2(nt, std::vector<float>((size_t) rows, -1.f)), o5 = o2;
+            std::vector<float*> p2(nt), p5(nt);
+            for (int t = 0; t < nt; ++t) { ap[t] = a.data() + (size_t) t * arb; p2[t] = o2[t].data(); p5[t] = o5[t].data(); }
+            cpu::mx256_rows(w.data(), row, n, ap.data(), nt, p2.data(), 0, rows);
+            if (cpu512) cpu::mx512_rows(w.data(), row, n, ap.data(), nt, p5.data(), 0, rows);
+            for (int r = 0; r < rows; ++r)
+                for (int t = 0; t < nt; ++t) {
+                    float s = -2.f;
+                    tm->vec_dot(n, &s, 0, w.data() + (size_t) r * row, 0, ap[t], 0, 1);
+                    pbad += std::memcmp(&s, &o2[t][r], 4) != 0;
+                    pbad += cpu512 && std::memcmp(&s, &o5[t][r], 4) != 0;
+                }
+        }
+        if (pbad) std::printf("sparse activations, %d values, %s: %d WRONG\n", n, names[pat], pbad);
+        bad += pbad;
+    }
+    std::printf("sparse activations, %d values x %d rows, 6 patterns, nt 1..8: %s\n", n, rows, bad ? "FAILED" : "bitwise equal");
+    return bad;
+}
+
+/// --approx: the two opt-in 16-wide activations (STRATA_M5_AVX512_TANH=1, STRATA_MX512_FAST_GLU=1; CMakeLists.txt sets them)
+/// against the formula in doubles on the rows' own dots, which are exact: how far they may be from it.  They are not the default's
+/// bits; this keeps a changed constant or a lost clamp from passing.
+int check_approx(std::mt19937& rng) {
+    if (!cpu512) {
+        std::printf("approximate activations: no AVX-512BW here: SKIPPED\n");
+        return 0;
+    }
+    if (!cpu::m5_avx512_tanh_enabled() || !cpu::mx512_fast_glu_enabled()) {
+        std::printf("approximate activations: STRATA_M5_AVX512_TANH=1 and STRATA_MX512_FAST_GLU=1 are not both set: FAILED\n");
+        return 1;
+    }
+    const int n = 1024, rows = 2048;
+    const auto* tm = ggml_get_type_traits_cpu(GGML_TYPE_MXFP4);
+    const size_t arb = ggml_row_size(GGML_TYPE_Q8_0, n);
+    int bad = 0;
+    for (const float lim : {0.0f, 10.0f, 16.0f}) {
+        const bool tanh_form = lim == 16.0f;   // the squared ReLU of a tanh-clamped row; else SwiGLU, its clamp off and on
+        cpu::NativeFmt f;
+        std::string err;
+        if (!(tanh_form ? cpu::native_fmt_nongated(39, 39, n, rows, lim, f, err) : cpu::native_fmt(39, 39, n, rows, f, err))) {
+            std::printf("approximate activations: %s\n", err.c_str());
+            return 1;
+        }
+        if (!tanh_form) f.swiglu_limit = lim;
+        const auto g = random_mx_rows(rng, rows, n, false), up = random_mx_rows(rng, rows, n, false);
+        std::vector<uint8_t> blob(f.bytes);
+        std::memcpy(blob.data(), g.data(), g.size());
+        if (!tanh_form) std::memcpy(blob.data() + f.up_off, up.data(), up.size());
+        double worst = 0.0;
+        long seen = 0, clamped = 0, curve = 0;
+        for (int rep = 0; rep < 24; ++rep) {   // the dots' size from far past the clamp down to next to nothing
+            const int nt = 1 + rep % 4;
+            static uint64_t gen = 1ull << 41;
+            cpu::native_act_pack_gen_set(++gen);
+            std::vector<uint8_t> a((size_t) nt * arb);
+            std::vector<float> x((size_t) n);
+            std::normal_distribution<float> nd(0.f, std::pow(10.0f, -0.25f * (float) rep));
+            for (int t = 0; t < nt; ++t) {
+                for (auto& v : x) v = nd(rng);
+                ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(x.data(), a.data() + (size_t) t * arb, n);
+            }
+            std::vector<const void*> ap(nt);
+            std::vector<std::vector<float>> ff(nt, std::vector<float>((size_t) rows, -1.f));
+            std::vector<float*> fp(nt);
+            for (int t = 0; t < nt; ++t) { ap[t] = a.data() + (size_t) t * arb; fp[t] = ff[t].data(); }
+            cpu::native_gu_rows(f, blob.data(), ap.data(), nt, fp.data(), 0, rows);
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < rows; ++r) {
+                    float d = 0.f, u = 0.f;
+                    tm->vec_dot(n, &d, 0, g.data() + (size_t) r * f.gu_row, 0, ap[t], 0, 1);
+                    double want;
+                    if (tanh_form) {
+                        const double c = lim * std::tanh((double) d / lim);
+                        want = c > 0.0 ? c * c : 0.0;
+                        clamped += std::fabs(d) > lim;
+                    } else {
+                        tm->vec_dot(n, &u, 0, up.data() + (size_t) r * f.gu_row, 0, ap[t], 0, 1);
+                        const double gv = lim > 0.0f ? std::min((double) d, (double) lim) : (double) d;
+                        const double uv = lim > 0.0f ? std::clamp((double) u, -(double) lim, (double) lim) : (double) u;
+                        want = gv / (1.0 + std::exp(-gv)) * uv;
+                        clamped += lim > 0.0f && (d > lim || std::fabs(u) > lim);
+                    }
+                    const double got = ff[t][r];
+                    // (relative, against a floor below which SiLU's own tail - e^g for g far under 0 - is nothing in a row's sum)
+                    const double e = std::fabs(got - want) / std::max(std::fabs(want), 1e-6);
+                    if (!(e <= worst)) worst = std::isnan(e) ? 1e30 : e;
+                    curve += std::fabs(d) > 0.05 && std::fabs(d) < (tanh_form ? 2.0 * lim : 8.0);
+                    ++seen;
+                }
+        }
+        const bool wrong = worst > 1e-6 || curve < seen / 10;
+        std::printf("approximate %s, limit %g: %ld values (%ld on the curve, %ld past the clamp), largest relative distance from the "
+                    "formula %.2e: %s\n",
+                    tanh_form ? "tanh + squared ReLU" : "SwiGLU", (double) lim, seen, curve, clamped, worst,
+                    wrong ? "FAILED" : "within 1e-6");
+        bad += wrong;
+    }
+    return bad;
+}
+
 void bench(std::mt19937& rng) {
     const int n = 4096, rows = 2048 * 24;   // 24 experts' gate rows (~107 MB): from DRAM
     const auto* tm = ggml_get_type_traits_cpu(GGML_TYPE_MXFP4);
@@ -758,6 +893,7 @@ int main(int argc, char** argv) {
         bench(rng);
         return 0;
     }
+    if (argc > 1 && std::strcmp(argv[1], "--approx") == 0) return check_approx(rng) ? 1 : 0;
     int bad = 0;
     bad += check_rows(rng, 4096, 64, false);
     bad += check_rows(rng, 2048, 64, false);
@@ -780,6 +916,9 @@ int main(int argc, char** argv) {
     bad += check_pack_cache(rng);
     bad += check_nongated_mxfp4(rng, 768, 4096, 16.0f);
     bad += check_nongated_mxfp4(rng, 1024, 7168, 16.0f);
+    bad += check_sparse(rng, 4096, 40);
+    bad += check_sparse(rng, 2144, 33);   // 67 blocks: 33 pairs + the tail
+    bad += check_sparse(rng, 64, 5);      // one pair
     std::printf("mx_avx2_parity: %s\n", bad ? "FAILED" : "all bitwise equal");
     return bad ? 1 : 0;
 }

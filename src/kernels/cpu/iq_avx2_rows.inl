@@ -191,7 +191,7 @@ STRATA_ALWAYS_INLINE void row_dot64_zmm(const uint8_t* row, int nblocks, const b
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt64<TY>::bytes;
-        if (pf > 0) rows_ahead(blk, pf);
+        if (pf > 0) rows_ahead<Fmt64<TY>::bytes>(blk, pf);
         const __m512i sc_blk = Fmt64<TY>::prep_scales(blk);
         __m512i acci[NT];
         for (int t = 0; t < NT; ++t) acci[t] = _mm512_setzero_si512();
@@ -226,7 +226,7 @@ STRATA_ALWAYS_INLINE void row_dot64_zmm_pair(const uint8_t* rowA, const uint8_t*
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blkA = rowA + (size_t) i * Fmt64<TY>::bytes;
         const uint8_t* blkB = rowB + (size_t) i * Fmt64<TY>::bytes;
-        if (pf > 0) { rows_ahead(blkA, pf); rows_ahead(blkB, pf); }
+        if (pf > 0) { rows_ahead<Fmt64<TY>::bytes>(blkA, pf); rows_ahead<Fmt64<TY>::bytes>(blkB, pf); }
         const __m512i sc_blkA = Fmt64<TY>::prep_scales(blkA);
         const __m512i sc_blkB = Fmt64<TY>::prep_scales(blkB);
         __m512i accA[NT], accB[NT];
@@ -300,7 +300,7 @@ STRATA_ALWAYS_INLINE void row_dot64_zmm_prep(const uint8_t* row, int nblocks, co
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt64<TY>::bytes;
-        if (pf > 0) rows_ahead(blk, pf);
+        if (pf > 0) rows_ahead<Fmt64<TY>::bytes>(blk, pf);
         const auto prep = Fmt64One<TY>::prep(blk);
         __m512i acci[NT];
         for (int t = 0; t < NT; ++t) acci[t] = _mm512_setzero_si512();
@@ -326,7 +326,7 @@ STRATA_ALWAYS_INLINE void row_dot64_zmm_pair_prep(const uint8_t* rowA, const uin
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blkA = rowA + (size_t) i * Fmt64<TY>::bytes;
         const uint8_t* blkB = rowB + (size_t) i * Fmt64<TY>::bytes;
-        if (pf > 0) { rows_ahead(blkA, pf); rows_ahead(blkB, pf); }
+        if (pf > 0) { rows_ahead<Fmt64<TY>::bytes>(blkA, pf); rows_ahead<Fmt64<TY>::bytes>(blkB, pf); }
         const auto prepA = Fmt64One<TY>::prep(blkA);
         const auto prepB = Fmt64One<TY>::prep(blkB);
         __m512i accA[NT], accB[NT];
@@ -380,13 +380,58 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
 #else
 #define STRATA_IQ_NOINLINE
 #endif
+STRATA_ROWS_FN inline __m512 iq_silu_avx512(__m512 g) {
+    const __m512 z = _mm512_sub_ps(_mm512_setzero_ps(), g);
+    const __m512 lo = _mm512_set1_ps(-88.3762626647949f);
+    const __m512 hi = _mm512_set1_ps(88.3762626647949f);
+    const __m512 zc = _mm512_min_ps(hi, _mm512_max_ps(lo, z));
+    const __m512 kf = _mm512_roundscale_ps(_mm512_mul_ps(zc, _mm512_set1_ps(1.4426950408889634f)),
+                                           _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(kf, _mm512_set1_ps(0.693145751953125f), zc);
+    r = _mm512_fnmadd_ps(kf, _mm512_set1_ps(1.428606765330187e-6f), r);
+    __m512 pe = _mm512_set1_ps(1.38888889e-3f);
+    pe = _mm512_fmadd_ps(pe, r, _mm512_set1_ps(8.33333333e-3f));
+    pe = _mm512_fmadd_ps(pe, r, _mm512_set1_ps(4.16666667e-2f));
+    pe = _mm512_fmadd_ps(pe, r, _mm512_set1_ps(1.66666667e-1f));
+    pe = _mm512_fmadd_ps(pe, r, _mm512_set1_ps(0.5f));
+    pe = _mm512_fmadd_ps(pe, r, _mm512_set1_ps(1.0f));
+    pe = _mm512_fmadd_ps(pe, r, _mm512_set1_ps(1.0f));
+    const __m512 e = _mm512_scalef_ps(pe, kf);
+    const __m512 silu = _mm512_div_ps(g, _mm512_add_ps(_mm512_set1_ps(1.0f), e));
+    const __mmask16 under = _mm512_cmp_ps_mask(g, lo, _CMP_LT_OQ);
+    return _mm512_mask_mov_ps(silu, under, _mm512_setzero_ps());
+}
+
 template <int NT>
-STRATA_IQ_NOINLINE void iq_apply_glu_chunk(const float (*gbuf)[NT], const float (*ubuf)[NT], float* const* ff,
-                                           int r0c, int nr, float lim) {
+STRATA_ROWS_FN STRATA_IQ_NOINLINE void iq_apply_glu_chunk(const float (*gbuf)[NT], const float (*ubuf)[NT], float* const* ff,
+                                                          int r0c, int nr, float lim) {
     if (lim < 0.0f) {
         for (int t = 0; t < NT; ++t) {
             float* dst = ff[t] + r0c;
             for (int k = 0; k < nr; ++k) dst[k] = strata::kernels::situ_glu(gbuf[k][t], ubuf[k][t]);
+        }
+    } else if (mx512_fast_glu_enabled()) {
+        alignas(64) float gt[32], ut[32];
+        const __m512 vlim = _mm512_set1_ps(lim), vnlim = _mm512_set1_ps(-lim);
+        for (int t = 0; t < NT; ++t) {
+            float* dst = ff[t] + r0c;
+            for (int k0 = 0; k0 < nr; k0 += 32) {
+                const int chunk = (nr - k0 < 32) ? (nr - k0) : 32;
+                for (int k = 0; k < chunk; ++k) { gt[k] = gbuf[k0 + k][t]; ut[k] = ubuf[k0 + k][t]; }
+                for (int i = 0; i < chunk; i += 16) {
+                    const int rem = chunk - i;
+                    const __mmask16 km = rem >= 16 ? (__mmask16) 0xFFFFu : (__mmask16) ((1u << rem) - 1u);
+                    __m512 gv = _mm512_maskz_loadu_ps(km, gt + i);
+                    __m512 uv = _mm512_maskz_loadu_ps(km, ut + i);
+                    if (lim > 0.0f) {
+                        // (min / max return the second operand on a NaN: the scalar path below keeps a gate's, and its
+                        // std::max turns an up value's into -lim)
+                        gv = _mm512_min_ps(vlim, gv);
+                        uv = _mm512_max_ps(_mm512_min_ps(vlim, uv), vnlim);
+                    }
+                    _mm512_mask_storeu_ps(dst + k0 + i, km, _mm512_mul_ps(iq_silu_avx512(gv), uv));
+                }
+            }
         }
     } else if (lim > 0.0f) {
         const float nlim = -lim;

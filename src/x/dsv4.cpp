@@ -521,10 +521,12 @@ bool Stage::route_publish(int il, int T, const int32_t* tok_d, const float* pen,
         const Layer& l = L[(size_t) il];
         const bool lat = (bool) l.r_down;
         const int nx = lat ? (int) hp.ex() : (int) hp.n_embd;
+        const bool strong_pub = m.strong_cache_on() && pen != nullptr && dd_strong != nullptr;
         m5_route_publish(router, l.probs_b ? l.probs_b.f() : nullptr, pen, ids, wts,
                          (int) hp.E_of(il), (int) hp.k_of(il), T, hp.ew_scale, hp.m5_bias_on_logits,
                          skip_x ? nullptr : (lat ? hxl : cur), skip_x ? 0 : T * nx,
-                         dd_ids, skip_x ? nullptr : dd_x, dd_seq, d_pub_cnt, s);
+                         dd_ids, skip_x ? nullptr : dd_x, dd_seq, d_pub_cnt, s,
+                         strong_pub ? dd_strong : nullptr, strong_pub ? m.route_margin : 0.0f);
         return true;
     }
     if (!on || hp.arch != Arch::dsv4 || !hp.v41 || image_batch || img_mix || T > 16) return false;

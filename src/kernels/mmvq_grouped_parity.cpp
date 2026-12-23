@@ -1,7 +1,7 @@
 // src/kernels/mmvq_grouped_parity.cpp (moex) - the grouped MMVQ (one launch over every (token, expert) pair, the weights
 // picked from a slot array by a device-side slot table) against one single-column native_mmvq call per pair: BITWISE.
 //
-//     build/mmvq_grouped_parity
+//     build/mmvq_grouped_parity [N_IN [N_OUT]]
 //
 // For each type: a slot array of S slots whose bytes are random blocks (finite scales), T tokens' activations quantized
 // to Q8_1 by the engine's own quantizer, k pairs per token with random slots - some -1 (a miss: the pair must leave its
@@ -44,7 +44,8 @@ bool ck(cudaError_t e, const char* what) {
 
 int main(int argc, char** argv) {
     namespace kn = strata::kernels;
-    const int n_in = argc > 1 ? std::atoi(argv[1]) : 2048, n_out = 192, S = 6, T = 3, k = 4, P = T * k;   // (moex: N_IN)
+    const int n_in = argc > 1 ? std::atoi(argv[1]) : 2048, n_out = argc > 2 ? std::atoi(argv[2]) : 192;   // (moex)
+    const int S = 6, T = 3, k = 4, P = T * k;
     std::mt19937 rng(20261007);
     cudaStream_t s;
     cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
@@ -55,14 +56,17 @@ int main(int argc, char** argv) {
             continue;
         }
         const size_t row_bytes = (size_t) (n_in / ty.elems) * ty.bytes, mat = row_bytes * n_out;
-        const size_t slot_bytes = (2 * mat + 255) & ~(size_t) 255;   // gate | up
+        const size_t up_off = (mat + 3) & ~(size_t) 3;   // (native_mmvq, the reference, takes 4-byte aligned matrices only)
+        const size_t slot_bytes = (up_off + mat + 255) & ~(size_t) 255;   // gate | up
         std::vector<uint8_t> w(slot_bytes * S);
         for (auto& b : w) b = (uint8_t) rng();
         // sane scales: every block's fp16 scale fields hold normal values (the K-quants' d / dmin, Q8_0's d, ...) - patch
-        // the first two bytes of each block and, for the K-quants, the scale halves wherever they live
-        const size_t nblk = w.size() / ty.bytes;
+        // the first two bytes of each block and, for the K-quants, the scale halves wherever they live (slot by slot: an odd
+        // row count leaves padding between two slots, and between gate and up)
+        const size_t per_slot = 2 * mat / ty.bytes, nblk = per_slot * S;
         for (size_t i = 0; i < nblk; ++i) {
-            uint8_t* b = w.data() + i * ty.bytes;
+            const size_t at = i % per_slot * ty.bytes;
+            uint8_t* b = w.data() + i / per_slot * slot_bytes + (at < mat ? at : up_off + (at - mat));
             if (ty.elems == 32 && ty.type != 39) { const uint16_t h = sane_half(rng); std::memcpy(b, &h, 2); }
             if (ty.type == 39) b[0] = (uint8_t) (118 + rng() % 12);
             if (ty.type == 40)   // four UE4M3 run scales, exponents 3..10
@@ -98,7 +102,7 @@ int main(int argc, char** argv) {
         cudaMemset(dyu, 0x7f, (size_t) P * n_out * 4);
         // Q8_1 columns, one per token, contiguous (the engine's layout)
         kn::native_quantize_q8_1(dx, dxq, n_in, T, s);
-        kn::native_mmvq_grouped(ty.type, dw, slot_bytes, 0, mat, dslot, dxq, k, dyg, n_out, dyu, n_out, n_in, n_out, P, s);
+        kn::native_mmvq_grouped(ty.type, dw, slot_bytes, 0, up_off, dslot, dxq, k, dyg, n_out, dyu, n_out, n_in, n_out, P, s);
         // the reference: one single-column call per pair and matrix
         const size_t xq_col = kn::native_q8_1_bytes(n_in);
         for (int p = 0; p < P; ++p) {
@@ -106,7 +110,7 @@ int main(int argc, char** argv) {
             const uint8_t* wg = dw + (size_t) slot[p] * slot_bytes;
             const uint8_t* xc = static_cast<const uint8_t*>(dxq) + (size_t) (p / k) * xq_col;
             kn::native_mmvq(ty.type, wg, xc, dref + (size_t) p * n_out, n_in, n_out, 1, s);
-            kn::native_mmvq(ty.type, wg + mat, xc, dref + (size_t) (P + p) * n_out, n_in, n_out, 1, s);
+            kn::native_mmvq(ty.type, wg + up_off, xc, dref + (size_t) (P + p) * n_out, n_in, n_out, 1, s);
         }
         if (!ck(cudaStreamSynchronize(s), "sync")) return 1;
         std::vector<float> g((size_t) P * n_out), u((size_t) P * n_out), r((size_t) 2 * P * n_out);
@@ -142,7 +146,7 @@ int main(int argc, char** argv) {
             cudaMemset(dyg, 0x7f, (size_t) P * n_out * 4);
             cudaMemset(dyu, 0x7f, (size_t) P * n_out * 4);
             kn::native_mmvq_coalesce_slots(dslot, P, dcslot, dccnt, dcpairs, s);
-            kn::native_mmvq_grouped_coalesced(ty.type, dw, slot_bytes, 0, mat, dcslot, dccnt, dcpairs, dxq, k,
+            kn::native_mmvq_grouped_coalesced(ty.type, dw, slot_bytes, 0, up_off, dcslot, dccnt, dcpairs, dxq, k,
                                               dyg, n_out, dyu, n_out, n_in, n_out, P, s);
             if (!ck(cudaStreamSynchronize(s), "sync")) return 1;
             cudaMemcpy(g.data(), dyg, g.size() * 4, cudaMemcpyDeviceToHost);
@@ -176,6 +180,8 @@ int main(int argc, char** argv) {
         }
         cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dyg); cudaFree(dyu); cudaFree(dref); cudaFree(dslot);
     }
+    if (!kn::native_mmvq_grouped_coalesced_built())
+        std::printf("the slot-coalesced kernels are not in this build (STRATA_COALESCED_GROUPED=OFF): not tested\n");
     std::printf("mmvq_grouped_parity: %s\n", failures ? "FAILED" : "ALL PASS");
     return failures ? 1 : 0;
 }

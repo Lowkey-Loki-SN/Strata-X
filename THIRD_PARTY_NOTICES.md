@@ -173,8 +173,9 @@ https://github.com/mistral/Mistral5-NemoChonk-Preview (Mistral's vLLM fork, with
 
     Copyright contributors to the vLLM project
 
-The model itself (https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview: its weights, `params.json` and
-`tekken.json`) is under the Mistral 5 Ecosystem Open-Weight License, not Apache-2.0, and no part of it is in this
+The models themselves (https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview and the quantized
+https://huggingface.co/TTGAI/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300: their weights, `params.json` and
+`tekken.json`) are under the Mistral 5 Ecosystem Open-Weight License, not Apache-2.0, and no part of them is in this
 repository: the converter and the tokenizer export read a user's own download (the tests' small Tekken fixtures use
 llama.cpp's GPT-4o pre-tokenizer pattern, already in `tools/strata_tokenizer_families.py`, and a shortened form of the
 Tekken v3 pattern of `mistral-common`'s `data/tekken_240718.json` - llama.cpp's `tekken` pre-tokenizer).

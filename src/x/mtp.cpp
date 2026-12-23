@@ -27,7 +27,7 @@ namespace strata::x {
 /// residency table, the grouped launches, the combine - layer_graph_body's MoE without the doorbell (no CPU rows).
 void Stage::mtp_moe_resident(int il, int T) {
     const Layer& l = L[(size_t) il];
-    const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used, nf = (int) hp.n_ff_exp;
+    const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used, nf = (int) hp.ff_exp(il);
     const kc::NativeFmt& f = l.fmt;
     const bool lat = (bool) l.r_down;
     const int nx = lat ? (int) hp.ex() : n;
@@ -109,23 +109,142 @@ bool Stage::mtp_body(int head, int Tm, int64_t pos0, bool last_head, bool res, s
         rms_norm(mtp_e, m.enorm.f(), mtp_e, Tm, n, hp.rms_eps, s);
         rms_norm(mtp_hin, m.hnorm.f(), mtp_h, Tm, n, hp.rms_eps, s);
         concat_rows(mtp_e, mtp_h, mtp_cat, n, Tm, s);
-        quant(mtp_cat, xq, 2 * n, Tm);
+        if (m.eh_proj.type != 0 && m.eh_proj.type != GGML_TYPE_BF16 && m.eh_proj.type != kDtFP8)
+            quant(mtp_cat, xq, 2 * n, Tm);
         pj(m.eh_proj, mtp_cat, xq, mtp_z, Tm);
         rms_norm(mtp_z, l.attn_norm.f(), cur, Tm, n, hp.rms_eps, s);
-        if (hp.arch == Arch::mistral5 && l.m5_sc_norm) rms_norm(mtp_z, l.m5_sc_norm.f(), m5_sc_x, Tm, n, hp.rms_eps, s);
-        if (hp.arch == Arch::bailingmoe3) bailingmoe3_mla(il, pos0, Tm, cur, out);
-        else if (hp.arch == Arch::mistral5) mistral5_mqa(il, pos0, Tm, cur, out);
-        else dsa(il, pos0, Tm, cur, out);
-        add_f32(mtp_z, out, mtp_z, Tm * n, s);
-        if (hp.is_moe(il)) {
-            rms_norm(mtp_z, l.ffn_norm.f(), cur, Tm, n, hp.rms_eps, s);
-            if (res) mtp_moe_resident(il, Tm);
-            else if (!moe_window(il, Tm, err)) return false;
+        // Mistral 5 single-head MTP (n_mtp == 1):
+        //   - When !last_head (prompt KV catch-up), only the KV/indexer caches are ever read -> kv_only and return.
+        //   - When last_head (decode catch-up / chain), only row (Tm - 1) feeds mtp_zlast / mtp_hnlast / head, while
+        //     rows 0..Tm-2 only populate the KV/indexer caches! Populate rows 0..Tm-2 via kv_only, then run MQA + 1-row
+        //     MoE on row (Tm - 1) ONLY (T=1 -> <=10 experts instead of 25-40). With shortcut MoE (Nano, l.m5_sc_norm),
+        //     1-row CPU MoE overlaps with 1-row mistral5_mqa; without shortcut MoE (Flash), it runs right after MQA.
+        const bool one_head = m.n_load - hp.n_layer == 1;   // (with more, the next head reads every row of mtp_z)
+        if (hp.arch == Arch::mistral5 && one_head && hp.is_moe(il) && !m.rec && !last_head) {
+            mistral5_mqa_kv_only(il, pos0, Tm, cur);
+            const cudaError_t ce = cudaGetLastError();
+            if (ce != cudaSuccess) return m.fail(err, cudaGetErrorString(ce));
+            return true;
+        }
+        if (hp.arch == Arch::mistral5 && one_head && hp.is_moe(il) && l.m5_sc_norm && !res && !m.rec) {
+            const int E = (int) hp.n_expert, k = (int) hp.n_used, nx = (int) hp.ex();
+            float* zl = mtp_z + (size_t) (Tm - 1) * n;
+            const float* cur_last = cur + (size_t) (Tm - 1) * n;
+            rms_norm(zl, l.m5_sc_norm.f(), m5_sc_x, 1, n, hp.rms_eps, s);
+            if (!pj_multi(1, m5_sc_x, {{&l.gate_inp, router}, {&l.r_down, hxl}})) {
+                gemv_dt(l.gate_inp, m5_sc_x, router, n, E, 1);
+                hy4_moe_in(il, 1, m5_sc_x);
+            }
+            route(il, 1, d_toks, m.route_pen_for(il));
+            cudaMemcpyAsync(m.h_x, hxl, (size_t) nx * sizeof(float), cudaMemcpyDeviceToHost, s);
+            cudaMemcpyAsync(m.h_ids, ids, (size_t) k * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+            cudaEventRecord(ev, s);
+
+            if (Tm > 1) mistral5_mqa_kv_only(il, pos0, Tm - 1, cur);
+            mistral5_mqa(il, pos0 + Tm - 1, 1, cur_last, out);
+            add_f32(zl, out, zl, n, s);
+            if (hp.shexp) {
+                rms_norm(zl, l.ffn_norm.f(), cur, 1, n, hp.rms_eps, s);
+                m5_relu2_ffn(il, 1, l.sh_up, l.sh_down, hp.m5_relu2_clamp, cur, shared);
+            }
+
+            const auto t0 = clk::now();
+            if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "MTP router readback failed");
+            st.ms_wait += ms_since(t0);
+            m.trace_route(il, 1, k, m.h_ids);
+            struct Miss {
+                int e;
+                int nt;
+                int t[kc::MAXT], j[kc::MAXT];
+            };
+            std::vector<Miss> misses;
+            m.miss_rows.clear();
+            bool any_hit = false;
+            for (int j = 0; j < k; ++j) {
+                const int e = m.h_ids[j];
+                if (e < 0 || e >= E) return m.fail(err, "router produced expert " + std::to_string(e));
+                const size_t key = (size_t) il * E + e;
+                if (!m.spec_filter_tier) {
+                    m.heat[key] += 1.0f;
+                    m.routed[key]++;
+                }
+                const int32_t slot = m.n_slots ? m.resident[key] : -1;
+                if (slot >= 0) {
+                    if (!any_hit) {
+                        quant(hxl, xq, nx, 1);
+                        any_hit = true;
+                    }
+                    gpu_expert(il, 0, m.slot_ptr(slot), parts + (size_t) j * nx);
+                    st.hits++;
+                    if (m.spec_filter_tier || m.spec_filter_ssd) m.spec_picks.push_back({(int32_t) key, 0u, 0u, 1u});
+                    continue;
+                }
+                st.misses++;
+                if (!m.spec_filter_tier) m.token_misses.push_back((int32_t) key);
+                if (m.spec_filter_tier || m.spec_filter_ssd) m.spec_picks.push_back({(int32_t) key, 0u, 1u, 1u});
+                m.miss_rows.push_back(j);
+                misses.push_back(Miss{e, 1, {0}, {j}});
+            }
+            const auto t1 = clk::now();
+            if (!misses.empty()) {
+                kc::native_quant_act(l.fmt, m.h_x, m.act_q.data());
+                std::vector<kc::ExpertJobMulti> jobs(misses.size());
+                std::vector<int64_t> keys(misses.size());
+                for (size_t mi = 0; mi < misses.size(); ++mi) {
+                    kc::ExpertJobMulti& jb = jobs[mi];
+                    const int e = misses[mi].e;
+                    keys[mi] = (int64_t) il * E + e;
+                    const Engine::Impl::Src sr = m.src((int64_t) il * E + e);
+                    jb.blob = sr.g;
+                    const bool one_blob = sr.u == sr.g + l.fmt.up_off && sr.d == sr.g + l.fmt.down_off;
+                    jb.up = one_blob ? nullptr : sr.u;
+                    jb.down = one_blob ? nullptr : sr.d;
+                    jb.nt = 1;
+                    jb.nact[0] = m.act_q.data();
+                    jb.out[0] = m.h_parts + (size_t) misses[mi].j[0] * nx;
+                }
+                if (!m.run_cpu_jobs(il, jobs, keys, err)) return false;
+            }
+            st.ms_pool += ms_since(t1);
+            if (m.miss_rows.size() == (size_t) k) {
+                cudaMemcpyAsync(parts, m.h_parts, (size_t) k * nx * sizeof(float), cudaMemcpyHostToDevice, s);
+            } else {
+                for (int r : m.miss_rows)
+                    cudaMemcpyAsync(parts + (size_t) r * nx, m.h_parts + (size_t) r * nx, (size_t) nx * sizeof(float),
+                                    cudaMemcpyHostToDevice, s);
+            }
+            moe_combine_w(parts, wts, nullptr, hml, nx, k, 1, s);
+            hy4_moe_out(il, 1, out);
+            add_f32(zl, out, zl, n, s);
+        } else if (hp.arch == Arch::mistral5 && one_head && hp.is_moe(il) && !m.rec && (!res || (gpos == nullptr && Tm > 1))) {
+            // Mistral 5 non-shortcut CPU MTP (Flash: l.m5_sc_norm == null) or eager resident MTP catch-up (Tm > 1):
+            // populate rows 0..Tm-2 via kv_only, then run MQA + 1-row MoE on row (Tm - 1) only.
+            float* zl = mtp_z + (size_t) (Tm - 1) * n;
+            const float* cur_last = cur + (size_t) (Tm - 1) * n;
+            if (l.m5_sc_norm) rms_norm(zl, l.m5_sc_norm.f(), m5_sc_x, 1, n, hp.rms_eps, s);
+            if (Tm > 1) mistral5_mqa_kv_only(il, pos0, Tm - 1, cur);
+            mistral5_mqa(il, pos0 + Tm - 1, 1, cur_last, out);
+            add_f32(zl, out, zl, n, s);
+            rms_norm(zl, l.ffn_norm.f(), cur, 1, n, hp.rms_eps, s);
+            if (res) mtp_moe_resident(il, 1);
+            else if (!moe_window(il, 1, err)) return false;
+            add_f32(zl, out, zl, n, s);
+        } else {
+            if (hp.arch == Arch::mistral5 && l.m5_sc_norm) rms_norm(mtp_z, l.m5_sc_norm.f(), m5_sc_x, Tm, n, hp.rms_eps, s);
+            if (hp.arch == Arch::bailingmoe3) bailingmoe3_mla(il, pos0, Tm, cur, out);
+            else if (hp.arch == Arch::mistral5) mistral5_mqa(il, pos0, Tm, cur, out);
+            else dsa(il, pos0, Tm, cur, out);
             add_f32(mtp_z, out, mtp_z, Tm * n, s);
-        } else if (hp.arch != Arch::mistral5 || hp.m5_ffn(il) == 1) {
-            rms_norm(mtp_z, l.ffn_norm.f(), cur, Tm, n, hp.rms_eps, s);
-            swiglu_ffn(il, Tm, l.ffn_gate, l.ffn_up, l.ffn_down, hp.clamp_sh[(size_t) il], cur, out, false);
-            add_f32(mtp_z, out, mtp_z, Tm * n, s);
+            if (hp.is_moe(il)) {
+                rms_norm(mtp_z, l.ffn_norm.f(), cur, Tm, n, hp.rms_eps, s);
+                if (res) mtp_moe_resident(il, Tm);
+                else if (!moe_window(il, Tm, err)) return false;
+                add_f32(mtp_z, out, mtp_z, Tm * n, s);
+            } else if (hp.arch != Arch::mistral5 || hp.m5_ffn(il) == 1) {
+                rms_norm(mtp_z, l.ffn_norm.f(), cur, Tm, n, hp.rms_eps, s);
+                swiglu_ffn(il, Tm, l.ffn_gate, l.ffn_up, l.ffn_down, hp.clamp_sh[(size_t) il], cur, out, false);
+                add_f32(mtp_z, out, mtp_z, Tm * n, s);
+            }
         }
         if (last_head) {
             const float* zl = mtp_z + (size_t) (Tm - 1) * n;
@@ -180,7 +299,7 @@ void Stage::draft_pick() {
 }
 
 bool Stage::mtp_capture(int head, int Tm, bool draft, std::string& err) {
-    cudaSetDevice(dev);
+    m.set_dev_now(dev);
     use(win);
     gpos = mtp_pos;
     cudaGraph_t g = nullptr;
@@ -219,7 +338,7 @@ bool Stage::mtp_capture(int head, int Tm, bool draft, std::string& err) {
 }
 
 bool Stage::mtp_run_launch(int head, int Tm, const int32_t* toks, const float* h_src, int64_t pos0, bool draft, std::string& err) {
-    cudaSetDevice(dev);   // (the raw call, as mtp_run had: capture paths switch devices without the cache)
+    m.set_dev_now(dev);   // (whatever the record says: capture paths switch devices without it)
     use(win);
     const int n = (int) hp.n_embd;
     if (Tm < 1 || Tm > kTmax) return m.fail(err, "drafter rows");
@@ -267,7 +386,7 @@ bool Stage::mtp_run_launch(int head, int Tm, const int32_t* toks, const float* h
 }
 
 bool Stage::mtp_run_finish(int32_t& tok, float& prob, std::string& err) {
-    cudaSetDevice(dev);
+    m.set_dev_now(dev);
     if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "the draft readback failed");
     tok = *(volatile int32_t*) mtp_out_tok_h;
     prob = *(volatile float*) mtp_out_prob_h;
@@ -282,7 +401,7 @@ bool Stage::mtp_run(int head, int Tm, const int32_t* toks, const float* h_src, i
     static int cnt = 0;
     const auto th = clk::now();
     if (timing) {
-        cudaSetDevice(dev);
+        m.set_dev_now(dev);
         if (!e0) {
             cudaEventCreate(&e0);
             cudaEventCreate(&e1);
@@ -370,7 +489,145 @@ bool Stage::mtp_catchup(int T, const int32_t* toks, const float* h_src, int64_t 
     return true;
 }
 
+bool Stage::mtp_m5_cpu_launch(int Tm, const int32_t* toks, const float* h_src, int64_t pos0, std::string& err) {
+    m.set_dev_now(dev);
+    use(win);
+    const int n = (int) hp.n_embd, il = (int) hp.n_layer, E = (int) hp.n_expert, k = (int) hp.n_used, nx = (int) hp.ex();
+    const Layer& l = L[(size_t) il];
+    if (Tm < 1 || Tm > kTmax) return m.fail(err, "drafter rows");
+    if (!embd_rows(toks, Tm, mtp_in_rows_h, pos0 + 1)) return m.fail(err, "MTP token out of range");
+    *mtp_in_pos_h = pos0;
+    if (cd_cell_h) *(volatile int32_t*) cd_cell_h = draft_cell(pos0 + Tm - 1);
+    if (h_src != mtp_hin) copy_f32(h_src, mtp_hin, (size_t) Tm * mtp_hw(), s);
+    try {
+        m.set_dev(dev);
+        window_load(mtp_in_pos_d, mtp_in_rows_d, nullptr, mtp_pos, nullptr, 0, mtp_e, Tm, n, n, s);
+        rms_norm(mtp_e, m.enorm.f(), mtp_e, Tm, n, hp.rms_eps, s);
+        rms_norm(mtp_hin, m.hnorm.f(), mtp_h, Tm, n, hp.rms_eps, s);
+        concat_rows(mtp_e, mtp_h, mtp_cat, n, Tm, s);
+        if (m.eh_proj.type != 0 && m.eh_proj.type != GGML_TYPE_BF16 && m.eh_proj.type != kDtFP8)
+            quant(mtp_cat, xq, 2 * n, Tm);
+        pj(m.eh_proj, mtp_cat, xq, mtp_z, Tm);
+        rms_norm(mtp_z, l.attn_norm.f(), cur, Tm, n, hp.rms_eps, s);
+        float* zl = mtp_z + (size_t) (Tm - 1) * n;
+        const float* cur_last = cur + (size_t) (Tm - 1) * n;
+        if (Tm > 1) mistral5_mqa_kv_only(il, pos0, Tm - 1, cur);
+        mistral5_mqa(il, pos0 + Tm - 1, 1, cur_last, out);
+        add_f32(zl, out, zl, n, s);
+        rms_norm(zl, l.ffn_norm.f(), cur, 1, n, hp.rms_eps, s);
+        if (!pj_multi(1, cur, {{&l.gate_inp, router}, {&l.r_down, hxl}})) {
+            gemv_dt(l.gate_inp, cur, router, n, E, 1);
+            hy4_moe_in(il, 1, cur);
+        }
+        route(il, 1, d_toks, m.route_pen_for(il));
+        cudaMemcpyAsync(m.h_x, hxl, (size_t) nx * sizeof(float), cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(m.h_ids, ids, (size_t) k * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+        cudaEventRecord(ev, s);
+        if (hp.shexp) m5_relu2_ffn(il, 1, l.sh_up, l.sh_down, hp.m5_relu2_clamp, cur, shared);
+    } catch (const std::exception& e) {
+        return m.fail(err, e.what());
+    }
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) return m.fail(err, cudaGetErrorString(ce));
+    mtp_ov_Tm = Tm;
+    return true;
+}
+
+bool Stage::mtp_m5_cpu_finish(int32_t& tok, float& prob, std::string& err) {
+    m.set_dev_now(dev);
+    use(win);
+    const int n = (int) hp.n_embd, il = (int) hp.n_layer, E = (int) hp.n_expert, k = (int) hp.n_used, nx = (int) hp.ex();
+    const Layer& l = L[(size_t) il];
+    try {   // (the resident experts' launches throw too, and a caller may be spec.cpp's guard: a destructor)
+        const auto t0 = clk::now();
+        if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "MTP router readback failed");
+        st.ms_wait += ms_since(t0);
+        m.trace_route(il, 1, k, m.h_ids);
+        m.miss_rows.clear();
+        std::vector<int> miss_e, miss_j;
+        bool xq_ready = false;
+        for (int j = 0; j < k; ++j) {
+            const int e = m.h_ids[j];
+            if (e < 0 || e >= E) return m.fail(err, "MTP router produced expert " + std::to_string(e));
+            const size_t key = (size_t) il * E + e;
+            if (!m.spec_filter_tier) {   // (the VRAM tier's and the cache's counts, as mtp_body's one-row MoE keeps them)
+                m.heat[key] += 1.0f;
+                m.routed[key]++;
+            }
+            const int32_t slot = m.n_slots ? m.resident[key] : -1;
+            if (slot >= 0) {
+                if (!xq_ready) { quant(hxl, xq, nx, 1); xq_ready = true; }
+                gpu_expert(il, 0, m.slot_ptr(slot), parts + (size_t) j * nx);
+                st.hits++;
+                if (m.spec_filter_tier || m.spec_filter_ssd) m.spec_picks.push_back({(int32_t) key, 0u, 0u, 1u});
+                continue;
+            }
+            st.misses++;
+            if (!m.spec_filter_tier) m.token_misses.push_back((int32_t) key);
+            if (m.spec_filter_tier || m.spec_filter_ssd) m.spec_picks.push_back({(int32_t) key, 0u, 1u, 1u});
+            m.miss_rows.push_back(j);
+            miss_e.push_back(e);
+            miss_j.push_back(j);
+        }
+        const auto t1 = clk::now();
+        if (!miss_e.empty()) {
+            kc::native_quant_act(l.fmt, m.h_x, m.act_q.data());
+            std::vector<kc::ExpertJobMulti> jobs(miss_e.size());
+            std::vector<int64_t> keys(miss_e.size());
+            for (size_t mi = 0; mi < miss_e.size(); ++mi) {
+                kc::ExpertJobMulti& jb = jobs[mi];
+                const int e = miss_e[mi];
+                keys[mi] = (int64_t) il * E + e;
+                const Engine::Impl::Src sr = m.src(keys[mi]);
+                jb.blob = sr.g;
+                const bool one_blob = sr.u == sr.g + l.fmt.up_off && sr.d == sr.g + l.fmt.down_off;
+                jb.up = one_blob ? nullptr : sr.u;
+                jb.down = one_blob ? nullptr : sr.d;
+                jb.nt = 1;
+                jb.nact[0] = m.act_q.data();
+                jb.out[0] = m.h_parts + (size_t) miss_j[mi] * nx;
+            }
+            if (!m.run_cpu_jobs(il, jobs, keys, err)) return false;
+        }
+        st.ms_pool += ms_since(t1);
+        m.set_dev(dev);
+        if ((int) m.miss_rows.size() == k) {
+            cudaMemcpyAsync(parts, m.h_parts, (size_t) k * nx * sizeof(float), cudaMemcpyHostToDevice, s);
+        } else {
+            for (int r : m.miss_rows)
+                cudaMemcpyAsync(parts + (size_t) r * nx, m.h_parts + (size_t) r * nx, (size_t) nx * sizeof(float),
+                                cudaMemcpyHostToDevice, s);
+        }
+        float* zl = mtp_z + (size_t) (mtp_ov_Tm - 1) * n;
+        moe_combine_w(parts, wts, nullptr, hml, nx, k, 1, s);
+        hy4_moe_out(il, 1, out);
+        add_f32(zl, out, zl, n, s);
+        cudaMemcpyAsync(mtp_zlast, zl, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        rms_norm(zl, m.shead_norm.f(), mtp_hnlast, 1, n, hp.rms_eps, s);
+        if (m.head_lo > 0 || m.draft_q4_on) {
+            lm_head_draft(mtp_hnlast, mtp_logits, 1);
+        } else if (m.output.type == 0 || m.output.type == GGML_TYPE_BF16 || m.output.type == kDtFP8) {
+            gemv_dt(m.output, mtp_hnlast, mtp_logits, n, (int) hp.n_vocab, 1);
+        } else {
+            quant(mtp_hnlast, xq, n, 1);
+            mm_t(m.output, xq, mtp_logits, 1);
+        }
+        draft_pick();
+        store_draft(mtp_amax, mtp_prob, mtp_out_tok_d, mtp_out_prob_d, s);
+    } catch (const std::exception& e) {
+        return m.fail(err, e.what());
+    }
+    return mtp_run_finish(tok, prob, err);
+}
+
 bool Stage::mtp_catchup_launch(int T, const int32_t* toks, const float* h_src, int64_t pos0, std::string& err) {
+    if (hp.arch == Arch::mistral5 && m.n_load - hp.n_layer == 1 && !mtp_resident && !m.rec && hp.is_moe(hp.n_layer) &&
+        !L[(size_t) hp.n_layer].m5_sc_norm) {
+        if (!mtp_m5_cpu_launch(T, toks, h_src, pos0, err)) return false;
+        mtp_ov_cpu = true;
+        return true;
+    }
+    mtp_ov_cpu = false;
     const int cap_w = m.spec_cap > 0 ? std::min(m.spec_cap, m.snap_T) : m.snap_T;
     const int nh = std::max(1, std::min(mtp_heads(), cap_w - 1));
     for (int hd = nh - 1; hd >= 0; --hd)
@@ -379,6 +636,10 @@ bool Stage::mtp_catchup_launch(int T, const int32_t* toks, const float* h_src, i
 }
 
 bool Stage::mtp_catchup_finish(int32_t& tok, float& prob, std::string& err) {
+    if (mtp_ov_cpu) {
+        mtp_ov_cpu = false;
+        return mtp_m5_cpu_finish(tok, prob, err);
+    }
     return mtp_run_finish(tok, prob, err);
 }
 

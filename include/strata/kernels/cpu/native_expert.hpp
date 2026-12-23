@@ -60,6 +60,10 @@ bool native_fmt_nongated(int w1_type, int w2_type, int64_t n_embd, int64_t n_ff,
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);
 /// h (n_ff floats) -> the down activation (h_bytes).
 void native_quant_h(const NativeFmt& f, const float* h, void* dst);
+/// Block alignment (in floats) for parallel slice-wise down-activation quantization (256 for Q8_K, 0 if unsupported).
+int native_quant_h_slice_align(const NativeFmt& f) noexcept;
+/// Quantizes a block-aligned slice h[0 .. r1-r0) directly into hq_base's offset for rows [r0, r1).
+void native_quant_h_slice(const NativeFmt& f, const float* h_slice, void* hq_base, int r0, int r1);
 
 /// From how many tokens native_gu_rows gives this gate/up type to a multi-token kernel (#152; ggml-cpu's per-token dot
 /// below that).  1: a token's rows are the same alone and in any group.
@@ -78,9 +82,20 @@ void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate, const uint8_t
 void native_down_rows_at(const NativeFmt& f, const uint8_t* down, const void* const* hq, int nt, float* const* out,
                          int r0, int r1);
 
+/// Whether native_nongated_rows_q8 can fuse w1 + Clamped-ReLU^2 directly into Q8_0 down activations (32-row aligned
+/// slices; bit-exact against native_gu_rows + native_quant_h; opt-out STRATA_M5_FUSED_Q8=0).
+bool native_nongated_fused_q8_ok(const NativeFmt& f, int nt) noexcept;
+/// Fused non-gated w1 + Clamped-ReLU^2 -> Q8_0 down activation blocks for 32-row-aligned rows [r0, r1).
+void native_nongated_rows_q8(const NativeFmt& f, const uint8_t* w1, const void* const* act, int nt,
+                             void* const* hq, int r0, int r1);
+
 /// Per-thread batch generation set by ExpertPool during run_split_multi_native so row kernels can reuse repacked
 /// activations across the batch's row-slice tasks (0 outside a pool batch = always rebuild).
 void native_act_pack_gen_set(uint64_t gen) noexcept;
 uint64_t native_act_pack_gen() noexcept;
+
+/// Pre-pack a layer's shared quantized activations once on the host for all workers & WAIT_ANY waves (no-op without AVX-512BW).
+void native_shared_pack_set(const NativeFmt& f, const void* const* act, int nt);
+void native_shared_pack_clear();
 
 }  // namespace strata::kernels::cpu

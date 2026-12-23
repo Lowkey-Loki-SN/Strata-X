@@ -764,7 +764,9 @@ int main(int argc, char** argv) {
             const auto st1 = eng.stats();
             std::vector<float> lg;
             std::string top;
-            if (top_n > 0 && eng.logits(lg, err)) {
+            if (top_n > 0 && !eng.logits(lg, err)) {
+                top = " none (" + err + ")";
+            } else if (top_n > 0) {
                 std::vector<int> idx(lg.size());
                 for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
                 std::partial_sort(idx.begin(), idx.begin() + std::min<size_t>(top_n, idx.size()), idx.end(),
@@ -853,6 +855,8 @@ int main(int argc, char** argv) {
             fprintf(stderr, "strata-x: top logits:");
             for (int i = 0; i < top_n; ++i) fprintf(stderr, " %d:%.4f", idx[i], lg[idx[i]]);
             fprintf(stderr, "\n");
+        } else {
+            fprintf(stderr, "strata-x: no top logits: %s\n", err.c_str());
         }
     }
     if (print_ids || !gen.empty()) {

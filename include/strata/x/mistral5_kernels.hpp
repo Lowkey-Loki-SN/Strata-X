@@ -29,9 +29,17 @@ void m5_wide_write(float* streams, const float* update, const float* extra_updat
 /// Clamped squared ReLU: out[i] = max(0, clamp * tanh(in[i] / clamp))^2 (plain ReLU^2 when clamp <= 0).
 void m5_clamped_relu2(const float* in, float* out, int64_t n, float clamp_scale, void* stream);
 
+/// 2D strided clamped squared ReLU: rows x cols, in[r * in_ld + c] -> out[r * out_ld + c] (pruned prompt layers).
+void m5_clamped_relu2_strided(const float* in, int64_t in_ld, float* out, int64_t out_ld,
+                              int rows, int cols, float clamp_scale, void* stream);
+
 /// Fused clamped squared ReLU + Q8_1 activation quantization for VRAM-resident non-gated experts, skipping hslot[p] < 0.
 void m5_clamped_relu2_quant_masked(const float* in, void* out_q8_1, const int32_t* hslot, int n_pairs, int nf,
                                    float clamp_scale, void* stream);
+
+/// Fused clamped squared ReLU (exact tanhf, no -use_fast_math) + MMQ D4 block_q8_1_mmq quantization for prefill MXFP4 down.
+void m5_clamped_relu2_quant_mmq_d4(const float* in, int64_t in_ld, void* out_mmq_q8_1,
+                                   int rows, int cols, float clamp_scale, void* stream);
 
 /// GDP causal depthwise conv1d (width K_conv=4, no bias) + SiLU over C channels, updating conv_state [C, K_conv-1].
 /// When keep && conv_snap != nullptr (T <= 8 verify window), stores per-token post-step conv states in conv_snap[t].
@@ -49,6 +57,15 @@ void m5_gdp_recur(const float* qkv_conv, const float* decay, const float* beta_l
 ///   u = o * silu(gate), out = RMSNorm_per_head(u, eps) * o_norm_w
 void m5_gdp_gated_rmsnorm(const float* o, const float* gate, const float* o_norm_w, float* out,
                           int T, int H, int Dv, float eps, void* stream);
+
+/// Fused GDP decode (T <= 8, Dk=128, Dv=64, K_conv=4): conv1d+SiLU -> Householder recurrence -> gated RMSNorm
+/// in one launch per GDP layer (bit-exact with separate calls; skips m5_qkv_c and intermediate m5_o DRAM trips).
+/// Returns false when geometry/env opts out so caller falls back to the 3-kernel path.
+bool m5_gdp_fused_decode(const float* mixed_qkv, const float* conv_w, float* conv_state, float* conv_snap,
+                         const float* decay, const float* beta_logits, const float* a_log, const float* dt_bias,
+                         float* ssm_state, float* ssm_snap, const float* gate, const float* o_norm_w, float* out,
+                         int H, int Dk, int Dv, int n_hh, int K_conv, float decay_lb, float eps,
+                         int T, bool keep, void* stream);
 
 /// LayerNorm with weight and bias (eps = 1e-6) for DSA indexer q_input_norm and k_norm.
 void m5_layernorm(const float* x, const float* w, const float* b, float* out, int T, int D, float eps, void* stream);
@@ -97,15 +114,35 @@ void m5_route(const float* logits, const float* bias, const float* pen,
               int32_t* ids, float* wts, int E, int k, int T,
               float routed_scale, bool bias_on_logits, void* stream);
 
-/// Fused router + doorbell publish (writes ids + latent x into mapped host buffers and bumps sequence counter).
+/// Unpenalized strong-need marker (STRATA_SSD_STRONG_LEARN=1): sets mark[e] = 1 for any top-k pick whose
+/// unpenalized selection score ((bias_on_logits ? logit : sigmoid(logit)) + bias) beats the (k+1)-th by > margin.
+void m5_strong_mark(const float* logits, const float* bias, int E, int k, int T, float margin,
+                    bool bias_on_logits, uint8_t* mark, void* stream);
+
+/// The router and the publish (ids and latent x into mapped host buffers, then the sequence counter): one launch for up to 16
+/// tokens, m5_route's ids and weights bit for bit (STRATA_M5_ROUTE_FUSED=0: two launches).
 void m5_route_publish(const float* logits, const float* bias, const float* pen,
                       int32_t* ids, float* wts, int E, int k, int T,
                       float routed_scale, bool bias_on_logits,
                       const float* x_lat, int x_n,
-                      int32_t* dd_ids, float* dd_x, volatile uint32_t* dd_seq, uint32_t* d_pub_cnt, void* stream);
+                      int32_t* dd_ids, float* dd_x, volatile uint32_t* dd_seq, uint32_t* d_pub_cnt, void* stream,
+                      uint8_t* dd_strong = nullptr, float strong_margin = 0.0f);
 
 /// Extract [q | k | v] contiguous into mixed_qkv from separate GDP projections, or copy accepted GDP snapshot.
 void m5_copy_slices(const float* a, int da, const float* b, int db, const float* c, int dc,
                     float* dst, int T, void* stream);
+
+/// Accumulate weighted expert rows of one multi-wave slice (inv[t*k+j] >= 0) into acc [T, n] (opt-in STRATA_M5_WAVE_GPU_ACCUM=1).
+void m5_wave_accum_rows(const float* Dm, const int32_t* inv, const float* weights, float* acc,
+                        int n, int k, int T, bool add_to_acc, void* stream);
+
+/// The group sums of the window-batched MoE (opt-in STRATA_M5_WAVE_BATCH_MOE=1): every output is one thread's sum, in the groups'
+/// order, without atomics.  That order is the waves': which experts the CPU takes follows measured times, so with a CPU share a
+/// prompt's last bits can differ from run to run.
+/// For each active flat token u in [0, n_active), accumulates into hml_win[active_gt[u] * nx + d]:
+///   sum_{r = g_off[u]}^{g_off[u+1] - 1} g_wt[r] * dm[g_row[r] * nx + d]
+void m5_wave_group_accum(const float* dm, const int32_t* active_gt, const int32_t* g_off,
+                         const int32_t* g_row, const float* g_wt, float* hml_win,
+                         int n_active, int nx, void* stream);
 
 }  // namespace strata::x

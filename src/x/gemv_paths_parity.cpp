@@ -7,14 +7,17 @@
 //   gemv_fp8_w's per-shape kernel choice (gemv_fp8_pipe_default: the pipe kernels, 2-warp blocks) against the kernels before;
 //   gemv_fp8_heads (H groups in one launch) against one gemv_fp8_w a group, the per-shape choice on and off.
 // T 1 .. 8, at the shapes Mistral 5 and DeepSeek-V4.1 run and odd ones; FP8 blocks with and without exponent-0 codes (the
-// marked ones), scales over the range the loader accepts.  Registered twice: as is, and with STRATA_X_FP8_MMA=3
-// (DeepSeek-V4.1's FP8 kernels, where the pipe kernels run).  The switches' other variables are cleared first: each would
-// override a default this test sets.
+// marked ones), scales over the range the loader accepts.  Registered three times: as is, with STRATA_X_FP8_MMA=3
+// (DeepSeek-V4.1's FP8 kernels, where the pipe kernels run) and with 4 (one-row products by kernels of their own, which add
+// up in another order).  With 4 the multi launches run alone, each matrix to 1e-5 of its own call in the same mode: an error
+// that both share would not show there.  The switches' other variables are cleared first: each would override a default this
+// test sets.
 #include "strata/x/kernels.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -46,7 +49,10 @@ struct Dev {
     ~Dev() { cudaFree(p); }
     Dev(const Dev&) = delete;
     Dev& operator=(const Dev&) = delete;
-    void up(const std::vector<T>& v) { CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); }
+    void up(const std::vector<T>& v) {
+        CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+        CK(cudaStreamSynchronize(nullptr));   // (a pageable copy can return before its last piece has landed: the tests launch on
+    }                                         // streams of their own, which do not wait for it)
     std::vector<T> down() const {
         std::vector<T> v(n);
         CK(cudaDeviceSynchronize());
@@ -126,6 +132,46 @@ void expect_same(const std::string& what, int n_in, int n_out, int T, const std:
     }
 }
 
+void expect_close(const std::string& what, int n_in, int n_out, int T, const std::vector<uint32_t>& ref_b,
+                  const std::vector<uint32_t>& got_b, float tol) {
+    ++g_cases;
+    size_t bad = 0, first = 0, unwritten = 0;
+    double ss = 0.0;
+    for (size_t i = 0; i < ref_b.size(); ++i) {
+        if (ref_b[i] == kUnwritten) continue;
+        float r;
+        std::memcpy(&r, &ref_b[i], 4);
+        ss += (double) r * (double) r;
+    }
+    const float rms = (float) std::sqrt(ss / std::max<size_t>(1, ref_b.size()));
+    float worst = 0.0f, w_ref = 0.0f, w_got = 0.0f;
+    for (size_t i = 0; i < ref_b.size(); ++i) {
+        if (ref_b[i] == kUnwritten || got_b[i] == kUnwritten) {
+            ++unwritten;
+            continue;
+        }
+        float r, g;
+        std::memcpy(&r, &ref_b[i], 4);
+        std::memcpy(&g, &got_b[i], 4);
+        const float diff = std::fabs(r - g);
+        const float lim = tol * (1.0f + rms + std::max(std::fabs(r), std::fabs(g)));
+        if (!std::isfinite(g) || diff > lim) {
+            if (bad++ == 0) first = i;
+            if (diff > worst) {
+                worst = diff;
+                w_ref = r;
+                w_got = g;
+            }
+        }
+    }
+    if (bad || unwritten) {
+        ++g_fail;
+        std::fprintf(stderr,
+                     "FAIL %s, n_in %d n_out %d T %d: %zu of %zu outputs exceed tol %.1e (rms %.3g, first %zu, worst %.3e: ref %.6g got %.6g), %zu unwritten\n",
+                     what.c_str(), n_in, n_out, T, bad, ref_b.size(), tol, rms, first, worst, w_ref, w_got, unwritten);
+    }
+}
+
 struct Fp8 {
     int n_in, n_out;
     std::vector<uint8_t> w, s;
@@ -187,6 +233,25 @@ void fp8_heads(int n_in, int n_out, int H) {
     g::gemv_fp8_pipe_default(false);
 }
 
+/// gemv_bf16_w's kernel for rows past the preload kernels' widths (gemv_bf16_w_wide_default, Mistral 5 Flash) against the kernel
+/// such rows take without it: the same bits
+void bf16_wide(int n_in, int n_out) {
+    Dev<uint16_t> W(bf16_matrix(n_out, n_in));
+    Dev<float> x(randn((size_t) 8 * n_in)), y((size_t) 8 * n_out);
+    for (int T = 1; T <= 8; ++T) {
+        auto run = [&](bool wide) {
+            g::gemv_bf16_w_wide_default(wide);
+            clear(y);
+            g::gemv_bf16_w(W.p, x.p, y.p, n_in, n_out, T, nullptr);
+            std::vector<uint32_t> b = bits_of(y);
+            b.resize((size_t) T * n_out);
+            return b;
+        };
+        expect_same("BF16 wide rows a warp each", n_in, n_out, T, run(false), run(true));
+    }
+    g::gemv_bf16_w_wide_default(false);
+}
+
 /// gemv_bf16_w (the preload kernels on, as the engines that use these paths set) with short rows one warp a row: the same bits
 void bf16_single(int n_in, int n_out) {
     Dev<uint16_t> W(bf16_matrix(n_out, n_in));
@@ -207,7 +272,7 @@ void bf16_single(int n_in, int n_out) {
 
 /// several matrices of one input: one multi launch against one call a matrix.  The first `strided` segments write into one
 /// [T, C] buffer at their offsets (C their outputs' sum plus 3 floats nobody writes), the rest into buffers of their own
-void multi(bool fp8, int n_in, const std::vector<int>& outs, int strided) {
+void multi(bool fp8, int n_in, const std::vector<int>& outs, int strided, bool exact = true) {
     const int n = (int) outs.size();
     std::vector<std::vector<uint16_t>> wb(n);
     std::vector<Fp8> wf(n);
@@ -270,9 +335,99 @@ void multi(bool fp8, int n_in, const std::vector<int>& outs, int strided) {
                 gk = bits_of(*own[k]);
                 gk.resize((size_t) T * outs[k]);
             }
-            expect_same(what + ", matrix " + std::to_string(k), n_in, outs[k], T, r, gk);
+            if (exact) expect_same(what + ", matrix " + std::to_string(k), n_in, outs[k], T, r, gk);
+            else expect_close(what + ", matrix " + std::to_string(k), n_in, outs[k], T, r, gk, 1e-5f);
         }
         size_t stray = 0;   // the wide buffer past the segments' rows (the padding, later tokens): untouched
+        for (size_t i = 0; i < wb_bits.size(); ++i)
+            if (!seen[i] && wb_bits[i] != kUnwritten) ++stray;
+        ++g_cases;
+        if (stray) {
+            ++g_fail;
+            std::fprintf(stderr, "FAIL %s, n_in %d T %d: %zu floats written outside the segments' rows\n", what.c_str(), n_in,
+                         T, stray);
+        }
+    }
+    for (int k = 0; k < n; ++k) {
+        delete dw[k];
+        delete ds[k];
+        delete own[k];
+        delete ref[k];
+    }
+}
+
+/// Mixed BF16 + FP8 segments in one gemv_mixed_multi launch vs separate gemv_fp8_w / gemv_bf16_w calls.
+void mixed_multi(int n_in, const std::vector<int>& outs, const std::vector<bool>& is_fp8, int strided, bool exact) {
+    const int n = (int) outs.size();
+    std::vector<std::vector<uint16_t>> wb(n);
+    std::vector<Fp8> wf(n);
+    std::vector<Dev<uint8_t>*> dw(n), ds(n);
+    for (int k = 0; k < n; ++k) {
+        if (is_fp8[k]) {
+            fp8_matrix(outs[k], n_in, wf[k].w, wf[k].s);
+            dw[k] = new Dev<uint8_t>(wf[k].w);
+            ds[k] = new Dev<uint8_t>(wf[k].s);
+        } else {
+            wb[k] = bf16_matrix(outs[k], n_in);
+            dw[k] = new Dev<uint8_t>(wb[k].size() * 2);
+            CK(cudaMemcpy(dw[k]->p, wb[k].data(), wb[k].size() * 2, cudaMemcpyHostToDevice));
+            ds[k] = nullptr;
+        }
+    }
+    int C = 3, off[g::kMultiMax] = {};
+    for (int k = 0; k < strided; ++k) {
+        off[k] = C - 3;
+        C += outs[k];
+    }
+    Dev<float> x(randn((size_t) 8 * n_in)), wide((size_t) 8 * C);
+    std::vector<Dev<float>*> own(n), ref(n);
+    for (int k = 0; k < n; ++k) {
+        own[k] = new Dev<float>((size_t) 8 * outs[k]);
+        ref[k] = new Dev<float>((size_t) 8 * outs[k]);
+    }
+    const std::string what = "Mixed BF16+FP8 multi (" + std::to_string(n) + " matrices)";
+    for (int T = 1; T <= 8; ++T) {
+        for (int k = 0; k < n; ++k) {
+            clear(*ref[k]);
+            if (is_fp8[k]) g::gemv_fp8_w(dw[k]->p, ds[k]->p, x.p, ref[k]->p, n_in, outs[k], T, nullptr);
+            else g::gemv_bf16_w(reinterpret_cast<const uint16_t*>(dw[k]->p), x.p, ref[k]->p, n_in, outs[k], T, nullptr);
+            clear(*own[k]);
+        }
+        clear(wide);
+        g::MultiSeg sg[g::kMultiMax];
+        for (int k = 0; k < n; ++k) {
+            sg[k].W = dw[k]->p;
+            sg[k].S = is_fp8[k] ? ds[k]->p : nullptr;
+            sg[k].n_out = outs[k];
+            sg[k].y = k < strided ? wide.p + off[k] : own[k]->p;
+            sg[k].ldy = k < strided ? C : 0;
+        }
+        const bool ran = g::gemv_mixed_multi(sg, n, x.p, n_in, T, nullptr);
+        if (!ran) {
+            ++g_fail;
+            std::fprintf(stderr, "FAIL %s, n_in %d T %d: gemv_mixed_multi returned false unexpectedly\n", what.c_str(), n_in, T);
+            continue;
+        }
+        ++g_multi_ran;
+        const std::vector<uint32_t> wb_bits = bits_of(wide);
+        std::vector<char> seen((size_t) 8 * C, 0);
+        for (int k = 0; k < n; ++k) {
+            std::vector<uint32_t> r = bits_of(*ref[k]), gk;
+            r.resize((size_t) T * outs[k]);
+            if (k < strided) {
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < outs[k]; ++i) {
+                        gk.push_back(wb_bits[(size_t) t * C + off[k] + i]);
+                        seen[(size_t) t * C + off[k] + i] = 1;
+                    }
+            } else {
+                gk = bits_of(*own[k]);
+                gk.resize((size_t) T * outs[k]);
+            }
+            if (exact) expect_same(what + ", matrix " + std::to_string(k), n_in, outs[k], T, r, gk);
+            else expect_close(what + ", matrix " + std::to_string(k), n_in, outs[k], T, r, gk, 1e-5f);
+        }
+        size_t stray = 0;
         for (size_t i = 0; i < wb_bits.size(); ++i)
             if (!seen[i] && wb_bits[i] != kUnwritten) ++stray;
         ++g_cases;
@@ -292,7 +447,7 @@ void multi(bool fp8, int n_in, const std::vector<int>& outs, int strided) {
 }  // namespace
 
 int main() {
-    // (each would override a default set below; STRATA_X_FP8_MMA stays: the second registration sets it)
+    // (each would override a default set below; STRATA_X_FP8_MMA stays: two of the registrations set it)
     for (const char* e : {"STRATA_X_FP8_INLINE", "STRATA_X_BF16_WARP_SHORT", "STRATA_X_FP8_PIPE", "STRATA_X_MULTI",
                           "STRATA_DSV41_PRELOAD", "STRATA_DSV41_SPEC_OPT", "STRATA_SSD_SPEC_OPT", "STRATA_X_PAIR",
                           "STRATA_X_FP8_WARP", "STRATA_X_FP8_WARP_R", "STRATA_DSV41_FP8_ROWS", "STRATA_SSD_FP8_MMA",
@@ -309,37 +464,56 @@ int main() {
         return 77;
     }
     const char* mma = std::getenv("STRATA_X_FP8_MMA");
+    const bool mma4 = mma && std::string(mma) == "4";
     g::gemv_bf16_w_preload_default(true);   // (the multi path and the short rows stand for the preload kernels)
 
-    // FP8: Mistral 5's projections (3,072 wide, rows up to 4,096), DeepSeek-V4.1's shape classes, odd heights
-    const int fp8_shapes[][2] = {{3072, 4096}, {3072, 4104}, {3072, 1024}, {3072, 32}, {3072, 9}, {3072, 1}, {768, 4096},
-                                 {2048, 3072}, {4096, 4096}, {4096, 1536}, {8192, 1024}, {2048, 16384},
-                                 {6144, 25600}, {8192, 5120}};   // (the last two: the pipe kernels' inputs-ahead-off and 2-warp R 4 classes)
-    for (const auto& sh : fp8_shapes) fp8_single(sh[0], sh[1]);
-    fp8_heads(4096, 1024, 8);   // (H > 1 with more than 1,536 rows in all)
-    fp8_heads(512, 128, 4);     // (and with fewer)
-    // BF16: rows of 256 .. 2,048 values (the short rows) and 3,072 (not short: both runs the preload kernels)
-    const int bf16_shapes[][2] = {{256, 4096}, {768, 3072}, {768, 9}, {1024, 512}, {1536, 3072}, {2048, 4096}, {2048, 1},
-                                  {3072, 1024}};
-    for (const auto& sh : bf16_shapes) bf16_single(sh[0], sh[1]);
-    // the multi launches, with each matrix's own kernel choices as an engine sets them
-    for (int ws = 0; ws < 2; ++ws) {
-        g::gemv_bf16_warp_short_default(ws == 1);
-        multi(false, 3072, {4096, 1024, 1024, 32, 32, 32}, 3);   // (Mistral 5's GDP projections: q, k, v into one row)
-        multi(false, 3072, {512, 768}, 0);                         // (its router and latent down-projection)
-        multi(false, 2048, {256, 256, 256}, 3);
-        multi(false, 768, {3072, 3072}, 0);
-        multi(false, 3072, {9, 4104}, 1);
+    if (!mma4) {
+        // FP8: Mistral 5's projections (3,072 wide, rows up to 4,096), DeepSeek-V4.1's shape classes, odd heights
+        const int fp8_shapes[][2] = {{3072, 4096}, {3072, 4104}, {3072, 1024}, {3072, 32}, {3072, 9}, {3072, 1}, {768, 4096},
+                                     {2048, 3072}, {4096, 4096}, {4096, 1536}, {8192, 1024}, {2048, 16384},
+                                     {6144, 25600}, {8192, 5120}};   // (the last two: the pipe kernels' inputs-ahead-off and 2-warp R 4 classes)
+        for (const auto& sh : fp8_shapes) fp8_single(sh[0], sh[1]);
+        fp8_heads(4096, 1024, 8);   // (H > 1 with more than 1,536 rows in all)
+        fp8_heads(512, 128, 4);     // (and with fewer)
+        // BF16: rows of 256 .. 2,048 values (the short rows) and 3,072 (not short: both runs the preload kernels)
+        const int bf16_shapes[][2] = {{256, 4096}, {768, 3072}, {768, 9}, {1024, 512}, {1536, 3072}, {2048, 4096}, {2048, 1},
+                                      {3072, 1024}};
+        for (const auto& sh : bf16_shapes) bf16_single(sh[0], sh[1]);
+        const int wide_shapes[][2] = {{5632, 512}, {5632, 40}, {5632, 120}, {5632, 1024}, {5632, 1}, {8192, 1024}};
+        for (const auto& sh : wide_shapes) bf16_wide(sh[0], sh[1]);
+        // the multi launches, with each matrix's own kernel choices as an engine sets them
+        for (int ws = 0; ws < 2; ++ws) {
+            g::gemv_bf16_warp_short_default(ws == 1);
+            multi(false, 3072, {4096, 1024, 1024, 32, 32, 32}, 3);   // (Mistral 5's GDP projections: q, k, v into one row)
+            multi(false, 3072, {512, 768}, 0);                         // (its router and latent down-projection)
+            multi(false, 2048, {256, 256, 256}, 3);
+            multi(false, 768, {3072, 3072}, 0);
+            multi(false, 3072, {9, 4104}, 1);
+            multi(false, 5632, {40, 120}, 0);                          // (Mistral 5 Flash GDP decay + beta)
+            multi(false, 5632, {128, 8}, 0);                           // (Mistral 5 Flash indexer k + weights)
+        }
+        g::gemv_bf16_warp_short_default(false);
     }
-    g::gemv_bf16_warp_short_default(false);
     g::gemv_fp8_marked_inline_default(true);   // (the FP8 multi launch stands for the inline decode's kernels)
-    for (int pipe = 0; pipe < 2; ++pipe) {
+    for (int pipe = 0; pipe < (mma4 ? 1 : 2); ++pipe) {
         g::gemv_fp8_pipe_default(pipe == 1);
-        multi(true, 3072, {4096, 1024, 1024, 32, 32, 32}, 3);
-        multi(true, 3072, {512, 768}, 0);
-        multi(true, 2048, {256, 256, 256}, 3);
-        multi(true, 768, {3072, 3072}, 0);
-        multi(true, 3072, {9, 4104}, 1);
+        multi(true, 3072, {4096, 1024, 1024, 32, 32, 32}, 3, !mma4);
+        multi(true, 3072, {512, 768}, 0, !mma4);
+        multi(true, 2048, {256, 256, 256}, 3, !mma4);
+        multi(true, 768, {3072, 3072}, 0, !mma4);
+        multi(true, 3072, {9, 4104}, 1, !mma4);
+        multi(true, 5632, {512, 1536, 768, 256}, 3, !mma4);               // (Mistral 5 Flash GDP FP8 q/k/v/gate)
+        multi(true, 5632, {2048, 256, 256}, 0, !mma4);                    // (Mistral 5 Flash MQA 3-way FP8 >=1024 + <1024)
+        if (mma4) {
+            multi(true, 5632, {2560, 2560, 512}, 2, false);               // (fw16 big >= 4096 rows)
+            multi(true, 1280, {2048, 512, 256}, 2, false);                // (hw16 r2 >= 2048 rows)
+            multi(true, 1280, {512, 256}, 0, false);                      // (hw16 r1 < 2048 rows)
+        }
+        // Mixed BF16 + FP8 multi launches (Mistral 5 Flash Shortcut MoE, 6-way GDP, MQA KV-only, narrow n_in)
+        mixed_multi(5632, {512, 1536}, {false, true}, 0, !mma4);
+        mixed_multi(5632, {1024, 1536, 1024, 512, 40, 120}, {true, true, true, true, false, false}, 3, !mma4);
+        mixed_multi(5632, {256, 256, 128}, {true, true, false}, 0, !mma4);
+        mixed_multi(1536, {512, 256}, {false, true}, 0, !mma4);
     }
     g::gemv_fp8_marked_inline_default(false);
     g::gemv_fp8_pipe_default(false);

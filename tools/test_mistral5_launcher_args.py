@@ -1,4 +1,4 @@
-"""Check launch-mistral5-nano.sh argument forwarding and non-loopback API-key guard
+"""Check launch-mistral5-nano.sh's and launch-mistral5-flash.sh's argument forwarding and non-loopback API-key guard
 without starting a model or systemd.
 
 Run: python3 tools/test_mistral5_launcher_args.py
@@ -12,8 +12,6 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-LAUNCHER = ROOT / "launch-mistral5-nano.sh"
-CFG = ROOT / "strata-mistral5-nano-mxfp4.json"
 
 
 def env_python():
@@ -23,9 +21,11 @@ def env_python():
     ).stdout
 
 
-class Mistral5LauncherArgsTest(unittest.TestCase):
+class LauncherChecks:
+    LAUNCHER = CFG = None   # each launcher's test below names its own
+
     def run_launcher_slice(self, *args, extra_env=None):
-        lines = LAUNCHER.read_text().splitlines()
+        lines = self.LAUNCHER.read_text().splitlines()
         exec_lines = [line for line in lines if line.startswith("exec systemd-run ")]
         self.assertEqual(len(exec_lines), 1)
         config_lines = [line for line in lines if line.startswith("cfg=")]
@@ -63,7 +63,7 @@ class Mistral5LauncherArgsTest(unittest.TestCase):
             "--user", "--scope", "--quiet", "--collect", "--",
             env_python(),
             str(ROOT / "serve/server.py"), "--engine", "strata", "--config",
-            str(CFG), "--port", "1234",
+            str(self.CFG), "--port", "1234",
         ])
 
     def test_custom_host_and_key(self):
@@ -90,12 +90,22 @@ class Mistral5LauncherArgsTest(unittest.TestCase):
                 self.assertEqual(self.forwarded(*args), self.forwarded() + args)
 
     def test_template_json_valid(self):
-        tpl = ROOT / "moex/configs/strata-mistral5-nano-mxfp4.json"
+        tpl = ROOT / "moex/configs" / self.CFG.name
         cfg = json.loads(tpl.read_text(encoding="utf-8"))
         self.assertEqual(cfg["family"], "mistral5")
         self.assertIn("-m", cfg["args"])
         self.assertIn("--spec", cfg["args"])
         self.assertTrue(cfg["vision"]["gpu"])
+
+
+class NanoLauncherArgsTest(LauncherChecks, unittest.TestCase):
+    LAUNCHER = ROOT / "launch-mistral5-nano.sh"
+    CFG = ROOT / "strata-mistral5-nano-mxfp4.json"
+
+
+class FlashLauncherArgsTest(LauncherChecks, unittest.TestCase):
+    LAUNCHER = ROOT / "launch-mistral5-flash.sh"
+    CFG = ROOT / "strata-mistral5-flash-mxfp4.json"
 
 
 if __name__ == "__main__":

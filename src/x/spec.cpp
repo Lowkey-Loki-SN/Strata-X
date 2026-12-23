@@ -281,6 +281,31 @@ bool Engine::Impl::sample_rows(const SamplingParams& sp, int64_t counter_pos, co
     Stage& g = last_stage();
     set_dev(g.dev);
     nf_row = -1;
+    if (head_split_done) {
+        head_split_done = false;
+        if (cudaStreamSynchronize(g.s) != cudaSuccess) return fail(err, "sampling failed");
+        const bool guard = nan_guard_ready(g);
+        const int32_t* b0 = reinterpret_cast<const int32_t*>(hs_lo_h);
+        const int32_t* b1 = b0 + 4 * kTmax;
+        const int V = (int) hp.n_vocab;
+        for (int t = 0; t < T; ++t) {
+            const uint64_t u0 = ((uint64_t) (uint32_t) b0[4 * t + 1] << 32) | (uint32_t) b0[4 * t + 0];
+            const uint64_t u1 = ((uint64_t) (uint32_t) b1[4 * t + 1] << 32) | (uint32_t) b1[4 * t + 0];
+            double v0 = 0.0, v1 = 0.0;
+            std::memcpy(&v0, &u0, sizeof(double));
+            std::memcpy(&v1, &u1, sizeof(double));
+            const int i0 = b0[4 * t + 2], i1 = b1[4 * t + 2];
+            int pick = i0;
+            if (v1 > v0 || (v1 == v0 && i1 < i0)) pick = i1;
+            out[t] = (pick >= 0 && pick < V) ? pick : 0;
+            if (guard && nf_row < 0 && (b0[4 * t + 3] != 0 || b1[4 * t + 3] != 0)) nf_row = t;
+        }
+        if (guard) {
+            ++nf_windows;
+            if (nf_row < 0 && nan_inject(nf_windows)) nf_row = 0;
+        }
+        return true;
+    }
     const bool guard = nan_guard_ready(g);
     if (guard) kn::logits_nonfinite_rows(g.logits, T, (int) hp.n_vocab, nf_d, g.s);   // before the sampler reads the logits
     first_top_probe(g.logits, counter_pos);   // STRATA_X_FIRST_TOP (a parity probe; off by default)
@@ -646,6 +671,20 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
                 const int k_avail = sfx->propose_after(d_tok, nd_mtp, max_extra, chain_buf);
                 chain_match = sfx->last_match();
                 if (k_avail > 0) chain_k = policy->chain(T, p_all, k_avail, chain_match);
+                // Under MISS_BUDGET, gate each appended suffix row against renewal-reward SSD cost so LOOKUP_CHAIN
+                // does not push verify length past the NVMe-miss budget during cold-expert stretches.
+                if (chain_k > 0 && miss_budget && dgate.lam > 0.0 && dgate.ssd_obs >= 4.0) {
+                    const double cr = policy->chain_rate(chain_match);
+                    double pc = p_all;
+                    int kept = 0;
+                    for (int j = 0; j < chain_k; ++j) {
+                        pc *= cr;
+                        const double mc = std::max(0.0, dgate.c_eff(T + j + 1) - dgate.c_eff(T + j));
+                        if (pc < dgate.lam * mc) break;
+                        ++kept;
+                    }
+                    chain_k = kept;
+                }
                 if (chain_k > 0) T += chain_k;
             }
         }
@@ -705,14 +744,34 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
             }
             a = pipe_res.accepted;
         } else {
+            const int32_t* pass_q = (lg.spec_prob_on && !from_sfx && nd_mtp > 0 && spec_nq_have > 0 && T > 1) ? spec_q_buf : nullptr;
+            const int pass_nq = pass_q ? std::min(nd_mtp, spec_nq_have) : -1;
+            // moex, opt-in (Impl::head_split_fast): with the head over both GPUs, each draws its own rows' winner where the
+            // sampling allows it.  Not where something reads or changes the joined logits: a recorder, the first-token probe,
+            // SPEC_PROB's acceptance (pass_q), penalties, ERNIE's MultiMax, a softcap
+            static const bool hs_fast_env = ssd_policy::ssd_env_flag("HEAD_SPLIT_FAST", false);
+            struct HsFastGuard {   // (a window that failed before its rows were sampled leaves neither set)
+                Engine::Impl& m;
+                ~HsFastGuard() { m.head_split_fast = m.head_split_done = false; }
+            } hs_fast_guard{*this};
+            head_split_done = false;
+            if (hs_fast_env && head_lo > 0 && !rec && !first_top_wants() && hp.arch != Arch::ernie &&
+                hp.final_logit_softcap <= 0.0f && hs_lo_h && hs_lo_d && !pass_q && !penalized(sp)) {
+                kn::SamplerParams p_hs = chain_of(sp, samp_hist_cap, false);
+                p_hs.counter = (uint64_t) pos;
+                p_hs.greedy = sp.temperature <= 0.0f;
+                if (kn::shard_best_ok(p_hs)) {
+                    head_split_p = p_hs;
+                    head_split_fast = true;
+                }
+            }
             if (!run_window(win, T, pos, keep_win, err, want_filter_tier))
                 return false;
+            head_split_fast = false;
             sf_guard.need_upkeep = want_filter_tier;
             ++r.windows;
             r.offered += nd;
             // 2. the trunk's own token after every row
-            const int32_t* pass_q = (lg.spec_prob_on && !from_sfx && nd_mtp > 0 && spec_nq_have > 0 && T > 1) ? spec_q_buf : nullptr;
-            const int pass_nq = pass_q ? std::min(nd_mtp, spec_nq_have) : -1;
             if (!sample_rows(sp, pos, win, T, r.hist->data(), (int) r.hist->size(), y, err, pass_q, pass_nq)) return false;
             if (nf_row >= 0) {   // #879: none of this window's tokens; run_request ends the request and forgets every state
                 fprintf(stderr, "strata-x: non-finite logits at position %lld (window row %d of %d, #879): the window's tokens are "
@@ -723,22 +782,87 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
             }
             while (a < T - 1 && y[a] == win[a + 1]) ++a;
         }
-        // Overlap async DSpark inject of accepted rows (GPU 1) behind CPU finish_spec_window / maintain_cache / swap_round.
+        // moex (STRATA_DSV41_DSPARK_OVERLAP=0: off): the DSpark drafter's step launched here, so its head and Markov chain run on
+        // the GPU while the host does the window's upkeep and hands out its tokens; the finish below waits for them.  The step's
+        // blocks, whose experts the CPU pool computes, are done when the launch returns
+        const double drafted_ms = dsp ? lg.dsp_last_ms : 0.0;   // (what this window's drafts took: the launch below may overwrite it)
+        struct PreOrder {   // (order_before_draft's word is for this round's upkeep alone)
+            bool& f;
+            ~PreOrder() { f = false; }
+        } pre_order{upkeep_pre_ordered};
         bool dsp_injected = false;
+        bool dsp_ov_launched = false;
         double inj_ms = 0.0;
+        double dsp_ov_launch_ms = 0.0;
         if (use_mtp && dsp) {
             const auto td_inj = clk::now();
             if (!lg.dspark_inject(a + 1, pos, err, true)) return false;
             inj_ms = ms_since(td_inj);
             r.draft_ms += inj_ms;
             dsp_injected = true;
+            bool maybe_stop = (r.produced + a + 1 >= r.max_new);
+            for (int i = 0; i <= a && !maybe_stop; ++i) {
+                const int32_t tok_i = i < a ? win[i + 1] : y[a];
+                if (std::find(r.eos->begin(), r.eos->end(), tok_i) != r.eos->end()) maybe_stop = true;
+            }
+            if (!maybe_stop) {
+                // the next window's first token is known: its rows of the first engram layer asked for now, into the row cache,
+                // where that window's own fetch finds them
+                if (!used_pipe && eg && eg_help && eg->cache.on() && !stages.empty() && stages[0]->eg_win_h &&
+                    pos + a + 1 < (int64_t) eg->ids.size()) {
+                    const int32_t anc_tok = y[a];
+                    eg_note(&anc_tok, pos + a + 1, 1);
+                    eg_help_post(pos + a + 1, 1, stages[0]->eg_win_h, kTmax, 0, /*phase1_only=*/true);
+                }
+                static const bool dsp_ov_env = [] {
+                    const char* e = std::getenv("STRATA_DSV41_DSPARK_OVERLAP");
+                    return !(e && e[0] == '0');
+                }();
+                if (dsp_ov_env && !used_pipe) {
+                    const auto td_ov = clk::now();
+                    static const int rows_env = std::getenv("STRATA_DSV41_DSPARK_ROWS") ? std::atoi(std::getenv("STRATA_DSV41_DSPARK_ROWS")) : 0;
+                    int nd_dsp = (int) dsp->block;
+                    const double next_acc = (dsp_rows_dyn && !from_sfx && nd > 0) ? (acc_ema + 0.15 * ((double) a - acc_ema)) : acc_ema;
+                    if (rows_env > 0) nd_dsp = std::min(nd_dsp, rows_env);
+                    else if (rows_env < 0 && spec_cap > 1)
+                        nd_dsp = std::min(nd_dsp, (req_cap > 1 ? std::min(req_cap, spec_cap) : spec_cap) - 1);
+                    else if (dsp_rows_dyn) {
+                        int want = std::clamp((int) std::ceil(next_acc) + 1, 2, (int) dsp->block);
+                        if (drive_slow) want = std::min(want, 2);
+                        if (spec_cap > 1) want = std::min(want, (req_cap > 1 ? std::min(req_cap, spec_cap) : spec_cap) - 1);
+                        const int rows_cap = req_cap > 1 ? std::min((int) dsp->block, req_cap - 1) : (int) dsp->block;
+                        nd_dsp = std::min(nd_dsp, std::clamp(want, std::min(2, rows_cap), rows_cap));
+                    }
+                    if (lg.spec_prob_on) ++lg.spec_round;
+                    order_before_draft();
+                    if (!lg.dspark_draft(y[a], pos + a + 1, nd_dsp, err, eff_conf, eff_cum, /*async_tail=*/true)) return false;
+                    dsp_ov_launch_ms = ms_since(td_ov);
+                    r.draft_ms += dsp_ov_launch_ms;
+                    dsp_ov_launched = true;
+                }
+            }
         }
+        struct DspAsyncGuard {
+            Stage& g;
+            bool& active;
+            ~DspAsyncGuard() {
+                if (active) {
+                    std::string ie;
+                    g.dspark_draft_finish(ie);
+                    active = false;
+                }
+            }
+        } dsp_async_guard{lg, dsp_ov_launched};
         // Opt-in STRATA_X_MTP_OVERLAP=1: overlap resident MTP catch-up (e.g. Mistral 5 on GPU 1) behind CPU upkeep,
-        // suffix append, token emission, and recurrent rollback.
+        // suffix append, token emission, and recurrent rollback.  (A window whose upkeep checks freshly filled slots -
+        // verify_slots, on the compute streams - waits for this GPU's share of it: the same results, no overlap.)
         bool mtp_launched = false;
         double mtp_ov_launch_ms = 0.0;
         clk::time_point t_mtp_ov0{};
-        if (use_mtp && !dsp && !dfl && !dfy && !ik_dsp && mtp_overlap_env && lg.mtp_resident && !used_pipe) {
+        const bool mtp_ov_ok = lg.mtp_resident ||
+                               (hp.arch == Arch::mistral5 && n_load - hp.n_layer == 1 && !rec && hp.is_moe(hp.n_layer) &&
+                                !lg.L[(size_t) hp.n_layer].m5_sc_norm);
+        if (use_mtp && !dsp && !dfl && !dfy && !ik_dsp && mtp_overlap_env && mtp_ov_ok && !used_pipe) {
             bool maybe_stop = (r.produced + a + 1 >= r.max_new);
             int32_t nt_pre[kTmax];
             for (int i = 0; i <= a; ++i) {
@@ -789,11 +913,11 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
                               (drive_slow || (dsv41::DriveGuard::get() && dsv41::DriveGuard::get()->engaged()));
         if ((dfl || dfy || ik_dsp || dsp_v41_opt || (dsp && dsp->ernie) || (miss_budget && dsp) || mtp_cg) && use_mtp) {   // DFlash/DFly2/Inkling 2 DSpark/V4.1 & ERNIE DSpark/opt-in MTP window policy
             if (!slow_now) {
-                const double raw_vms = std::max(0.0, ms_since(tv) - inj_ms - mtp_ov_launch_ms);
+                const double raw_vms = std::max(0.0, ms_since(tv) - inj_ms - dsp_ov_launch_ms - mtp_ov_launch_ms);
                 const double ssd_wait_ms = std::max(0.0, ssd_st.ms_ssd_wait - ssd0);
                 double vms = raw_vms;
                 if (spec_opt || miss_budget) vms = std::max(5.0, raw_vms - ssd_wait_ms);
-                const double sms = have_draft ? ((dfl || ik_dsp) ? lg.df_last_ms : dfy ? lg.dfy_last_ms : mtp_cg ? last_mtp_ms : lg.dsp_last_ms) : 0.0;
+                const double sms = have_draft ? ((dfl || ik_dsp) ? lg.df_last_ms : dfy ? lg.dfy_last_ms : mtp_cg ? last_mtp_ms : drafted_ms) : 0.0;
                 dgate.observe_cost(T, vms, sms);
                 if (miss_budget) {
                     const int total_ssd = (int) std::max<int64_t>(0, ssd_st.cpu_ssd - ssd_reads0);
@@ -861,7 +985,23 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
         for (int j = 0; j < kept; ++j) live.push_back(win[j]);
         if (use_mtp) {
             if (dsp_injected) {
-                if (!stopped) {
+                if (dsp_ov_launched) {
+                    const auto td_fin = clk::now();
+                    dsp_ov_launched = false;
+                    if (!lg.dspark_draft_finish(err)) return false;
+                    r.draft_ms += ms_since(td_fin);
+                    if (!stopped) {
+                        d_tok[0] = lg.dsp_n > 0 ? lg.dsp_tok[0] : 0;
+                        d_prob[0] = lg.dsp_n > 0 ? lg.dsp_prob[0] : 0.0f;
+                        if (lg.spec_prob_on && lg.dsp_n > 0) {
+                            std::memcpy(spec_q_buf, lg.spec_q_h, (size_t) lg.dsp_n * strata::core::kSpecQStride * sizeof(int32_t));
+                            spec_nq_have = lg.dsp_n;
+                        } else {
+                            spec_nq_have = 0;
+                        }
+                        have_draft = lg.dsp_n > 0;
+                    }
+                } else if (!stopped) {
                     const auto td = clk::now();
                     static const int rows_env = std::getenv("STRATA_DSV41_DSPARK_ROWS") ? std::atoi(std::getenv("STRATA_DSV41_DSPARK_ROWS")) : 0;
                     int nd_dsp = (int) dsp->block;
@@ -886,7 +1026,7 @@ bool Engine::Impl::spec_decode(SpecRun& r, std::string& err) {
                     } else {
                         spec_nq_have = 0;
                     }
-                    have_draft = true;
+                    have_draft = lg.dsp_n > 0;
                     r.draft_ms += ms_since(td);
                 }
             } else if (mtp_launched) {

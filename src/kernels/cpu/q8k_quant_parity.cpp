@@ -1,5 +1,5 @@
-// src/kernels/cpu/q8k_quant_parity.cpp - the AVX-2 Q8_K activation quantizer (q8k_quant_avx2, iq_avx2.cpp) against
-// ggml's, byte for byte: the reference (ggml-base's from_float_ref) and what ggml-cpu runs (its from_float), over
+// src/kernels/cpu/q8k_quant_parity.cpp - the AVX-2 Q8_K activation quantizer (q8k_quant_avx2, iq_avx2.cpp) - and, moex, the
+// AVX-512BW one (q8k_quant_avx512, mx_avx512.cpp) that replaces it on a CPU with it - against ggml's, byte for byte: the reference (ggml-base's from_float_ref) and what ggml-cpu runs (its from_float), over
 // rows of random, scaled, sparse and degenerate values; then the same through native_quant_act / native_quant_h with
 // an IQ3_S expert's format, which is what the engine calls.  No GPU, no model.
 //
@@ -8,6 +8,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
+#include "strata/kernels/cpu/mx_avx2.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 
 #include "ggml.h"
@@ -85,6 +86,16 @@ bool same(const char* tag, int n, int ci, ggml_from_float_t a, void (*b)(const f
 const cpu::NativeFmt* g_fmt = nullptr;
 void via_act(const float* x, void* y, int64_t) { cpu::native_quant_act(*g_fmt, x, y); }
 void via_h(const float* x, void* y, int64_t) { cpu::native_quant_h(*g_fmt, x, y); }
+/// native_quant_h a slice at a time, as the pool's tasks do (STRATA_POOL_PIPELINE=2): 256, then 512, then the rest
+void via_slices(const float* x, void* y, int64_t n) {
+    const int al = cpu::native_quant_h_slice_align(*g_fmt);
+    int r0 = 0;
+    for (int step = al; r0 < (int) n; step += al) {
+        const int r1 = std::min<int>((int) n, r0 + step);
+        cpu::native_quant_h_slice(*g_fmt, x + r0, y, r0, r1);
+        r0 = r1;
+    }
+}
 
 }  // namespace
 
@@ -95,6 +106,7 @@ int main(int argc, char** argv) {
     const ggml_from_float_t gcpu = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
     const bool avx2 = cpu::cpu_avx2_ok();
     const bool avx1 = !avx2 && cpu::cpu_avx1_ok();   // the older CPUs' copy (checked wherever AVX exists)
+    const bool avx512 = cpu::mx512_enabled();   // moex: AVX-512BW, unless STRATA_FORCE_ISA or STRATA_NO_MX512 turns it off
     int failures = 0, checked = 0;
     for (const int n : {256, 512, 2560, 6144}) {
         const size_t bytes = ggml_row_size(GGML_TYPE_Q8_K, n);
@@ -102,6 +114,7 @@ int main(int argc, char** argv) {
         for (int ci = 0; ci < (int) cs.size(); ++ci) {
             failures += !same("ggml-cpu vs reference", n, ci, ref, gcpu, cs[(size_t) ci], bytes);
             if (avx2) failures += !same("AVX-2 vs reference", n, ci, ref, cpu::q8k_quant_avx2, cs[(size_t) ci], bytes);
+            if (avx512) failures += !same("AVX-512 vs reference", n, ci, ref, cpu::q8k_quant_avx512, cs[(size_t) ci], bytes);
             if (avx1) failures += !same("AVX1 vs reference", n, ci, ref, cpu::q8k_quant_avx1, cs[(size_t) ci], bytes);
             ++checked;
         }
@@ -118,6 +131,15 @@ int main(int argc, char** argv) {
         failures += !same("native_quant_act", 2560, 0, ref, via_act, x, ggml_row_size(GGML_TYPE_Q8_K, 2560));
     for (const auto& x : cases(512))
         failures += !same("native_quant_h", 512, 0, ref, via_h, x, ggml_row_size(GGML_TYPE_Q8_K, 512));
+    cpu::NativeFmt wide;
+    if (!cpu::native_fmt(21, 21, 2560, 2304, wide, err)) {
+        std::printf("native_fmt: %s\n", err.c_str());
+        return 1;
+    }
+    g_fmt = &wide;
+    for (const auto& x : cases(2304))
+        failures += !same("native_quant_h_slice", 2304, 0, ref, via_slices, x, ggml_row_size(GGML_TYPE_Q8_K, 2304));
+    std::printf("q8k_quant_parity: AVX-512 copy %s\n", avx512 ? "checked" : "skipped (no AVX-512BW, STRATA_NO_MX512 or STRATA_FORCE_ISA)");
     std::printf("q8k_quant_parity: %d rows x 4 sizes, AVX-2 copy %s, AVX1 copy %s: %s\n", checked / 4,
                 avx2 ? "checked" : "skipped (no AVX2, or STRATA_FORCE_ISA)",
                 avx1 ? "checked" : "skipped (AVX2 present, no AVX, or STRATA_FORCE_ISA)", failures ? "FAILED" : "identical");

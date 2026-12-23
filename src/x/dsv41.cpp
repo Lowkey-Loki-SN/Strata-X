@@ -775,8 +775,7 @@ void Engine::Impl::save_draft_exps_cache(const char* path, uint64_t src_hash, in
 }
 
 bool Engine::Impl::init_draft_q4_head(std::string& err) {
-    const char* e = std::getenv("STRATA_DSV41_DRAFT_Q4_HEAD");
-    if (!e || e[0] != '1') return true;
+    if (!draft_q4_head_on()) return true;
     // (moex: Mistral 5's built-in MTP drafts through lm_head_draft as Ling-3's does - the verify keeps the BF16 head: the
     // outputs are the same, only the drafts' cost changes)
     if (!((hp.v41 && dsp) || (hp.arch == Arch::ernie && dsp) || ((hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5) && mtp_on)))
@@ -825,7 +824,7 @@ bool Engine::Impl::init_draft_q4_head(std::string& err) {
     }
     // ERNIE-5.5: the slice's page cache too (the trunk's RAM); V4.1 and Ling-3 keep it cached, as before - their next start
     // reads it from memory
-    if (hp.arch == Arch::ernie) {
+    if (hp.arch == Arch::ernie || (hp.arch == Arch::mistral5 && rio)) {
         const strata::GgufFile& sf = gm->shard(shd);
         if (const int fd = open(sf.path().c_str(), O_RDONLY); fd >= 0) {
             posix_fadvise(fd, (off_t) (sf.data_start() + ti->offset), (off_t) ((size_t) V * src_row), POSIX_FADV_DONTNEED);
@@ -834,7 +833,7 @@ bool Engine::Impl::init_draft_q4_head(std::string& err) {
     }
 
     static const bool draft_unsplit = [] {
-        const char* e = std::getenv("STRATA_DSV41_DRAFT_HEAD_UNSPLIT");
+        const char* e = ssd_policy::ssd_env("DRAFT_HEAD_UNSPLIT");
         return e && e[0] == '1';
     }();
     if (!draft_unsplit && head_lo > 0 && stages.size() == 2) {
@@ -1058,9 +1057,16 @@ bool Engine::Impl::load_dspark_v41(std::string& err) {
         return fail(err, "dspark.main_proj: not [n_target * n_embd, n_embd] of a GPU type");
     if (d->enc_norm.type != 0 || d->out_norm.type != 0 || d->conf.type != 0 || d->conf.n_in() != n + rank)
         return fail(err, "dspark.main_norm / output_norm / confidence: F32 of the expected sizes");
-    // the Markov head (BF16 [rank, n_vocab] each): F32 copies on the last GPU, row t = token t's rank vector
-    // (opt-in STRATA_DSV41_DSPARK_BF16_MARKOV=1 keeps markov_head w2 in BF16: half VRAM & bandwidth)
+    // the Markov head (BF16 [rank, n_vocab] each), F32 copies on the last GPU; opt-in:
+    // - STRATA_DSV41_DSPARK_BF16_MARKOV=1: both as the BF16 they are.
+    // - STRATA_DSV41_DSPARK_W1_HOST=1: markov_embed (w1) in mapped pinned RAM - a draft step reads one row of it a draft. The
+    //   same drafts; the VRAM it leaves goes to the slot planner, so with a route bias the target's routing can differ too.
+    // - STRATA_DSV41_DSPARK_Q4_MARKOV=1: markov_head (w2) as Q4_0, w1 in BF16: other drafts (the target verifies each).
     const bool bf16_markov = std::getenv("STRATA_DSV41_DSPARK_BF16_MARKOV") && std::getenv("STRATA_DSV41_DSPARK_BF16_MARKOV")[0] == '1';
+    const bool q4_markov = std::getenv("STRATA_DSV41_DSPARK_Q4_MARKOV") && std::getenv("STRATA_DSV41_DSPARK_Q4_MARKOV")[0] == '1' &&
+                           (rank & 31) == 0 && rank <= 512;
+    const bool w1_host_on = std::getenv("STRATA_DSV41_DSPARK_W1_HOST") && std::getenv("STRATA_DSV41_DSPARK_W1_HOST")[0] == '1';
+    const bool w1_is_bf16 = bf16_markov || q4_markov;
     for (int which = 0; which < 2; ++which) {
         const char* nm = which == 0 ? "dspark.markov_embed.weight" : "dspark.markov_head.weight";
         size_t shd = 0;
@@ -1068,19 +1074,89 @@ bool Engine::Impl::load_dspark_v41(std::string& err) {
         if (!ti || ti->type != GGML_TYPE_BF16 || ti->shape.size() < 2 || (int64_t) ti->shape[0] != rank || (int64_t) ti->shape[1] != V)
             return fail(err, std::string(nm) + ": not BF16 [rank, n_vocab]");
         set_dev(lg.dev);
-        if (bf16_markov) {
-            const size_t cnt = (size_t) (rank * V);
+        const size_t cnt = (size_t) (rank * V);
+        if (which == 0) {
+            if (w1_host_on) {
+                const size_t bytes = w1_is_bf16 ? cnt * sizeof(uint16_t) : cnt * sizeof(float);
+                void* hp_ = nullptr;
+                void* dp_ = nullptr;
+                if (cudaHostAlloc(&hp_, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&dp_, hp_, 0) == cudaSuccess) {
+                    d->w1_host = hp_;
+                    if (w1_is_bf16) {
+                        std::memcpy(hp_, dg.shard(shd).tensor_data(*ti), bytes);
+                        d->w1_bf16 = static_cast<uint16_t*>(dp_);
+                    } else {
+                        bf16_to_f32(reinterpret_cast<const uint16_t*>(dg.shard(shd).tensor_data(*ti)), static_cast<float*>(hp_), cnt);
+                        d->w1 = static_cast<float*>(dp_);
+                    }
+                    continue;
+                }
+                cudaGetLastError();
+                if (hp_) cudaFreeHost(hp_);
+            }
+            if (w1_is_bf16) {
+                uint16_t* dv = lg.dalloc<uint16_t>(cnt, err);
+                if (!dv || cudaMemcpy(dv, dg.shard(shd).tensor_data(*ti), cnt * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fail(err, "the DSpark drafter: the Markov embed's BF16 copy");
+                d->w1_bf16 = dv;
+            } else {
+                std::vector<float> h(cnt);
+                bf16_to_f32(reinterpret_cast<const uint16_t*>(dg.shard(shd).tensor_data(*ti)), h.data(), h.size());
+                float* dv = lg.dalloc<float>(h.size(), err);
+                if (!dv || cudaMemcpy(dv, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fail(err, "the DSpark drafter: the Markov embed's F32 copy");
+                d->w1 = dv;
+            }
+        } else if (q4_markov) {
+            const int nb_r = (int) (rank / 32);
+            const size_t qbytes = (size_t) V * (size_t) nb_r * 18;
+            // (ggml's quantize_row_q4_0_ref, llama.cpp's ggml-quants.c, MIT: THIRD_PARTY_NOTICES.md - the scale from the value
+            // of the largest magnitude, x / scale + 8.5 cut to 0 .. 15)
+            std::vector<uint8_t> qh(qbytes);
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(dg.shard(shd).tensor_data(*ti));
+            for (int64_t v = 0; v < V; ++v) {
+                const uint16_t* row = src + v * rank;
+                for (int bi = 0; bi < nb_r; ++bi) {
+                    float vals[32];
+                    float amax = 0.0f, maxv = 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        uint32_t u = (uint32_t) row[bi * 32 + j] << 16;
+                        float f;
+                        std::memcpy(&f, &u, 4);
+                        vals[j] = f;
+                        const float af = std::fabs(f);
+                        if (af > amax) { amax = af; maxv = f; }
+                    }
+                    const float sc = maxv / -8.0f;
+                    const float id = sc != 0.0f ? 1.0f / sc : 0.0f;
+                    const uint16_t d16 = __half_as_ushort(__float2half_rn(sc));
+                    uint8_t* blk = qh.data() + ((size_t) v * (size_t) nb_r + (size_t) bi) * 18;
+                    blk[0] = (uint8_t) (d16 & 0xFFu);
+                    blk[1] = (uint8_t) (d16 >> 8);
+                    for (int j = 0; j < 16; ++j) {
+                        const int q0 = std::clamp((int) std::trunc(vals[j] * id + 8.5f), 0, 15);
+                        const int q1 = std::clamp((int) std::trunc(vals[16 + j] * id + 8.5f), 0, 15);
+                        blk[2 + j] = (uint8_t) (q0 | (q1 << 4));
+                    }
+                }
+            }
+            uint8_t* dv = lg.dalloc<uint8_t>(qbytes, err);
+            if (!dv || cudaMemcpy(dv, qh.data(), qbytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail(err, "the DSpark drafter: the Markov head's Q4_0 copy");
+            d->w2_q4 = dv;
+        } else if (bf16_markov) {
             uint16_t* dv = lg.dalloc<uint16_t>(cnt, err);
             if (!dv || cudaMemcpy(dv, dg.shard(shd).tensor_data(*ti), cnt * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess)
                 return fail(err, "the DSpark drafter: the Markov head's BF16 copy");
-            (which == 0 ? d->w1_bf16 : d->w2_bf16) = dv;
+            d->w2_bf16 = dv;
         } else {
-            std::vector<float> h((size_t) (rank * V));
+            std::vector<float> h(cnt);
             bf16_to_f32(reinterpret_cast<const uint16_t*>(dg.shard(shd).tensor_data(*ti)), h.data(), h.size());
             float* dv = lg.dalloc<float>(h.size(), err);
             if (!dv || cudaMemcpy(dv, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
                 return fail(err, "the DSpark drafter: the Markov head's F32 copy");
-            (which == 0 ? d->w1 : d->w2) = dv;
+            d->w2 = dv;
         }
     }
     // its blocks, appended to the layer table (ratio 0, on the last GPU): the trunk's names under dspark.blk.J
@@ -1520,10 +1596,33 @@ bool Engine::Impl::load_engram(std::string& err) {
             } catch (const std::bad_alloc&) {   // (init sets the cache on last: off, nothing held - the reads go to the drive)
                 fprintf(stderr, "strata-x: engram: no memory for a row cache of %.0f MiB - none\n", rc_mib);
             }
-            if (e->cache.on())
+            if (e->cache.on()) {
+                // the saved rows' identity: the table's file (inode, size, times: STRATA_DSV41_KHASH_CACHE's rule) and layout
+                uint64_t sig = 14695981039346656037ull;
+                auto mix = [&](uint64_t v) { sig = (sig ^ v) * 1099511628211ull; };
+                mix((uint64_t) sb.st_ino);
+                mix((uint64_t) sb.st_size);
+                mix((uint64_t) sb.st_mtim.tv_sec);
+                mix((uint64_t) sb.st_mtim.tv_nsec);
+                mix((uint64_t) sb.st_ctim.tv_sec);
+                mix((uint64_t) sb.st_ctim.tv_nsec);
+                mix((uint64_t) e->L);
+                mix((uint64_t) e->rb);
+                mix(e->iq4nl ? 1ull : 0ull);
+                for (int j = 0; j < e->L; ++j) {
+                    mix((uint64_t) hp.eg_rows[(size_t) j]);
+                    mix(e->goff[(size_t) j]);
+                }
+                e->cache_sig = sig;
                 fprintf(stderr, "strata-x: engram: a row cache of %.0f MiB (%llu rows) in front of the table's reads "
                                 "(STRATA_DSV41_EG_ROW_CACHE_MIB; 0: none)\n",
                         (double) (e->cache.n_sets * 4 * (8 + rb)) / 1048576.0, (unsigned long long) (e->cache.n_sets * 4));
+                if (const char* cp = std::getenv("STRATA_DSV41_EG_CACHE_PATH"); cp && *cp)
+                    e->cache.load(cp, sig, [&](uint64_t k) {   // (ckey's layer and row, each inside the table)
+                        const uint64_t j = k >> 40, row = k & ((1ull << 40) - 1);
+                        return j < (uint64_t) e->L && row < (uint64_t) hp.eg_rows[(size_t) j];
+                    });
+            }
         }
     }
     for (int j = 0; j < e->L; ++j) {
@@ -1608,17 +1707,18 @@ bool Engine::Impl::load_engram(std::string& err) {
                     ran = h->seq;   // (posted again meanwhile: the latest job only - the window buffer's rows are its)
                     const int64_t pos0 = h->pos0;
                     const int T = h->T, cap = h->cap, r0 = h->r0;
+                    const bool p1_only = h->phase1_only;
                     uint8_t* buf = h->buf;
                     lk.unlock();
-                    const bool split_p = eg_late_layer2 >= 0 && eg && eg->L >= 2;
+                    const bool split_p = !p1_only && eg_late_layer2 >= 0 && eg && eg->L >= 2;
                     std::string e1, e2;
                     bool ok1 = true, ok2 = true;
-                    if (split_p) {
+                    if (p1_only || split_p) {
                         ok1 = eg_rows(pos0, T, buf, cap, r0, e1, 0, 1);
                     } else {
                         ok1 = eg_rows(pos0, T, buf, cap, r0, e1);
                     }
-                    {   // (a test: STRATA_X_EG_FAIL=N - the N-th fetch reports a failure; speed_ab.py F)
+                    if (!p1_only) {   // (a test: STRATA_X_EG_FAIL=N - the N-th fetch reports a failure; speed_ab.py F)
                         static const int64_t fail_at = std::getenv("STRATA_X_EG_FAIL") ? std::atoll(std::getenv("STRATA_X_EG_FAIL")) : 0;
                         static int64_t n_job = 0;
                         if (fail_at > 0 && ++n_job == fail_at) {
@@ -1773,6 +1873,10 @@ int Engine::Impl::eg_index(int64_t il) const {
 
 void Engine::Impl::eg_note(const int32_t* toks, int64_t pos0, int64_t n) {
     if (!eg) return;
+    // (the helper reads the ids noted here: its job - a window's rows, or the next anchor's asked for ahead (spec_decode) -
+    // ends first.  Its result is for whoever asked)
+    std::string ignore;
+    eg_help_wait(ignore);
     for (int64_t i = 0; i < n; ++i) {
         const int64_t p = pos0 + i;
         if (p < 0 || p >= (int64_t) eg->ids.size()) continue;
@@ -1793,6 +1897,15 @@ void Engine::Impl::eg_note(const int32_t* toks, int64_t pos0, int64_t n) {
 /// checked against the release by test_engram_hash.py).  The rows then copied from the mapped tables.
 namespace {
 constexpr int kEgDirectMin = 64;   // a prompt chunk's rows by O_DIRECT from this many positions on (eg_rows)
+/// moex (DSV41_PLAN §75, DSV41_BACKLOG #147): the rows a decode window (up to 8 tokens) has in flight at least, whatever the
+/// drive guard's level: the GPUs wait for them.  STRATA_DSV41_EG_DECODE_ROWS=N, 32 by default
+int eg_decode_rows() {
+    static const int n = [] {
+        const char* v = std::getenv("STRATA_DSV41_EG_DECODE_ROWS");
+        return v ? std::max(0, std::atoi(v)) : 32;
+    }();
+    return n;
+}
 bool eg_gguf_direct_on() {         // STRATA_DSV41_EG_GGUF_DIRECT=0: the GGUF table's mapped reads
     static const bool on = [] {
         const char* v = std::getenv("STRATA_DSV41_EG_GGUF_DIRECT");
@@ -2006,15 +2119,16 @@ namespace {
 static bool eg_read_spans_fast(Engine::Impl::EgFastState& st, int gfd, const std::vector<EgSpan>& spans,
                                const std::vector<EgMiss>& misses, uint8_t* ub, size_t rb,
                                const std::vector<uint8_t>& fill_flags, Engine::Impl::Engram& e,
-                               const dsv41::DriveGuard* gd, const std::atomic<int>& eg_need) {
+                               const dsv41::DriveGuard* gd, const std::atomic<int>& eg_need, int min_qd) {
     if (spans.empty()) return true;
     static const int cfg_qd = [] {
         const char* v = std::getenv("STRATA_DSV41_EG_QD");
         return v ? std::clamp(std::atoi(v), 1, 128) : 48;
     }();
+    // (min_qd: the reads a decode window keeps in flight while the drive guard holds the rest down - eg_decode_rows)
     auto target_qd = [&]() -> int {
         const bool urgent = eg_need.load(std::memory_order_relaxed) > 0;
-        if (gd && gd->engaged()) return urgent ? std::min(cfg_qd, 8) : 1;
+        if (gd && gd->engaged()) return std::min(cfg_qd, std::max(min_qd, urgent ? 8 : 1));
         return cfg_qd;
     };
 #if defined(STRATA_HAS_IO_URING)
@@ -2073,10 +2187,11 @@ static bool eg_read_spans_fast(Engine::Impl::EgFastState& st, int gfd, const std
             if (to_sub > 0) __atomic_store_n(ring.sq_tail, stail, __ATOMIC_RELEASE);
             const int total_out = inflight + (int) to_sub;
             uint32_t min_c = 0;
-            if (bad || next_sp >= spans.size() || total_out >= qd || free_slots.empty()) {
-                const int batch = std::max(1, qd / 4);
-                min_c = (uint32_t) std::min(total_out, (bad || next_sp >= spans.size()) ? total_out : batch);
-                if (min_c == 0 && total_out > 0) min_c = 1;
+            if (bad || next_sp >= spans.size()) {
+                min_c = (uint32_t) total_out;
+            } else if (total_out >= qd || free_slots.empty()) {
+                // Keep NVMe queue continuously saturated (min_c = 1 refills SQ immediately on first completion).
+                min_c = 1u;
             }
             uint32_t rem_sub = to_sub;
             for (;;) {
@@ -2138,8 +2253,19 @@ static bool eg_read_spans_fast(Engine::Impl::EgFastState& st, int gfd, const std
         }
         if (!bad) {
             if (e.cache.on()) {
-                for (const EgMiss& ms : misses)
-                    if (fill_flags[(size_t) ms.k]) e.cache.put(Engine::Impl::Engram::ckey(ms.j, ms.row), ub + (size_t) ms.k * rb);
+                if (misses.size() >= 1024) {
+                    const int nt = (int) std::min<size_t>(16, misses.size() / 256);
+                    st.parallel_for(nt, [&](int w, int nw) {
+                        for (size_t i = (size_t) w; i < misses.size(); i += (size_t) nw) {
+                            const EgMiss& ms = misses[i];
+                            if (fill_flags[(size_t) ms.k])
+                                e.cache.put(Engine::Impl::Engram::ckey(ms.j, ms.row), ub + (size_t) ms.k * rb);
+                        }
+                    });
+                } else {
+                    for (const EgMiss& ms : misses)
+                        if (fill_flags[(size_t) ms.k]) e.cache.put(Engine::Impl::Engram::ckey(ms.j, ms.row), ub + (size_t) ms.k * rb);
+                }
             }
             return true;
         }
@@ -2238,11 +2364,13 @@ bool Engine::Impl::eg_rows_window(const std::vector<EgChunkReq>& reqs, int j0, i
     }
     const int64_t T_tot = c_off.back();
     std::vector<int64_t> rows((size_t) T_tot * (size_t) nj * (size_t) C);
-    for (size_t ci = 0; ci < reqs.size(); ++ci) {
-        const EgChunkReq& q = reqs[ci];
-        const int64_t base_t = c_off[ci];
-        for (int t = 0; t < q.T; ++t) {
-            const int64_t p = q.pos0 + t;
+    std::atomic<bool> hash_oor{false};
+    auto hash_range = [&](int64_t t0, int64_t t1) {
+        size_t ci = 0;
+        while (ci + 1 < reqs.size() && c_off[ci + 1] <= t0) ++ci;
+        for (int64_t t_abs = t0; t_abs < t1; ++t_abs) {
+            while (ci + 1 < reqs.size() && c_off[ci + 1] <= t_abs) ++ci;
+            const int64_t p = reqs[ci].pos0 + (t_abs - c_off[ci]);
             int64_t slot[16];
             bool blocked = false;
             for (int sh = 0; sh < M; ++sh) {
@@ -2262,13 +2390,26 @@ bool Engine::Impl::eg_rows_window(const std::vector<EgChunkReq>& reqs, int j0, i
                         int64_t r = rolling % pr;
                         if (r < 0) r += pr;
                         const int64_t row = hp.eg_offsets[(size_t) j * C + c] + r;
-                        if (row < 0 || row >= hp.eg_rows[(size_t) j]) return fail(err, "engram row out of range");
-                        rows[((size_t) (base_t + t) * (size_t) nj + (size_t) jj) * (size_t) C + (size_t) c] = row;
+                        if (row < 0 || row >= hp.eg_rows[(size_t) j]) {
+                            hash_oor.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                        rows[((size_t) t_abs * (size_t) nj + (size_t) jj) * (size_t) C + (size_t) c] = row;
                     }
                 }
             }
         }
+    };
+    if (T_tot < 256) {
+        hash_range(0, T_tot);
+    } else {
+        const int nt = (int) std::min<int64_t>(16, T_tot / 64);
+        e.fast->parallel_for(nt, [&](int w, int nw) {
+            const int64_t a = T_tot * w / nw, b = T_tot * (w + 1) / nw;
+            hash_range(a, b);
+        });
     }
+    if (hash_oor.load(std::memory_order_relaxed)) return fail(err, "engram row out of range");
 
     // 2. Deduplicate distinct rows across ALL chunks of the window per layer j in [j0, j1), recording direct unique index row_u
     std::vector<std::vector<int64_t>> uq((size_t) nj);
@@ -2313,27 +2454,61 @@ bool Engine::Impl::eg_rows_window(const std::vector<EgChunkReq>& reqs, int j0, i
     for (int jj = 0; jj < nj; ++jj)
         std::memcpy(fill_flags.data() + ustart[(size_t) jj], ufill[(size_t) jj].data(), ufill[(size_t) jj].size());
 
-    // 3. Check row cache first, collect sorted uncached misses, coalesce overlapping/adjacent 4 KiB pages
+    // 3. Check row cache first (parallelized across striped locks for prompt windows), collect sorted misses
     std::vector<EgMiss> misses;
     misses.reserve((size_t) nu);
     uint64_t cached_cnt = 0;
-    for (int jj = 0; jj < nj; ++jj) {
-        const int j = j0 + jj;
-        const auto& u = uq[(size_t) jj];
-        const int64_t k0 = ustart[(size_t) jj];
-        const uint64_t goff = e.goff[(size_t) j];
-        for (size_t i = 0; i < u.size(); ++i) {
-            const int64_t k = k0 + (int64_t) i;
-            const int64_t row = u[i];
-            if (e.cache.on() && e.cache.get(Engram::ckey(j, row), ub.data() + (size_t) k * rb)) {
-                ++cached_cnt;
-                continue;
+    if (e.cache.on() && nu >= 1024) {
+        const int nt = (int) std::min<int64_t>(16, nu / 256);
+        std::vector<std::vector<EgMiss>> loc_m((size_t) nt);
+        std::vector<uint64_t> loc_c((size_t) nt, 0);
+        e.fast->parallel_for(nt, [&](int w, int nw) {
+            auto& lm = loc_m[(size_t) w];
+            uint64_t lc = 0;
+            for (int jj = 0; jj < nj; ++jj) {
+                const int j = j0 + jj;
+                const auto& u = uq[(size_t) jj];
+                const int64_t k0 = ustart[(size_t) jj];
+                const uint64_t goff = e.goff[(size_t) j];
+                const size_t n_u = u.size();
+                const size_t i0 = n_u * (size_t) w / (size_t) nw, i1 = n_u * (size_t) (w + 1) / (size_t) nw;
+                for (size_t i = i0; i < i1; ++i) {
+                    const int64_t k = k0 + (int64_t) i;
+                    const int64_t row = u[i];
+                    if (e.cache.get(Engram::ckey(j, row), ub.data() + (size_t) k * rb)) {
+                        ++lc;
+                        continue;
+                    }
+                    lm.push_back({goff + (uint64_t) row * rb, k, row, j});
+                }
             }
-            misses.push_back({goff + (uint64_t) row * rb, k, row, j});
+            loc_c[(size_t) w] = lc;
+        });
+        for (int w = 0; w < nt; ++w) {
+            cached_cnt += loc_c[(size_t) w];
+            misses.insert(misses.end(), loc_m[(size_t) w].begin(), loc_m[(size_t) w].end());
         }
+        if (nj > 1 || nt > 1)
+            std::sort(misses.begin(), misses.end(), [](const EgMiss& a, const EgMiss& b) { return a.at < b.at; });
+    } else {
+        for (int jj = 0; jj < nj; ++jj) {
+            const int j = j0 + jj;
+            const auto& u = uq[(size_t) jj];
+            const int64_t k0 = ustart[(size_t) jj];
+            const uint64_t goff = e.goff[(size_t) j];
+            for (size_t i = 0; i < u.size(); ++i) {
+                const int64_t k = k0 + (int64_t) i;
+                const int64_t row = u[i];
+                if (e.cache.on() && e.cache.get(Engram::ckey(j, row), ub.data() + (size_t) k * rb)) {
+                    ++cached_cnt;
+                    continue;
+                }
+                misses.push_back({goff + (uint64_t) row * rb, k, row, j});
+            }
+        }
+        if (nj > 1)
+            std::sort(misses.begin(), misses.end(), [](const EgMiss& a, const EgMiss& b) { return a.at < b.at; });
     }
-    if (nj > 1)
-        std::sort(misses.begin(), misses.end(), [](const EgMiss& a, const EgMiss& b) { return a.at < b.at; });
     std::vector<EgSpan> spans;
     spans.reserve(misses.size());
     for (size_t mi = 0; mi < misses.size();) {
@@ -2360,8 +2535,10 @@ bool Engine::Impl::eg_rows_window(const std::vector<EgChunkReq>& reqs, int j0, i
         const char* ge = std::getenv("STRATA_DSV41_EG_GUARD");
         return ge && ge[0] == '1';
     }();
-    const dsv41::DriveGuard* gd = eg_guard ? dsv41::DriveGuard::get() : nullptr;
-    if (!spans.empty() && !eg_read_spans_fast(*e.fast, e.gfd, spans, misses, ub.data(), rb, fill_flags, e, gd, eg_need)) return false;
+    // (short reads ask the guard, where one runs, without EG_GUARD too: the mapped path they had before this one did)
+    const dsv41::DriveGuard* gd = eg_guard || T_tot < kEgDirectMin ? dsv41::DriveGuard::get() : nullptr;
+    const int min_qd = T_tot <= 8 ? eg_decode_rows() : 0;
+    if (!spans.empty() && !eg_read_spans_fast(*e.fast, e.gfd, spans, misses, ub.data(), rb, fill_flags, e, gd, eg_need, min_qd)) return false;
 
     // 4. Scatter codes + scales into each chunk's destination buffer via direct O(1) index (inline for small decode windows)
     constexpr int kEgScatterThreads = 16;
@@ -2421,7 +2598,11 @@ bool Engine::Impl::eg_rows_window(const std::vector<EgChunkReq>& reqs, int j0, i
 }
 
 bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, std::string& err, int j0, int j1) {
-    if (eg_fast_on() && T >= kEgDirectMin) {
+    static const bool eg_decode_direct = [] {
+        const char* v = std::getenv("STRATA_DSV41_EG_DECODE_DIRECT");
+        return !(v && v[0] == '0');
+    }();
+    if (eg_fast_on() && (T >= kEgDirectMin || eg_decode_direct)) {
         std::vector<EgChunkReq> one = {{pos0, T, buf, cap, r0}};
         std::string ferr;
         if (eg_rows_window(one, j0, j1, ferr)) return true;
@@ -2442,8 +2623,12 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
         ~Busy() { n.fetch_sub(1, std::memory_order_acq_rel); }
     } busy{eg_busy};
     const Engram& e = *eg;
+    if (j1 < 0 || j1 > e.L) j1 = e.L;
+    j0 = std::clamp(j0, 0, j1);
+    const int nj = j1 - j0;
+    if (nj <= 0) return true;
     const int M = (int) hp.eg_ngram, H = (int) hp.eg_heads, C = e.cols, D = e.dim, SB = e.dim / 32;
-    // 1. the row numbers of every (position, layer, column)
+    // 1. the row numbers of every (position, layer in [j0, j1), column)
     std::vector<int64_t> rows((size_t) T * e.L * C);
     if (pos0 < 0 || pos0 + T > (int64_t) e.ids.size())   // the positions eg_note recorded (n_ctx of them)
         return fail(err, "engram rows for positions " + std::to_string(pos0) + ".." + std::to_string(pos0 + T - 1) + " past the context");
@@ -2456,7 +2641,7 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
             blocked = blocked || p < sh || src == Engram::kDead;
             slot[sh] = blocked ? hp.eg_pad : src;
         }
-        for (int j = 0; j < e.L; ++j) {
+        for (int j = j0; j < j1; ++j) {
             const int64_t* mul = &hp.eg_mul[(size_t) j * M];
             int64_t rolling = slot[0] * mul[0];
             for (int g = 1; g < M; ++g) {
@@ -2610,13 +2795,14 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
     //     ticket for its rows and one for their scales, each row landing where the mapped copy puts it (a layer's T x C rows,
     //     then their scales, are consecutive in the buffer).  STRATA_DSV41_EG_VERIFY=1 compares every row with the mapped
     //     tables.  A failed read: the mapped copy below writes every row again
+    // (this and the two paths after it: the layers [j0, j1) alone, as above - step 1 computed no other layer's rows)
     if (T >= kEgDirectMin && !e.rd_w.empty()) {
         std::vector<std::vector<uint32_t>> rr((size_t) e.L, std::vector<uint32_t>((size_t) T * C));
         for (int t = 0; t < T; ++t)
-            for (int j = 0; j < e.L; ++j)
+            for (int j = j0; j < j1; ++j)
                 for (int c = 0; c < C; ++c) rr[(size_t) j][(size_t) t * C + c] = (uint32_t) rows[((size_t) t * e.L + j) * C + c];
         std::vector<strata::ngram::PleReader::Ticket> tw((size_t) e.L), ts((size_t) e.L);
-        for (int j = 0; j < e.L; ++j) {
+        for (int j = j0; j < j1; ++j) {
             uint8_t* base = buf + (size_t) j * cap * e.row_bytes();
             tw[(size_t) j] = e.rd_w[(size_t) j]->issue(rr[(size_t) j].data(), rr[(size_t) j].size(), base + (size_t) r0 * C * D);
             ts[(size_t) j] = e.rd_s[(size_t) j]->issue(rr[(size_t) j].data(), rr[(size_t) j].size(),
@@ -2624,7 +2810,7 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
         }
         bool ok = true;
         std::string re;
-        for (int j = 0; j < e.L; ++j) {   // every ticket collected, whatever failed: the buffer is the caller's after this
+        for (int j = j0; j < j1; ++j) {   // every ticket collected, whatever failed: the buffer is the caller's after this
             ok = e.rd_w[(size_t) j]->collect(tw[(size_t) j], re) && ok;
             ok = e.rd_s[(size_t) j]->collect(ts[(size_t) j], re) && ok;
         }
@@ -2636,7 +2822,7 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
             if (verify) {
                 size_t bad = 0;
                 for (int t = 0; t < T; ++t)
-                    for (int j = 0; j < e.L; ++j) {
+                    for (int j = j0; j < j1; ++j) {
                         const uint8_t* base = buf + (size_t) j * cap * e.row_bytes();
                         for (int c = 0; c < C; ++c) {
                             const int64_t row = rows[((size_t) t * e.L + j) * C + c];
@@ -2647,7 +2833,7 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
                     }
                 fprintf(stderr, "strata-x: engram reader check (STRATA_DSV41_EG_VERIFY): positions %lld..%lld, %zu of %lld rows "
                                 "unlike the mapped tables\n",
-                        (long long) pos0, (long long) (pos0 + T - 1), bad, (long long) T * e.L * C);
+                        (long long) pos0, (long long) (pos0 + T - 1), bad, (long long) T * nj * C);
             }
             return true;
         }
@@ -2672,6 +2858,10 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
         std::vector<int64_t> ustart((size_t) e.L + 1, 0);
         for (int j = 0; j < e.L; ++j) {
             auto& u = uq[(size_t) j];
+            if (j < j0 || j >= j1) {
+                ustart[(size_t) j + 1] = ustart[(size_t) j];
+                continue;
+            }
             u.resize((size_t) T * C);
             for (int t = 0; t < T; ++t)
                 for (int c = 0; c < C; ++c) u[(size_t) t * C + c] = rows[((size_t) t * e.L + j) * C + c];
@@ -2717,6 +2907,7 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
                 th.emplace_back([&, w] {
                     for (int64_t q = w; q < nrow; q += nt) {
                         const int t = (int) (q / e.L), j = (int) (q % e.L);
+                        if (j < j0 || j >= j1) continue;
                         const auto& u = uq[(size_t) j];
                         uint8_t* base = buf + (size_t) j * cap * e.row_bytes();
                         for (int c = 0; c < C; ++c) {
@@ -2729,7 +2920,7 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
                     }
                 });
             for (auto& x : th) x.join();
-            eg_rows_asked += (uint64_t) T * e.L * C;
+            eg_rows_asked += (uint64_t) T * nj * C;
             eg_rows_read += (uint64_t) nu;
             return true;
         }
@@ -2738,7 +2929,7 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
         direct = false;   // (the mapped copy below writes every row again)
     }
     if (direct) {
-        const int64_t per = (int64_t) e.L * C * 2;   // reads a position takes: each layer's C rows and their C scales
+        const int64_t per = (int64_t) nj * C * 2;   // reads a position takes: each layer's C rows and their C scales
         const int64_t total = (int64_t) T * per;
         std::atomic<bool> bad{false};
         std::vector<std::thread> th;
@@ -2753,7 +2944,7 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
                 for (int64_t k = w; k < total && !bad.load(std::memory_order_relaxed); k += nt) {
                     const int t = (int) (k / per);
                     const int64_t rem = k % per;
-                    const int j = (int) (rem / (C * 2)), c = (int) ((rem / 2) % C);
+                    const int j = j0 + (int) (rem / (C * 2)), c = (int) ((rem / 2) % C);
                     const bool scale = (rem & 1) != 0;
                     const int64_t row = rows[((size_t) t * e.L + j) * C + c];
                     const size_t len = scale ? (size_t) SB : (size_t) D;
@@ -2835,45 +3026,39 @@ bool Engine::Impl::eg_rows(int64_t pos0, int T, uint8_t* buf, int cap, int r0, s
         const char* v = std::getenv("STRATA_DSV41_EG_WINDOW");
         return v ? std::max(0, std::atoi(v)) : 0;
     }();
-    static const int eg_decode_rows = [] {
-        const char* v = std::getenv("STRATA_DSV41_EG_DECODE_ROWS");
-        return v ? std::max(0, std::atoi(v)) : 32;
-    }();
     if (const dsv41::DriveGuard* gd = dsv41::DriveGuard::get(); eg_window > 0 || gd) {
-        // rows[] runs in the copies' order (position t, engram layer j, column c): row q is rows[q], of layer (q / C) % L
-        const int64_t nrow = (int64_t) T * e.L * C;
+        // Honor [j0, j1) strictly so Phase 1 (layer 1) and Phase 2 (layer 14) touch disjoint slices without racing GPU 0.
+        const int64_t nrow = (int64_t) T * nj * C;
         int64_t asked = 0;   // rows asked for so far
         for (int64_t q = 0; q < nrow; ++q) {
             int64_t W = eg_window > 0 ? eg_window : INT64_MAX;
             if (gd) W = std::min<int64_t>(W, gd->eg_rows());
             // moex (DSV41_PLAN §75, DSV41_BACKLOG #147): a decode window's rows (T <= 8: 48 rows a token) below the guard's
-            // level 3 - 32 pages in flight, not its 1 / 4 / 16.  The guard's limit was set for a prompt chunk's 100K+ rows; a
-            // token's 48 at the floor were 48 faults one after the other (§71: ~3 ms each in an episode - 144 ms of a 41 ms
-            // token; §64: an episode serves 4 KB reads ~5.4K a second at 32 in flight, ~1K one at a time).  The same rows in
-            // the same order: the same bytes.  STRATA_DSV41_EG_DECODE_ROWS=N: another count (0: the guard's own)
-            if (T <= 8 && W < eg_decode_rows) W = eg_decode_rows;
-            // moex (DSV41_PLAN §64): a stage blocked on these rows with the record reads held (eg_urgent) - the drive is the
-            // fetch's alone: 32 pages in flight (a slow-mode episode's 4 KB reads ~5.4K a second so, ~1K one at a time)
+            // level 3 - 32 pages in flight, not its 1 / 4 / 16.
+            if (T <= 8 && W < eg_decode_rows()) W = eg_decode_rows();
             if (W < 32 && eg_urgent && eg_need.load(std::memory_order_relaxed) > 0) W = std::min<int64_t>(eg_window > 0 ? eg_window : INT64_MAX, 32);
             if (W > 1) {
-                for (const int64_t lim = std::min<int64_t>(nrow, q + W); asked < lim; ++asked)
-                    ask((int) ((asked / C) % e.L), rows[(size_t) asked]);
+                for (const int64_t lim = std::min<int64_t>(nrow, q + W); asked < lim; ++asked) {
+                    const int aj = j0 + (int) ((asked / C) % nj), ac = (int) (asked % C);
+                    const int64_t at = asked / ((int64_t) nj * C);
+                    ask(aj, rows[((size_t) at * e.L + aj) * C + ac]);
+                }
             } else {
                 asked = std::max(asked, q + 1);   // the copy below faults its two pages, one at a time
             }
-            const int j = (int) ((q / C) % e.L), c = (int) (q % C);
-            const int64_t t = q / ((int64_t) e.L * C), row = rows[(size_t) q];
+            const int j = j0 + (int) ((q / C) % nj), c = (int) (q % C);
+            const int64_t t = q / ((int64_t) nj * C), row = rows[((size_t) t * e.L + j) * C + c];
             uint8_t* base = buf + (size_t) j * cap * e.row_bytes();
             put(j, row, base + ((size_t) (r0 + t) * C + c) * D, base + (size_t) cap * C * D + ((size_t) (r0 + t) * C + c) * SB);
         }
         return true;
     }
     for (int t = 0; t < T; ++t)
-        for (int j = 0; j < e.L; ++j)
+        for (int j = j0; j < j1; ++j)
             for (int c = 0; c < C; ++c) ask(j, rows[((size_t) t * e.L + j) * C + c]);
-    // 3. the copies (per engram layer j: the weights of cap x cols rows, then their scales)
+    // 3. the copies (per engram layer j in [j0, j1): the weights of cap x cols rows, then their scales)
     for (int t = 0; t < T; ++t)
-        for (int j = 0; j < e.L; ++j) {
+        for (int j = j0; j < j1; ++j) {
             uint8_t* wdst = buf + (size_t) j * cap * e.row_bytes() + (size_t) (r0 + t) * C * D;
             uint8_t* sdst = buf + (size_t) j * cap * e.row_bytes() + (size_t) cap * C * D + (size_t) (r0 + t) * C * SB;
             for (int c = 0; c < C; ++c) put(j, rows[((size_t) t * e.L + j) * C + c], wdst + (size_t) c * D, sdst + (size_t) c * SB);
@@ -2899,7 +3084,7 @@ void Engine::Impl::eg_help_arm(Stage& g) {
     }
 }
 
-void Engine::Impl::eg_help_post(int64_t pos0, int T, uint8_t* buf, int cap, int r0) {
+void Engine::Impl::eg_help_post(int64_t pos0, int T, uint8_t* buf, int cap, int r0, bool phase1_only) {
     EgHelper& h = *eg_help;
     {
         std::lock_guard<std::mutex> lk(h.mu);
@@ -2908,6 +3093,7 @@ void Engine::Impl::eg_help_post(int64_t pos0, int T, uint8_t* buf, int cap, int 
         h.buf = buf;
         h.cap = cap;
         h.r0 = r0;
+        h.phase1_only = phase1_only;
         ++h.seq;
     }
     h.cv.notify_one();
@@ -3079,10 +3265,13 @@ void Stage::dump_selection(int il, int ratio, const uint16_t* lcache, int srows,
 /// moex (DSV41_PLAN §23): with the route bias (STRATA_DSV41_ROUTE_BIAS) its penalty too, as the decode's routing has it -
 /// without it the guess was the release's routing, whose SSD experts the biased routing mostly passes over
 void Stage::ahead_compute(int il, int T) {
-    const int t = il + m.ahead_d;   // (§27: the layer d ahead)
+    const int t = (int) m.ahead_target(il);   // (§27: the target MoE layer ahead; Mistral 5 hops GDP + no-FFN blocks)
     const Layer& nl = L[(size_t) t];
     const int n = (int) hp.n_embd, E = (int) hp.E_of(t), k = (int) hp.k_of(t);
-    rms_norm(cur, nl.ffn_norm.f(), apred_x, T, n, rms_eps(), s);
+    if (hp.arch == Arch::mistral5 && nl.m5_sc_norm && nl.m5_sc_wr_read)
+        m5_wide_read_rms(R, nl.m5_sc_wr_read.f(), nl.m5_sc_norm.f(), apred_x, T, n, (int) hp.hc, hp.rms_eps, s);
+    else
+        rms_norm(cur, nl.ffn_norm.f(), apred_x, T, n, rms_eps(), s);
     gemv_dt(nl.gate_inp, apred_x, apred_logits, n, E, T);
     if (hp.arch == Arch::bailingmoe3) {
         bailingmoe3_route_w(apred_logits, nl.probs_b ? nl.probs_b.f() : nullptr, E, k,
@@ -3102,7 +3291,7 @@ void Stage::ahead_compute(int il, int T) {
 
 void Stage::ahead_predict(int il, int T) {
     ahead_compute(il, T);
-    store_mapped(reinterpret_cast<const float*>(apred_ids), reinterpret_cast<float*>(dd_pred), (size_t) T * hp.k_of(il + m.ahead_d), s);
+    store_mapped(reinterpret_cast<const float*>(apred_ids), reinterpret_cast<float*>(dd_pred), (size_t) T * hp.k_of(m.ahead_target(il)), s);
 }
 
 namespace {
@@ -3165,6 +3354,58 @@ int dsv41_self_check(std::atomic<int>& done, std::atomic<bool>& off, int64_t n_v
 ///   out = wo_b . concat_g(wo_a[g] . FP8(de-RoPE(attention))[heads 8g .. 8g + 7])
 /// The top-k list and the candidates are kept per row of the active scratch (r0: this batch's first row), so the prompt path's
 /// sub-batches of a later layer read their own rows' lists.
+void Stage::dsv41_kv_only(int il, int64_t pos0, int T, const float* in) {
+    const Layer& l = L[(size_t) il];
+    const int n = (int) hp.n_embd, D = (int) hp.hd_k, nr = (int) hp.n_rot, ID = (int) hp.idx_dim;
+    const int ratio = hp.cratio[(size_t) il];
+    const float eps = rms_eps();
+    const Dsv4Rope rp = ratio == 0 ? dsv4_rope_p0(hp.rope_base) : m.rope_pc;
+    const int roff = D - nr;
+    if (pj_needs_q(l.wkv)) quant(in, xq, n, T);
+    bool kv_fused = false;
+    if (ratio > 0 && hp.kv_owner(il) && T <= kTmax && !m.rec) {
+        if (ratio == 2)
+            kv_fused = pj_multi(T, in, {{&l.wkv, dkv}, {&l.c_kv, dakv}, {&l.c_gate, dgs}});
+        else
+            kv_fused = pj_multi(T, in, {{&l.wkv, dkv}, {&l.c_kv, dakv}});
+    }
+    const bool tcx_kv = ratio > 0 && hp.kv_owner(il) && T > kTmax;
+    TcXScope tcx_guard(*this, in, n, T, tcx_kv);
+    if (!kv_fused) pj(l.wkv, in, xq, dkv, T);
+    if (m.rec || !dsv4_norm_rope(dkv, l.kv_a_norm.f(), T, 1, D, eps, roff, rp, pos0, s, gpos, l.raw, (int) l.raw_rows, true)) {
+        rms_norm(dkv, l.kv_a_norm.f(), dkv, T, D, eps, s);
+        dsv4_rope(dkv, dkv, T, 1, D, roff, rp, false, pos0, s, gpos);
+        dsv41_fq_fp8(dkv, T, D, s);
+        dsv4_raw_store(dkv, l.raw, (int) l.raw_rows, pos0, T, s, gpos);
+    }
+    if (ratio > 0 && hp.kv_owner(il)) {
+        const int S = ratio == 2 ? m.dsv4_ring(2) : 0;
+        if (!kv_fused) {
+            gemv_dt(l.c_kv, in, dakv, n, D, T);
+            if (ratio == 2) gemv_dt(l.c_gate, in, dgs, n, D, T);
+        }
+        tcx_guard.reset();
+        dsv41_compress(ratio, dakv, ratio == 2 ? dgs : nullptr, l.c_ring_kv, l.c_ring_sc, S, l.c_norm.f(), eps, dlat, pos0, T, s, gpos);
+        if (ratio == 2) dsv41_compress_persist(dakv, dgs, l.c_ring_kv, l.c_ring_sc, S, pos0, T, s, gpos);
+        gemv_dt(l.idx_k, dlat, dik, D, ID, T);
+        rms_norm(dik, l.idx_k_norm.f(), dik, T, ID, eps, s);
+        dsv4_rope_shift(dik, dik, T, 1, ID, ID - nr, m.rope_pc, false, pos0, 1 - ratio, s, gpos);
+        if (kv_pack())
+            dsv41_fq_fp4_pack(dik, T, ID, 32, false, reinterpret_cast<uint8_t*>(l.lcache), (int) l.c_rows, ratio, pos0, s, gpos);
+        else {
+            dsv41_fq_fp4(dik, T, ID, 32, false, s);
+            dsv41_store_rows(ratio, dik, l.lcache, ID, (int) l.c_rows, pos0, T, s, gpos);
+        }
+        dsv4_rope_shift(dlat, dlat, T, 1, D, roff, m.rope_pc, false, pos0, 1 - ratio, s, gpos);
+        if (kv_pack())
+            dsv41_fq_fp4_pack(dlat, T, D, 16, true, reinterpret_cast<uint8_t*>(l.ccache), (int) l.c_rows, ratio, pos0, s, gpos);
+        else {
+            dsv41_fq_fp4(dlat, T, D, 16, true, s);
+            dsv41_store_rows(ratio, dlat, l.ccache, D, (int) l.c_rows, pos0, T, s, gpos);
+        }
+    }
+}
+
 void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
     const Layer& l = L[(size_t) il];
     const int n = (int) hp.n_embd, H = (int) hp.n_head, D = (int) hp.hd_k, Lq = (int) hp.q_lora, nr = (int) hp.n_rot;
@@ -3205,7 +3446,17 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
         probe("q", il, dq, D, H);
     }
     // the shared K = V row into the raw ring (fused 4->1 bit-exact norm + rope + fq_fp8 + raw_store when !m.rec)
-    pj(l.wkv, in, xq, dkv, T);
+    // On KV-owner layers during decode windows, fuse {wkv, c_kv, (c_gate)} into one multi-projection launch (same input `in`).
+    bool kv_fused = false;
+    if (ratio > 0 && hp.kv_owner(il) && T <= kTmax && !m.rec) {
+        if (ratio == 2)
+            kv_fused = pj_multi(T, in, {{&l.wkv, dkv}, {&l.c_kv, dakv}, {&l.c_gate, dgs}});
+        else
+            kv_fused = pj_multi(T, in, {{&l.wkv, dkv}, {&l.c_kv, dakv}});
+    }
+    const bool tcx_kv = ratio > 0 && hp.kv_owner(il) && T > kTmax;
+    TcXScope tcx_guard(*this, in, n, T, tcx_kv);
+    if (!kv_fused) pj(l.wkv, in, xq, dkv, T);
     if (m.rec || !dsv4_norm_rope(dkv, l.kv_a_norm.f(), T, 1, D, eps, roff, rp, pos0, s, gpos, l.raw, (int) l.raw_rows, true)) {
         rms_norm(dkv, l.kv_a_norm.f(), dkv, T, D, eps, s);
         dsv4_rope(dkv, dkv, T, 1, D, roff, rp, false, pos0, s, gpos);
@@ -3239,8 +3490,11 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
     }};
     if (ratio > 0 && hp.kv_owner(il)) {
         const int S = ratio == 2 ? m.dsv4_ring(2) : 0;
-        gemv_dt(l.c_kv, in, dakv, n, D, T);
-        if (ratio == 2) gemv_dt(l.c_gate, in, dgs, n, D, T);
+        if (!kv_fused) {
+            gemv_dt(l.c_kv, in, dakv, n, D, T);
+            if (ratio == 2) gemv_dt(l.c_gate, in, dgs, n, D, T);
+        }
+        tcx_guard.reset();
         probe("cmp_kv", il, dakv, D);
         dsv41_compress(ratio, dakv, ratio == 2 ? dgs : nullptr, l.c_ring_kv, l.c_ring_sc, S, l.c_norm.f(), eps, dlat, pos0, T, s, gpos);
         if (ratio == 2) dsv41_compress_persist(dakv, dgs, l.c_ring_kv, l.c_ring_sc, S, pos0, T, s, gpos);
@@ -3334,15 +3588,26 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
             // every visible row): the same rows in the same order.  A recorder's run keeps the mask: dump_selection records the
             // scores, and the other rows of the buffer hold earlier layers' values
             const bool listed = scored && dsv41_sel_list() && !m.rec && !g_sel_list_off.load(std::memory_order_relaxed);
-            if (!scored && !dsv4_lid_scores_mma(biq, src->lcache, bw, dscore, srows, bp, bt, s, gpos, ratio, kv_pack(), nullptr,
-                                                nullptr, 0, 0, lid_heads, q_stride)) {
-                if (direct32)   // (the SIMT scorer reads the padded 64-head rows, which direct32 did not fill)
-                    throw std::runtime_error("dsv41: the indexer's rows at stride 32 need the tensor-core scorer (STRATA_DSV41_IDX32)");
-                dsv4_lid_scores(biq, src->lcache, bw, dscore, srows, bp, bt, s, gpos, ratio, kv_pack());
+            uint32_t* fuse_ckeys = (il == hp.cand_src && !cand_only && !g_cand_keys_off.load(std::memory_order_relaxed) &&
+                                    dckeys != nullptr && hp.cand_bsize == 8)
+                                       ? dckeys
+                                       : nullptr;
+            const int fuse_cstride = fuse_ckeys ? dsv41_cand_key_stride(srows, hp.cand_bsize) : 0;
+            bool fused_ckeys_done = false;
+            if (!scored) {
+                if (dsv4_lid_scores_mma(biq, src->lcache, bw, dscore, srows, bp, bt, s, gpos, ratio, kv_pack(), nullptr,
+                                        nullptr, 0, 0, lid_heads, q_stride, fuse_ckeys, fuse_cstride, hp.cand_bsize)) {
+                    fused_ckeys_done = (fuse_ckeys != nullptr);
+                } else {
+                    if (direct32)   // (the SIMT scorer reads the padded 64-head rows, which direct32 did not fill)
+                        throw std::runtime_error("dsv41: the indexer's rows at stride 32 need the tensor-core scorer (STRATA_DSV41_IDX32)");
+                    dsv4_lid_scores(biq, src->lcache, bw, dscore, srows, bp, bt, s, gpos, ratio, kv_pack());
+                }
             }
             if (il == hp.cand_src) {   // (dckeys: the blocks' keys once, then the selection - the same bits; none: the one kernel)
                 uint32_t* keys = g_cand_keys_off.load(std::memory_order_relaxed) ? nullptr : dckeys;
-                dsv41_candidates(dscore, srows, ratio, hp.cand_blocks, hp.cand_bsize, bcand, cbytes, bp, bt, s, gpos, keys);
+                dsv41_candidates(dscore, srows, ratio, hp.cand_blocks, hp.cand_bsize, bcand, cbytes, bp, bt, s, gpos, keys,
+                                 fused_ckeys_done);
                 // (the selections past the fast path, outside a captured graph, against the one kernel's rows: dsv41_self_check)
                 static std::atomic<int> cand_checks{0};
                 const int64_t n_vis = std::min<int64_t>((bp + bt) / ratio, srows);
@@ -3387,7 +3652,8 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
                                     "every row's, row for row (STRATA_DSV41_SEL_LIST, check %d of 4)\n",
                             (long long) il, bt, (long long) n_vis, ck);
             } else {
-                dsv4_lid_select(dscore, srows, (int) hp.idx_topk, sel + (size_t) b0 * hp.idx_topk, nullptr, bp, bt, s, gpos, ratio);
+                dsv4_lid_select(dscore, srows, (int) hp.idx_topk, sel + (size_t) b0 * hp.idx_topk, nullptr, bp, bt, s, gpos,
+                                ratio, 0, dsel_ws);
             }
         }
         probe_i32("idx_sel", il, sel, hp.idx_topk);
@@ -3430,6 +3696,7 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
         const char* e = std::getenv("STRATA_X_Q8_MMA");
         return e && e[0] == '1';
     }();
+    const float* wo_b_in = nullptr;
     if (l.wo_a.type == 8 && T <= kTmax && (heads_mmvq || (woa_batch && T == 1) || (woa_q8_mma && T >= 4 && (gw & 255) == 0))) {
         quant(wo_a_in, xq, G * T * gw, 1);
         const size_t head_w = (size_t) OL * kn::native_mmvq_weight_bytes(l.wo_a.type, gw, 1);
@@ -3444,11 +3711,23 @@ void Stage::dsv41(int il, int64_t pos0, int T, const float* in, float* out_r) {
                 kn::native_mmvq(l.wo_a.type, wg, xg, yg, gw, OL, T, s);
             }
     } else {
-        heads_mm(l.wo_a, wo_a_in, doa_hm, G, gw, OL, T);   // (G, T, OL)
+        const bool try_rm = !m.rec && T >= 2 && T <= kTmax && l.wo_a.type == kDtFP8 && G > 1;
+        if (try_rm) {
+            if (heads_mm(l.wo_a, wo_a_in, doa, G, gw, OL, T, nullptr, true)) {
+                wo_b_in = doa;
+            } else {
+                permute_abc(doa, doa_hm, G, T, OL, s);
+                wo_b_in = doa_hm;
+            }
+        } else {
+            heads_mm(l.wo_a, wo_a_in, doa_hm, G, gw, OL, T);   // (G, T, OL)
+        }
     }
-    probe("attn_wo_a", il, doa_hm, OL, T, G);
-    const float* wo_b_in = (T == 1 && !m.rec) ? doa_hm : doa;
-    if (wo_b_in == doa) permute_abc(doa_hm, doa, G, T, OL, s);   // (T, G * OL)
+    if (!wo_b_in) {
+        probe("attn_wo_a", il, doa_hm, OL, T, G);
+        wo_b_in = (T == 1 && !m.rec) ? doa_hm : doa;
+        if (wo_b_in == doa) permute_abc(doa_hm, doa, G, T, OL, s);   // (T, G * OL)
+    }
     if (pj_needs_q(l.wo_b)) quant(wo_b_in, xq, G * OL, T);
     pj(l.wo_b, wo_b_in, xq, out_r, T);
     probe("attn_out", il, out_r, n);

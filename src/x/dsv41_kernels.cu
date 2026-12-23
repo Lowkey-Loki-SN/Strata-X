@@ -678,15 +678,17 @@ void dsv41_store_rows(int ratio, const float* rows, uint16_t* cache, int width, 
 }
 
 void dsv41_candidates(const float* score, int max_rows, int ratio, int keep, int bsize, uint8_t* cand, int cand_bytes,
-                      int64_t pos0, int T, void* stream, const int64_t* pos_dev, uint32_t* keys) {
+                      int64_t pos0, int T, void* stream, const int64_t* pos_dev, uint32_t* keys, bool keys_ready) {
     if (ratio <= 0 || keep <= 0 || bsize <= 0) throw std::runtime_error("dsv41_candidates: positive ratio, keep, bsize");
     if (cand_bytes < dsv41_cand_bytes(max_rows, bsize)) throw std::runtime_error("dsv41_candidates: rows of candidate bits too short");
     if (T <= 0) return;
-    if (keys) {   // the blocks' keys once, then the selection over them: the same bits
+    if (keys) {   // the blocks' keys once (or fused into dsv4_lid_scores_mma), then the selection over them: the same bits
         const int stride = dsv41_cand_key_stride(max_rows, bsize);
-        const int gx = std::min(blocks_of(stride, kCandKeyThreads), 64);
-        cand_keys_kernel<<<dim3(gx, T), kCandKeyThreads, 0, st(stream)>>>(score, max_rows, ratio, keep, bsize, keys, stride, pos0, pos_dev);
-        check_launch("dsv41_candidates (keys)");
+        if (!keys_ready) {
+            const int gx = std::min(blocks_of(stride, kCandKeyThreads), 64);
+            cand_keys_kernel<<<dim3(gx, T), kCandKeyThreads, 0, st(stream)>>>(score, max_rows, ratio, keep, bsize, keys, stride, pos0, pos_dev);
+            check_launch("dsv41_candidates (keys)");
+        }
         cand_pick_kernel<<<T, kCandPickThreads, 0, st(stream)>>>(keys, stride, max_rows, ratio, keep, bsize, cand, cand_bytes, pos0,
                                                                 pos_dev);
         check_launch("dsv41_candidates (pick)");

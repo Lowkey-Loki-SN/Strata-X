@@ -201,12 +201,50 @@ struct Stream {
     bool lm_gate = false;
     bool lm_route_ahead = false;           ///< opt-in STRATA_SSD_LM_ROUTE_AHEAD=1: route each chunk right after its attention pass
     std::unique_ptr<std::atomic<uint8_t>[]> routed_inc;   ///< [layer * E + e]: atomic 0/1 updated incrementally per chunk
+    std::unique_ptr<std::atomic<uint32_t>[]> routed_cnt;  ///< [layer * E + e]: the tokens routed to it so far (m5_wave_prefetch_ssd,
+                                                          ///< ROUTE_AHEAD_COUNTS); read routed_rows first
+    std::unique_ptr<std::atomic<uint32_t>[]> routed_rows; ///< [layer]: ... and the rows routed so far, added after their counts
+    std::unique_ptr<std::atomic<uint8_t>[]> ring_ahead;   ///< [layer * E + e]: 1 LM_ROUTE_AHEAD copies it to the ring, 2 the windows'
+                                                          ///< CPU share computes it (0: neither yet; the first to mark it has it)
     std::atomic<int64_t> routed_partial_l{-1};            ///< layer currently receiving incremental per-chunk routing
     std::atomic<uint32_t> routed_chunks{0};               ///< incremented after each chunk publishes newly routed experts
     bool ram_ahead = false;      ///< opt-in STRATA_DSV41_RAM_AHEAD=N: pre-copy RAM-cached experts of the next layer into ring while waiting for routing (0 SSD reads)
     std::atomic<size_t> ram_pre_k{0};   ///< highest seq idx RAM_AHEAD has begun pre-copying (PROMPT_CPU_SHARE keeps < ram_pre_k on GPU)
     const int32_t* pre_ids = nullptr;
     const float* pre_wts = nullptr;
+    const int32_t* pre_h_ids = nullptr;   ///< Host-side routed ids already read back during routing pass (skip Pass-1 D2H sync)
+    const float* pre_cur = nullptr;       ///< Cached Pass-0 FFN mix_in cur output [T, n] (bit-exact skip of Pass-1 mix_in)
+    const float* pre_coef = nullptr;      ///< Cached Pass-0 FFN mix_in coef output [T, 24]
+    const float* pre_cpre_post = nullptr; ///< Cached Pass-0 FFN mix_in post-cpre [T, 24] (V4.1)
+    bool l20_kv_only = false;             ///< Opt-in STRATA_DSV41_L20_SKIP=1: run Layer 20 KV/compressor caches only
+    bool h_grp_pend = false;              ///< pinned h_grp H2D on Stage::s in flight (sync Stage::ev before overwriting h_grp)
+    /// Mistral 5 wave-partitioned layer-major stream: GPU thread appends only routed non-resident experts per wave
+    /// (each wave <= ring_n entries, guaranteeing zero wrap-around / deadlock even at 1M context on GPU 1).
+    bool wave_mode = false;
+    std::atomic<size_t> wave_pushed{0};
+    std::atomic<bool> wave_done{false};
+    std::atomic<int> wave_pre_l{-1};      ///< next MoE layer receiving incremental lookahead routing into routed_inc (-1: none,
+                                          ///< from the moment its waves are pushed)
+    size_t wave_end = 0;                  ///< current wave's exclusive end index in `seq`
+    int32_t wave_e0 = 0, wave_e1 = 0;     ///< current wave's expert ID range [wave_e0, wave_e1)
+    bool wave_have_hxl = false;           ///< wave > 0: hxl already restored from lm_hxl_h (skip hy4_moe_in)
+    bool wave_skip_shared = false;        ///< wave < W - 1: defer shared expert to final wave
+    bool wave_save_dm = false;            ///< wave < W - 1: D2H wave's dm rows to wave_dm_h + wave_dm_prev * nx and return
+    bool wave_merge_dm = false;           ///< wave == W - 1 (W >= 2): H2D previous waves' rows from wave_dm_h before combine
+    bool wave_gpu_accum = false;          ///< opt-in STRATA_M5_WAVE_GPU_ACCUM=1: accumulate weighted [T, nx] sums (10x smaller)
+    bool wave_first = false;              ///< wave == 0 when wave_gpu_accum is true
+    float* wave_dm_h = nullptr;           ///< current chunk's host staging slice for multi-wave dm merge
+    float* wave_acc_d = nullptr;          ///< current chunk's VRAM accum buffer [TM, nx] (when free VRAM allows)
+    float* wave_acc_h = nullptr;          ///< current chunk's host accum buffer [TM, nx] (fallback when VRAM tight)
+    int32_t wave_dm_prev = 0;             ///< rows already stored in wave_dm_h by earlier waves (updated on save)
+    int32_t wave_dm_saved = 0;            ///< rows written by this wave when wave_save_dm is true
+    struct WaveCpuItem {
+        int32_t e;
+        const uint8_t *g, *u, *d;
+    };
+    const std::vector<WaveCpuItem>* wave_cpu = nullptr;   ///< Mistral 5 wave LM: layer-scoped RAM-resident CPU-offloaded experts
+    const uint8_t* wave_cpu_is = nullptr;                 ///< [E]: 1 if expert e is offloaded to CPU for this layer
+    bool wave_first_chunk = false;                        ///< chunk 0 of a wave (streams ring; skip GPU-only EMA sample)
     /// moex (DSV41_PLAN §33): the ring's records from the call's earlier chunks (Stage::ring_have) - the issuer skips those
     /// entries and marks the ones it adds; the MoE waits for each of a group's copies (they landed at different times)
     std::vector<uint8_t>* have = nullptr;
@@ -235,27 +273,87 @@ size_t Engine::Impl::ring_blob(int di) const {
     return (b + 255) & ~(size_t) 255;
 }
 
+static bool m5_wave_batch_moe_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_M5_WAVE_BATCH_MOE");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
+/// Opt-in STRATA_M5_WAVE_GPU_ACCUM=1: a layer's waves add their weighted sums up on the GPU (Stage::prompt_window)
+static bool m5_wave_gpu_accum_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_M5_WAVE_GPU_ACCUM");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
+size_t Engine::Impl::wcache_bytes_want() const {
+    if (!ssd_policy::ssd_env_flag("WCACHE", true) || tc_planes_env() <= 0 || !(hp.v41 || hp.arch == Arch::mistral5))
+        return 0;
+    static const int env_mib = [] {
+        const char* e = ssd_policy::ssd_env("WCACHE_MIB");
+        return (e && *e) ? std::max(0, std::atoi(e)) : -1;
+    }();
+    if (env_mib >= 0) return (size_t) env_mib << 20;
+    // Mistral 5 Flash (the wide one): a layer's GDP projections and its MoE's dense ones are 544.5 MiB widened, so 576 MiB hold
+    // both where a chunk runs them one after the other; with WAVE_BATCH_MOE they run in passes of their own, and 384 MiB hold
+    // either
+    if (hp.arch == Arch::mistral5 && hp.n_embd > 4096)
+        return (m5_wave_batch_moe_on() ? 384ull : 576ull) << 20;
+    return 384ull << 20;
+}
+
+static int64_t moe_group_cap(const Engine::Impl& m, int rows) {
+    const Hparams& hp = m.hp;
+    const int64_t R = (int64_t) rows * hp.n_used;
+    // moex: for latent non-gated Mistral 5 (when not collecting imatrix), group-scope gu/hq/xq to max(4096, rows)
+    // rows and keep a dedicated latent dm [R, ex()]: the same sums in groups, in less of the loan.
+    if (hp.arch == Arch::mistral5 && hp.ex() < hp.n_ff_exp && !m.imx && moe_alias())
+        return std::min<int64_t>(R, std::max<int64_t>(4096, (int64_t) rows));
+    return R;
+}
+
+static size_t moe_grp_ints(const Engine::Impl& m, int rows, int64_t cap_grp) {
+    const Hparams& hp = m.hp;
+    const int64_t R = (int64_t) rows * hp.n_used, E = hp.n_expert;
+    const int64_t max_gr = (cap_grp < R) ? E : ((E + kGroup - 1) / kGroup);
+    size_t n = (size_t) (2 * R + (E + 1) + max_gr * (kGroup + 1));
+    if (hp.arch == Arch::mistral5) {
+        // Room for Window-Batched MoE per-group tables: [src(nr) | rel(kGroup+1) | active_gt(nr) | g_off(nr+1) | g_row(nr) | g_wt(nr)]
+        const size_t batch_n = (size_t) (5 * cap_grp + (kGroup + 1) + 16);
+        if (batch_n > n) n = batch_n;
+    }
+    return n;
+}
+
 size_t Stage::prompt_bytes(const Engine::Impl& m, int rows, int sub, int ring, bool last, int di, size_t stride, int cand_rows) {
     const Hparams& hp = m.hp;
-    const int64_t n = hp.n_embd, nf = hp.n_ff_exp, E = hp.n_expert, R = (int64_t) rows * hp.n_used;
+    const int64_t n = hp.n_embd, nf = hp.n_ff_exp, R = (int64_t) rows * hp.n_used;
+    const int64_t cap_grp = moe_group_cap(m, rows);
+    const bool grp_sc = cap_grp < R;
     const int64_t max_in = max_proj_in(hp);
     const int ik_blks = (di >= 0 && di < (int) m.stages.size()) ? m.stages[(size_t) di]->ik_blk_cap() : -1;
     size_t b = scratch_bytes(m, rows, sub, cand_rows, ik_blks);
     Lay c{nullptr};
-    c.take<uint8_t>(std::max(mmq::q8_bytes(R, n), mmq::q8_bytes(sub, max_in)));   // xq (the routings; dense MMQ)
-    c.take<uint8_t>(mmq::q8_bytes(R, nf));                                         // hq
+    const int64_t xq_w = hp.arch == Arch::mistral5 ? hp.ex() : n;
+    const int64_t dm_w = hp.arch == Arch::mistral5 ? hp.ex() : n;
+    c.take<uint8_t>(std::max(mmq::q8_bytes(cap_grp, xq_w), mmq::q8_bytes(sub, max_in)));   // xq (the routings; dense MMQ)
+    c.take<uint8_t>(mmq::q8_bytes(cap_grp, nf));                                           // hq
     const int64_t ldg = gu_ld(hp);
-    c.take<float>((size_t) (R * ldg));                                             // gu (the SwiGLU in its gate halves)
-    if (!moe_alias()) c.take<float>((size_t) (R * nf));                            // hb (A/B only)
-    if (n > ldg || !moe_alias()) c.take<float>((size_t) (R * n));                  // dm (else over gu)
-    c.take<uint8_t>(kGroup * m.gub_max + kMmqTail);                                // grp_gu
-    c.take<uint8_t>(kGroup * m.db_max + kMmqTail);                                 // grp_d
-    c.take<int32_t>((size_t) std::max<int64_t>(R, max_in) + 512);                  // ident (+ MMQ's read past its rows, #645)
-    c.take<int32_t>((size_t) (2 * R + (E + 1) + ((E + kGroup - 1) / kGroup) * (kGroup + 1)));   // grp
-    c.take<uint8_t>((size_t) ring * (stride ? stride : m.ring_blob(di)));          // ring
-    if (last) c.take<uint8_t>(dflash_tail_bytes(m, rows));                        // DFlash: a chunk's tail features
+    c.take<float>((size_t) (cap_grp * ldg));                                               // gu (the SwiGLU in its gate halves)
+    if (!moe_alias()) c.take<float>((size_t) (cap_grp * nf));                              // hb (A/B only)
+    if (grp_sc || dm_w > ldg || !moe_alias()) c.take<float>((size_t) (R * dm_w));          // dm (else over gu)
+    c.take<uint8_t>(kGroup * m.gub_max + kMmqTail);                                        // grp_gu
+    c.take<uint8_t>(kGroup * m.db_max + kMmqTail);                                         // grp_d
+    c.take<int32_t>((size_t) std::max<int64_t>(R, max_in) + 512);                          // ident (+ MMQ's read past its rows, #645)
+    c.take<int32_t>(moe_grp_ints(m, rows, cap_grp));                                       // grp
+    c.take<uint8_t>((size_t) ring * (stride ? stride : m.ring_blob(di)));                  // ring
+    if (last) c.take<uint8_t>(dflash_tail_bytes(m, rows));                                 // DFlash: a chunk's tail features
     if (last) {
-        if (const size_t ikb = ik_dspark_prompt_bytes(m, rows)) c.take<uint8_t>(ikb);   // Inkling 2 DSpark: chunk inject buffers
+        if (const size_t ikb = ik_dspark_prompt_bytes(m, rows)) c.take<uint8_t>(ikb);      // Inkling 2 DSpark: chunk inject buffers
     }
     return b + c.off + 256;
 }
@@ -294,7 +392,9 @@ size_t Stage::lm_extra_bytes(int rows, int k, int kw) const {
                        (hp.arch == Arch::inkling2 ? (size_t) rows * (size_t) ik_blk_cap() * (size_t) hp.n_embd * sizeof(float) + 256 : 0) +
                        4 * 256;
     // moex (§63): with the rows in host memory the loan carves k staging sets, and a copy of the state for each chunk of kw
-    return (size_t) (k - 1) * per + (size_t) (2 * std::max(k, kw) + 1) * snap;
+    // Mistral 5 keeps layer-major run_snaps in pinned host memory (Stage::lm_snap_h) so GPU 0 preserves ring slots for W=1.
+    const size_t snap_vram = hp.arch == Arch::mistral5 ? 0 : (size_t) (2 * std::max(k, kw) + 1) * snap;
+    return (size_t) (k - 1) * per + snap_vram;
 }
 
 /// moex (DSV41_PLAN §30): a deferred tail piece's rows - replay_shift's list (the streams, the carried pre-mix, layer 20's
@@ -356,7 +456,7 @@ uint8_t* Stage::lend_top(size_t need, int64_t cap, bool& failed, std::string& er
             failed = true;
             return;
         }
-        std::memcpy(lc.dst, ubounce[lc.b], lc.bytes);
+        m.bounce_copy_par(lc.dst, ubounce[lc.b], lc.bytes);
     };
     bool to_cache = false;   // STRATA_DSV41_PROMPT_KEEP: lent experts' records copied into the SSD cache (below)
     for (int64_t i = 0; i < lent; ++i) {
@@ -501,17 +601,12 @@ bool Stage::lend(int rows, int sub, int ring_slots, std::string& err) {
     wcache_cap = wcache_used = 0;
     wcache_ent.clear();
     static const bool no_lend = std::getenv("STRATA_X_NO_LEND") && std::getenv("STRATA_X_NO_LEND")[0] == '1';   // A/B, debugging
-    // moex (STRATA_DSV41_WCACHE): a layer-major DeepSeek-V4.1 read's BF16 weight copies, carved last - only where the lendable
-    // slots hold the loan with it (a loan without it is the loan as before), and only with STRATA_X_TC3 on: its GEMMs are the
-    // copies' only reader (without TC3 the region would only take slots from the read)
-    static const size_t wc_bytes = [] {
-        if (!ssd_policy::ssd_env_flag("WCACHE", true)) return (size_t) 0;
-        const char* e = ssd_policy::ssd_env("WCACHE_MIB");
-        return (size_t) (e && *e ? std::max(0, std::atoi(e)) : 384) << 20;
-    }();
+    // moex (STRATA_DSV41_WCACHE): a layer-major read's BF16 weight copies, carved last - only where the lendable
+    // slots hold the loan with it, and only with STRATA_X_TC3 on.
+    const size_t wc_bytes = m.wcache_bytes_want();
     size_t wc_take = 0;
-    if (n_slots > 0 && m.slot_bytes > 0 && !no_lend && lmk > 0 && hp.v41 && wc_bytes > 0 && !tail_batch && tc_planes_env() > 0 &&
-        lend_bytes(lendable_lm()) >= need + wc_bytes + 256) {
+    if (n_slots > 0 && m.slot_bytes > 0 && !no_lend && lmk > 0 && wc_bytes > 0 &&
+        !tail_batch && lend_bytes(lendable_lm()) >= need + wc_bytes + 256) {
         wc_take = wc_bytes;
         need += wc_take + 256;
     }
@@ -545,26 +640,33 @@ bool Stage::lend(int rows, int sub, int ring_slots, std::string& err) {
     // the layout: the chunk's scratch, then the MoE's buffers, then the ring
     carve(pr, base, rows, sub);
     Lay c{base, scratch_bytes(m, rows, sub, cand_rows(), ik_blk_cap())};   // (§59 P3: the carve's own size)
-    const int64_t n = hp.n_embd, nf = hp.n_ff_exp, E = hp.n_expert, R = (int64_t) rows * hp.n_used;
+    const int64_t n = hp.n_embd, nf = hp.n_ff_exp, R = (int64_t) rows * hp.n_used;
+    const int64_t cap_grp = moe_group_cap(m, rows);
+    const bool grp_sc = cap_grp < R;
     const int64_t max_in = max_proj_in(hp);
+    const int64_t xq_w = hp.arch == Arch::mistral5 ? hp.ex() : n;
+    const int64_t dm_w = hp.arch == Arch::mistral5 ? hp.ex() : n;
     mb.rows = R;
-    mb.xq = c.take<uint8_t>(std::max(mmq::q8_bytes(R, n), mmq::q8_bytes(sub, max_in)));
-    mb.hq = c.take<uint8_t>(mmq::q8_bytes(R, nf));
+    mb.cap_grp = cap_grp;
+    mb.xq = c.take<uint8_t>(std::max(mmq::q8_bytes(cap_grp, xq_w), mmq::q8_bytes(sub, max_in)));
+    mb.hq = c.take<uint8_t>(mmq::q8_bytes(cap_grp, nf));
     mb.ld_gu = gu_ld(hp);
-    mb.gu = c.take<float>((size_t) (R * mb.ld_gu));
+    mb.gu = c.take<float>((size_t) (cap_grp * mb.ld_gu));
     // moex: no rows x nf SwiGLU buffer (written over the gate halves) and, when a down row fits in a gate+up row
     // (n <= 2 nf: MiMo, DSV4, GLM; DeepSeek-V4.1 with gu's rows n apart, gu_ld), the down rows over gu too - row r at
     // gu + r n, inside rows <= r of gu, every one of them consumed (its group's SwiGLU quantized) before its group's down
     // product writes there.  ~1.2-1.6 GB less a GPU at 8192 rows: as many slots fewer lent, so fewer experts streamed per chunk
-    mb.hb = moe_alias() ? nullptr : c.take<float>((size_t) (R * nf));
-    mb.dm = n <= mb.ld_gu && moe_alias() ? mb.gu : c.take<float>((size_t) (R * n));
+    mb.hb = moe_alias() ? nullptr : c.take<float>((size_t) (cap_grp * nf));
+    mb.dm = (!grp_sc && dm_w <= mb.ld_gu && moe_alias()) ? mb.gu : c.take<float>((size_t) (R * dm_w));
     mb.grp_gu = c.take<uint8_t>(kGroup * m.gub_max + kMmqTail);
     mb.grp_d = c.take<uint8_t>(kGroup * m.db_max + kMmqTail);
     const int64_t n_ident = std::max<int64_t>(R, max_in);
     // moex (Maya #645): llama.cpp's MMQ reads up to ~190 ids past a tile's last row; 512 more entries keep that read inside
     // this table (it landed in the next buffer of the same allocation, so it never faulted) - the same bits, 2 KiB
     mb.ident = c.take<int32_t>((size_t) n_ident + 512);
-    mb.grp = c.take<int32_t>((size_t) (2 * R + (E + 1) + ((E + kGroup - 1) / kGroup) * (kGroup + 1)));
+    const size_t grp_n = moe_grp_ints(m, rows, cap_grp);
+    mb.grp = c.take<int32_t>(grp_n);
+    mb.grp_cap = grp_n;
     ring_stride = keep_stride ? keep_stride : m.ring_blob(this->di);   // (moex, §33: the kept layer's blob)
     ring_n = ring_slots;
     ring = c.take<uint8_t>((size_t) ring_n * ring_stride);
@@ -582,7 +684,24 @@ bool Stage::lend(int rows, int sub, int ring_slots, std::string& err) {
     }
     run_snaps.assign((size_t) n_snap, RunSnap{});   // moex (#78): none taken yet in this call
     run_snap_next = 0;
-    for (RunSnap& r : run_snaps) r.d = c.take<uint8_t>(snap_bytes);
+    if (hp.arch == Arch::mistral5 && lmk > 0 && n_snap > 0 && snap_bytes > 0) {
+        const size_t total_sb = (size_t) n_snap * snap_bytes;
+        if (total_sb > lm_snap_h_bytes) {
+            if (lm_snap_h) host_free(lm_snap_h);
+            lm_snap_h = nullptr;
+            lm_snap_h_bytes = 0;
+            m.elastic_ensure_room(total_sb);
+            lm_snap_h = static_cast<uint8_t*>(host_buf(total_sb));
+            if (!lm_snap_h) return m.fail(err, "mistral5 host run_snaps buffer (out of memory)");
+            lm_snap_h_bytes = total_sb;
+        }
+        for (int i = 0; i < n_snap; ++i) {
+            run_snaps[(size_t) i].d = lm_snap_h + (size_t) i * snap_bytes;
+            run_snaps[(size_t) i].host = true;
+        }
+    } else {
+        for (RunSnap& r : run_snaps) r.d = c.take<uint8_t>(snap_bytes);
+    }
     lmw.assign((size_t) lmk, LmRows{});   // moex (#76): chunk 0 of a window keeps the scratch's rows, the others their own
     for (int k = 0; k < lmk; ++k) {
         LmRows& w = lmw[(size_t) k];
@@ -629,15 +748,18 @@ bool Stage::lend(int rows, int sub, int ring_slots, std::string& err) {
     for (int i = 0; i < kRingCap; ++i) used_of[(size_t) i] = i;
     live.assign(kRingCap, 0);
     // the pinned host tables, a chunk's worth
-    const size_t ints = (size_t) (2 * R + (E + 1) + ((E + kGroup - 1) / kGroup) * (kGroup + 1));
+    const size_t ints = grp_n;
     if (h_grp_cap < ints) {
         host_free(h_grp);
-        host_free(h_ids);
         h_grp_cap = 0;
-        h_grp = static_cast<int32_t*>(host_buf(ints * sizeof(int32_t)));
-        h_ids = static_cast<int32_t*>(host_buf((size_t) R * sizeof(int32_t)));
-        if (!h_grp || !h_ids) return m.fail(err, "host tables (out of memory)");
+        if (!(h_grp = static_cast<int32_t*>(host_buf(ints * sizeof(int32_t))))) return m.fail(err, "host tables (out of memory)");
         h_grp_cap = ints;
+    }
+    if (h_ids_cap < (size_t) R) {   // (on its own: the group tables' size does not always grow with the chunk's routings)
+        host_free(h_ids);
+        h_ids_cap = 0;
+        if (!(h_ids = static_cast<int32_t*>(host_buf((size_t) R * sizeof(int32_t))))) return m.fail(err, "host tables (out of memory)");
+        h_ids_cap = (size_t) R;
     }
     if (cudaStreamSynchronize(s) != cudaSuccess) return m.fail(err, "prompt buffers");
     return true;
@@ -702,7 +824,7 @@ void Stage::refill_issue() {
                     const int b = ubounce_next;
                     ubounce_next = (b + 1) % (int) ubounce.size();
                     cudaEventSynchronize(ubounce_ev[b]);
-                    std::memcpy(ubounce[b], slc.p, l.fmt.bytes);
+                    m.bounce_copy_par(ubounce[b], slc.p, l.fmt.bytes);
                     cudaMemcpyAsync(m.slot_ptr(slot), ubounce[b], l.fmt.bytes, cudaMemcpyHostToDevice, s);
                     cudaEventRecord(ubounce_ev[b], s);
                 } else {
@@ -788,20 +910,29 @@ struct Prefetch {
         dsv41::ExpertIo::Handle h;
     };
     std::unordered_map<size_t, IncIo> inc_io;
+    // Mistral 5 wave-partitioned layer-major lookahead SSD reads (keyed by il * E + e)
+    int m5_io_l = -1;
+    uint32_t m5_io_chunks = 0;
+    bool m5_io_retry = false;
+    std::vector<uint8_t> m5_io_seen;
+    std::unordered_map<int64_t, IncIo> m5_io;
     int64_t inc_pre_idx[kRingCap];
     Prefetch() {
         for (int i = 0; i < kRingCap; ++i) inc_pre_idx[i] = -1;
     }
-    size_t bounces() const {   // the reads in q (and inc_io) into bounce slots (the others land in SSD cache slots)
+    size_t bounces() const {   // the reads in q (and inc_io / m5_io) into bounce slots (the others land in SSD cache slots)
         size_t k = 0;
         for (const P& x : q) k += x.b >= 0;
         for (const auto& kv : inc_io) k += kv.second.slot >= 0;
+        for (const auto& kv : m5_io) k += kv.second.slot >= 0;
         return k;
     }
     bool idle() const {   // none of its reads in flight: the drive has no work of this stage's (the idle stats)
         for (const P& x : q)
             if (x.h && !x.h->done.load(std::memory_order_acquire)) return false;
         for (const auto& kv : inc_io)
+            if (kv.second.h && !kv.second.h->done.load(std::memory_order_acquire)) return false;
+        for (const auto& kv : m5_io)
             if (kv.second.h && !kv.second.h->done.load(std::memory_order_acquire)) return false;
         if (lm_inflight_h && !lm_inflight_h->done.load(std::memory_order_acquire)) return false;
         return true;
@@ -1106,7 +1237,8 @@ void read_ahead(Stage& g, Stream& str, Prefetch& pf, size_t from, bool block) {
     // (§63: in a one-window call, whose read-ahead may take held cache slots past the share, the queue to 16 x)
     const bool deep_stage = g.m.rio->deep_cap > 0 && (g.m.rio->deep_le < 0 || g.lb < g.m.rio->deep_le);
     const size_t qmax = deep ? (deep_stage ? 16 : 4) * g.rbounce.size() : g.rbounce.size();
-    while (pf.q.size() + 1 < qmax && pf.next < str.seq.size()) {
+    const size_t seq_lim = str.wave_mode ? str.wave_pushed.load(std::memory_order_acquire) : str.seq.size();
+    while (pf.q.size() + 1 < qmax && pf.next < seq_lim) {
         if (g.m.eg_hold()) break;   // moex (#76, §64): the engram's reads first
         if (str.have && (*str.have)[pf.next]) {   // moex (§33): in the ring from an earlier chunk
             ++pf.next;
@@ -1117,6 +1249,10 @@ void read_ahead(Stage& g, Stream& str, Prefetch& pf, size_t from, bool block) {
             continue;
         }
         const Stream::Entry& en = str.seq[pf.next];
+        if (!pf.m5_io.empty() && pf.m5_io.count((int64_t) en.l * E + en.e)) {
+            ++pf.next;
+            continue;
+        }
         int64_t gate_upto = -1;   // (moex, KEEP_DONE: the routing the gate saw - a read past it was issued after its layer's routing)
         if (str.gate) {
             const int64_t known = gate_upto = str.routed_upto.load(std::memory_order_acquire);
@@ -1304,12 +1440,19 @@ bool stream_pic_no_evict(const Stage& g, EachSpan&& each_span) {
     return tot_rows > 0 && img_rows * 2 >= tot_rows;
 }
 
-/// Single-piece gated routing (shared by route_gated_group and incremental STRATA_SSD_LM_ROUTE_AHEAD=1):
-/// runs piece `c`'s FFN pre-mix (restoring carried pre-mix on V4.1), router, and top-k into lw_ids/lw_wts, updates `cnt`,
-/// and when `inc_str` is non-null publishes newly discovered experts into `inc_str->routed_inc` immediately.
-bool route_gated_chunk(Stage& g, int64_t il, int c, int T, std::vector<int32_t>& cnt, Stream* inc_str,
-                       const char* fail_msg, std::string& err) {
-    const int E = (int) g.hp.n_expert, kk = (int) g.hp.n_used, n = (int) g.hp.n_embd;
+bool lead_trace_env_on() {
+    static const bool on = [] {
+        const char* a = ssd_policy::ssd_env("LEAD_TRACE");   // (either of its names, as Engine::Impl::lead_trace reads it)
+        const char* b = ssd_policy::ssd_env("LEAD_SEQ");
+        return (a && a[0] != '\0') || (b && b[0] != '\0');
+    }();
+    return on;
+}
+
+/// Enqueue single-piece gated routing onto `g.s` (optional mix_in cache write + async D2H to `dst_h_ids`).
+bool route_gated_enqueue(Stage& g, int64_t il, int c, int T, int32_t* dst_h_ids, bool d2h_on_s2, cudaEvent_t done_ev,
+                         bool acc_smark, float* dst_cur, float* dst_coef, float* dst_cpre_post, std::string& err) {
+    const int kk = (int) g.hp.n_used, n = (int) g.hp.n_embd;
     const size_t hcn = (size_t) g.hp.hc * (size_t) n;
     const Layer& l = g.L[(size_t) il];
     const int Rk = T * kk;
@@ -1319,54 +1462,190 @@ bool route_gated_chunk(Stage& g, int64_t il, int c, int T, std::vector<int32_t>&
         const int tn = std::min(g.SB, T - b0);
         g.mix_in((int) il, tn, g.R + (size_t) b0 * hcn, g.cur + (size_t) b0 * n, g.coef + (size_t) b0 * 24, false);
     }
+    if (dst_cur) {
+        cudaMemcpyAsync(dst_cur, g.cur, (size_t) T * (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, g.s);
+        if (dst_coef)
+            cudaMemcpyAsync(dst_coef, g.coef, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, g.s);
+        if (g.hp.v41 && g.cpre && dst_cpre_post)
+            cudaMemcpyAsync(dst_cpre_post, g.cpre, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, g.s);
+    }
     if (g.hp.v41 && g.cpre && g.lw_cpre)
         cudaMemcpyAsync(g.cpre, g.lw_cpre, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, g.s);
     if (!g.sync_check("FFN norm", (int) il, err) || !g.nan_check("FFN norm", (int) il, g.cur, (size_t) T * n, err))
         return false;
     g.gemv_dt(l.gate_inp, g.cur, g.router, n, (int) l.gate_inp.n_out(), T);
     g.route((int) il, T, g.d_toks, g.m.prompt_pen_for(il));
-    g.strong_mark((int) il, T);
+    g.strong_mark((int) il, T, acc_smark);
     if (!g.sync_check("MoE routing", (int) il, err)) return false;
-    cudaMemcpyAsync(g.lw_ids + (size_t) c * g.lw_cap * kk, g.ids, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToDevice, g.s);
-    cudaMemcpyAsync(g.lw_wts + (size_t) c * g.lw_cap * kk, g.wts, (size_t) Rk * sizeof(float), cudaMemcpyDeviceToDevice, g.s);
-    cudaMemcpyAsync(g.h_ids, g.ids, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToHost, g.s);
-    cudaEventRecord(g.ev, g.s);
-    const auto tw = clk::now();
-    if (cudaEventSynchronize(g.ev) != cudaSuccess) return g.m.fail(err, fail_msg);
-    g.st.ms_prefill_wait += ms_since(tw);
-    g.strong_take();
-    g.m.lead_trace(il, T, kk, g.h_ids, g.router, l.probs_b, g.s, g.di);
+    const size_t slice = (size_t) c * (size_t) g.lw_cap * (size_t) kk;
+    cudaMemcpyAsync(g.lw_ids + slice, g.ids, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToDevice, g.s);
+    cudaMemcpyAsync(g.lw_wts + slice, g.wts, (size_t) Rk * sizeof(float), cudaMemcpyDeviceToDevice, g.s);
+    if (d2h_on_s2 && g.s2 && g.fork_ev && done_ev) {
+        cudaEventRecord(g.fork_ev, g.s);
+        cudaStreamWaitEvent(g.s2, g.fork_ev, 0);
+        cudaMemcpyAsync(dst_h_ids, g.lw_ids + slice, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToHost, g.s2);
+        cudaEventRecord(done_ev, g.s2);
+    } else {
+        cudaMemcpyAsync(dst_h_ids, g.ids, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToHost, g.s);
+        if (done_ev) cudaEventRecord(done_ev, g.s);
+    }
+    return true;
+}
+
+/// Validate landed host routing IDs, accumulate `cnt`, and publish incrementally to `inc_str` when set.
+bool route_gated_publish_ids(Stage& g, int64_t il, int T, const int32_t* ids_h, std::vector<int32_t>& cnt, Stream* inc_str,
+                             std::string& err) {
+    const int E = (int) g.hp.n_expert, kk = (int) g.hp.n_used;
+    const int Rk = T * kk;
     for (int i = 0; i < Rk; ++i) {
-        const int e = g.h_ids[i];
+        const int e = ids_h[i];
         if (e < 0 || e >= E) return g.m.fail(err, "router produced expert " + std::to_string(e));
-        if (cnt[(size_t) e]++ == 0 && inc_str && inc_str->routed_inc)
-            inc_str->routed_inc[(size_t) il * (size_t) E + (size_t) e].store(1, std::memory_order_release);
+        ++cnt[(size_t) e];
     }
     if (inc_str && inc_str->routed_inc) {
+        const size_t base = (size_t) il * (size_t) E;
+        for (int e = 0; e < E; ++e) {
+            const int32_t ce = cnt[(size_t) e];
+            if (ce <= 0) continue;
+            if (inc_str->routed_cnt)
+                inc_str->routed_cnt[base + (size_t) e].store((uint32_t) ce, std::memory_order_relaxed);
+            inc_str->routed_inc[base + (size_t) e].store(1, std::memory_order_release);
+        }
+        if (inc_str->routed_rows)   // after its counts: who reads the rows first never sees fewer counts than they gave
+            inc_str->routed_rows[(size_t) il].fetch_add((uint32_t) T, std::memory_order_release);
         inc_str->routed_partial_l.store(il, std::memory_order_release);
         inc_str->routed_chunks.fetch_add(1, std::memory_order_release);
     }
     return true;
 }
 
+/// Single-piece gated routing (synchronous fallback for sync_check / lead_trace / no lw_h_ids).
+bool route_gated_chunk(Stage& g, int64_t il, int c, int T, std::vector<int32_t>& cnt, Stream* inc_str,
+                       const char* fail_msg, std::string& err, float* dst_cur = nullptr, float* dst_coef = nullptr,
+                       float* dst_cpre_post = nullptr) {
+    const int kk = (int) g.hp.n_used;
+    const Layer& l = g.L[(size_t) il];
+    const size_t slice = (size_t) c * (size_t) g.lw_cap * (size_t) kk;
+    int32_t* dst_h = g.lw_h_ids ? (g.lw_h_ids + slice) : g.h_ids;
+    if (!route_gated_enqueue(g, il, c, T, dst_h, false, g.ev, false, dst_cur, dst_coef, dst_cpre_post, err)) return false;
+    const auto tw = clk::now();
+    if (cudaEventSynchronize(g.ev) != cudaSuccess) return g.m.fail(err, fail_msg);
+    if (inc_str) inc_str->h_grp_pend = false;
+    g.st.ms_prefill_wait += ms_since(tw);
+    g.strong_take();
+    g.m.lead_trace(il, T, kk, dst_h, g.router, l.probs_b, g.s, g.di);
+    return route_gated_publish_ids(g, il, T, dst_h, cnt, inc_str, err);
+}
+
 /// Shared gated-routing pass for Stage::prompt_window and Stage::prompt_tails: runs each piece's FFN pre-mix,
-/// router, and top-k into lw_ids/lw_wts, then publishes the union to `str`.
-template <class BindPiece>
+/// router, and top-k into lw_ids/lw_wts/lw_h_ids (single batched D2H sync across all pieces), runs optional
+/// `before_pub(cnt)` (e.g. V4.1 PROMPT_CPU_SHARE), then publishes the union to `str`.
+template <class BindPiece, class MixPtrs, class BeforePub>
 bool route_gated_group(Stage& g, int64_t il, int count, Stream& str, const char* fail_msg, BindPiece&& bind_piece,
-                       std::string& err) {
+                       MixPtrs&& mix_ptrs, BeforePub&& before_pub, std::string& err) {
     const auto tr = clk::now();
-    const int E = (int) g.hp.n_expert;
+    const int E = (int) g.hp.n_expert, kk = (int) g.hp.n_used;
     std::vector<int32_t> cnt((size_t) E, 0);
     int rows = 0;
-    if (!g.m.last_ring_only(il))
-        for (int c = 0; c < count; ++c) {
-            const int T = bind_piece(c);
-            if (T <= 0) continue;
-            if (!route_gated_chunk(g, il, c, T, cnt, nullptr, fail_msg, err)) return false;
-            rows += T;
+    if (!g.m.last_ring_only(il)) {
+        const bool batch_sync = g.lw_h_ids != nullptr && !g.m.sync_check && !lead_trace_env_on();
+        if (batch_sync) {
+            std::vector<int> c_T((size_t) count, 0);
+            bool any_enq = false;
+            for (int c = 0; c < count; ++c) {
+                const int T = bind_piece(c);
+                c_T[(size_t) c] = T;
+                if (T <= 0) continue;
+                float *dc = nullptr, *dco = nullptr, *dcp = nullptr;
+                mix_ptrs(c, dc, dco, dcp);
+                const size_t slice = (size_t) c * (size_t) g.lw_cap * (size_t) kk;
+                if (!route_gated_enqueue(g, il, c, T, g.lw_h_ids + slice, false, nullptr, any_enq, dc, dco, dcp, err))
+                    return false;
+                any_enq = true;
+                rows += T;
+            }
+            if (any_enq) {
+                cudaEventRecord(g.ev, g.s);
+                const auto tw = clk::now();
+                if (cudaEventSynchronize(g.ev) != cudaSuccess) return g.m.fail(err, fail_msg);
+                str.h_grp_pend = false;
+                g.st.ms_prefill_wait += ms_since(tw);
+                g.strong_take();
+                for (int c = 0; c < count; ++c) {
+                    if (c_T[(size_t) c] <= 0) continue;
+                    const size_t slice = (size_t) c * (size_t) g.lw_cap * (size_t) kk;
+                    if (!route_gated_publish_ids(g, il, c_T[(size_t) c], g.lw_h_ids + slice, cnt, nullptr, err)) return false;
+                }
+            }
+        } else {
+            for (int c = 0; c < count; ++c) {
+                const int T = bind_piece(c);
+                if (T <= 0) continue;
+                float *dc = nullptr, *dco = nullptr, *dcp = nullptr;
+                mix_ptrs(c, dc, dco, dcp);
+                if (!route_gated_chunk(g, il, c, T, cnt, nullptr, fail_msg, err, dc, dco, dcp)) return false;
+                str.h_grp_pend = false;
+                rows += T;
+            }
         }
+        before_pub(cnt);
+    }
     gate_publish(str, il, cnt, rows);
     g.st.ms_prefill_moe += ms_since(tr);
+    return true;
+}
+
+/// Mistral 5 Shortcut MoE lookahead routing for layer `il` on chunk `c`: reads pre-mixer `g.R` (identical to the end of
+/// layer `il - 1`) directly into `g.m5_sc_x` without touching attention, writes lw_ids/lw_wts in ping-pong half `half_idx`,
+/// caches host ids in `dst_h_ids`, updates `cnt`, and publishes newly routed experts incrementally to `inc_str->routed_inc`.
+bool route_m5_shortcut_chunk(Stage& g, int64_t il, int c, int K, int T, int half_idx, std::vector<int32_t>& cnt,
+                             int32_t* dst_h_ids, Stream* inc_str, std::string& err) {
+    const int E = (int) g.hp.n_expert, kk = (int) g.hp.n_used, n = (int) g.hp.n_embd;
+    const size_t hcn = (size_t) g.hp.hc * (size_t) n;
+    const Layer& l = g.L[(size_t) il];
+    const int Rk = T * kk;
+    for (int b0 = 0; b0 < T; b0 += g.SB) {
+        const int tn = std::min(g.SB, T - b0);
+        m5_wide_read_rms(g.R + (size_t) b0 * hcn, l.m5_sc_wr_read.f(), l.m5_sc_norm.f(), g.m5_sc_x + (size_t) b0 * n,
+                         tn, n, (int) g.hp.hc, g.hp.rms_eps, g.s);
+    }
+    if (!g.sync_check("MoE shortcut norm", (int) il, err)) return false;
+    g.gemv_dt(l.gate_inp, g.m5_sc_x, g.router, n, (int) l.gate_inp.n_out(), T);
+    g.route((int) il, T, g.d_toks, g.m.prompt_pen_for(il));
+    g.strong_mark((int) il, T);
+    if (!g.sync_check("MoE routing", (int) il, err)) return false;
+    const size_t slice = ((size_t) half_idx * (size_t) K + (size_t) c) * (size_t) g.lw_cap * (size_t) kk;
+    cudaMemcpyAsync(g.lw_ids + slice, g.ids, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToDevice, g.s);
+    cudaMemcpyAsync(g.lw_wts + slice, g.wts, (size_t) Rk * sizeof(float), cudaMemcpyDeviceToDevice, g.s);
+    cudaMemcpyAsync(g.h_ids, g.ids, (size_t) Rk * sizeof(int32_t), cudaMemcpyDeviceToHost, g.s);
+    cudaEventRecord(g.ev, g.s);
+    const auto tw = clk::now();
+    if (cudaEventSynchronize(g.ev) != cudaSuccess)
+        return g.m.fail(err, "mistral5 layer-major lookahead routing readback failed");
+    if (inc_str) inc_str->h_grp_pend = false;
+    g.st.ms_prefill_wait += ms_since(tw);
+    g.strong_take();
+    if (dst_h_ids) std::memcpy(dst_h_ids, g.h_ids, (size_t) Rk * sizeof(int32_t));
+    if (!g.image_batch && !g.img_mix) g.m.lead_trace(il, T, kk, g.h_ids, g.router, l.probs_b, g.s, g.di);
+    for (int i = 0; i < Rk; ++i) {
+        const int e = g.h_ids[i];
+        if (e < 0 || e >= E) return g.m.fail(err, "router produced expert " + std::to_string(e));
+        ++cnt[(size_t) e];
+    }
+    if (inc_str && inc_str->routed_inc) {
+        const size_t base = (size_t) il * (size_t) E;
+        for (int e = 0; e < E; ++e) {
+            const int32_t ce = cnt[(size_t) e];
+            if (ce <= 0) continue;
+            if (inc_str->routed_cnt)
+                inc_str->routed_cnt[base + (size_t) e].store((uint32_t) ce, std::memory_order_relaxed);
+            inc_str->routed_inc[base + (size_t) e].store(1, std::memory_order_release);
+        }
+        if (inc_str->routed_rows)   // after its counts (route_gated_publish_ids)
+            inc_str->routed_rows[(size_t) il].fetch_add((uint32_t) T, std::memory_order_release);
+        inc_str->wave_pre_l.store((int) il, std::memory_order_release);
+        inc_str->routed_chunks.fetch_add(1, std::memory_order_release);
+    }
     return true;
 }
 
@@ -1596,6 +1875,12 @@ bool inc_route_step(Stage& g, Stream& str, Prefetch& pf, int L) {
     }
     const size_t rlim = str.consumed.load(std::memory_order_acquire) + (size_t) g.ring_n;
     bool did = false;
+    // before a copy is queued: false when the window's CPU share has the expert (its layer's stream then leaves it out)
+    auto claim = [&](const Stream::Entry& x) {
+        uint8_t was = 0;
+        return !str.ring_ahead || str.ring_ahead[(size_t) L * (size_t) E + (size_t) x.e].compare_exchange_strong(
+                                      was, 1, std::memory_order_acq_rel) || was == 1;
+    };
     // Phase 1: drain landed incremental reads that now fit in the ring (O(inc_io.size()), no full scan)
     for (auto it = pf.inc_io.begin(); it != pf.inc_io.end();) {
         const size_t k = it->first;
@@ -1605,6 +1890,7 @@ bool inc_route_step(Stage& g, Stream& str, Prefetch& pf, int L) {
             const Stream::Entry& en = str.seq[k];
             const int sl = (int) (k % (size_t) g.ring_n);
             it = pf.inc_io.erase(it);
+            (void) claim(en);   // (copied even when the CPU has it: that lets go of what the read landed in)
             if (inc_copy_ready(g, pf, en, sl, slot, ok)) {
                 pf.inc_pre_idx[sl] = (int64_t) k;
                 pf.inc_state[k - k0] = 3;
@@ -1638,12 +1924,12 @@ bool inc_route_step(Stage& g, Stream& str, Prefetch& pf, int L) {
         }
         if (st == 1) {   // already known in RAM: copy once ring room opens
             if (k < rlim) {
-                if (issue_ram_only(g, en, sl)) {
+                if (claim(en) && issue_ram_only(g, en, sl)) {
                     pf.inc_pre_idx[sl] = (int64_t) k;
                     st = 3;
                     did = true;
                 } else {
-                    st = 5;   // evicted between check and copy: leave for issue_entry
+                    st = 5;   // evicted between check and copy: leave for issue_entry (or the CPU share's: not in the stream)
                 }
             }
             continue;
@@ -1652,7 +1938,7 @@ bool inc_route_step(Stage& g, Stream& str, Prefetch& pf, int L) {
         if (st == 4) {   // already in cache / in-flight from another stage (never re-call prompt_keep_slot)
             if (k < rlim) {
                 if (g.m.ssd_has_nonblocking(key, true)) {
-                    if (issue_ram_only(g, en, sl)) {
+                    if (claim(en) && issue_ram_only(g, en, sl)) {
                         pf.inc_pre_idx[sl] = (int64_t) k;
                         st = 3;
                         did = true;
@@ -1670,7 +1956,7 @@ bool inc_route_step(Stage& g, Stream& str, Prefetch& pf, int L) {
                                 (g.m.on_ssd(key) && g.m.ssd_has_nonblocking(key, true));
         if (in_ram_now) {
             if (k < rlim) {
-                if (issue_ram_only(g, en, sl)) {
+                if (claim(en) && issue_ram_only(g, en, sl)) {
                     pf.inc_pre_idx[sl] = (int64_t) k;
                     st = 3;
                     did = true;
@@ -1688,7 +1974,14 @@ bool inc_route_step(Stage& g, Stream& str, Prefetch& pf, int L) {
         }
         if (eg_h) continue;   // wait for eg_hold to drop (inc_eg_was_held re-triggers scan)
         if (g.m.rio->keep_on) {
-            const int ci = g.m.prompt_keep_slot(key, 0, 0, -1, false, false, str.no_evict, str.have != nullptr);
+            // no routing count, as every read of a gated window (read_ahead); opt-in STRATA_SSD_ROUTE_AHEAD_COUNTS=1: the
+            // counts of the chunks routed so far, which PROMPT_HOT, PROMPT_KEEP_DONE and PROMPT_LRU's strong recency then see.
+            // Which records stay cached then follows how far the routing had come: with a route bias, so can the output
+            static const bool live_counts = ssd_policy::ssd_env_flag("ROUTE_AHEAD_COUNTS", false);
+            const bool lc = live_counts && str.routed_cnt && str.routed_rows;
+            const int rows_i = lc ? (int) str.routed_rows[(size_t) L].load(std::memory_order_acquire) : 0;   // (before the count)
+            const int cnt_i = lc ? (int) str.routed_cnt[(size_t) L * (size_t) E + (size_t) en.e].load(std::memory_order_relaxed) : 0;
+            const int ci = g.m.prompt_keep_slot(key, cnt_i, rows_i, -1, lc && str.one_piece, false, str.no_evict, str.have != nullptr);
             if (ci == -2) {
                 st = 4;
                 need_retry = true;
@@ -1909,6 +2202,202 @@ void start_issuer(Stage& g, Stream& str) {
     });
 }
 
+/// Submit non-blocking O_DIRECT SSD lookahead reads for uncached routed experts of Mistral 5's next MoE layer
+/// (discovered incrementally by route_m5_shortcut_chunk while the current layer runs).
+bool m5_wave_prefetch_ssd(Stage& g, Stream& str, Prefetch& pf) {
+    if (!str.routed_inc || !g.m.rio) return false;
+    const int L = str.wave_pre_l.load(std::memory_order_acquire);
+    if (L < 0) return false;
+    const int E = (int) g.hp.n_expert;
+    if (pf.m5_io_l != L) {
+        pf.m5_io_l = L;
+        pf.m5_io_chunks = 0;
+        pf.m5_io_retry = true;
+        pf.m5_io_seen.assign((size_t) E, 0);
+    }
+    const uint32_t rc = str.routed_chunks.load(std::memory_order_acquire);
+    if (rc == pf.m5_io_chunks && !pf.m5_io_retry) return false;
+    const int rows = str.routed_rows ? (int) str.routed_rows[(size_t) L].load(std::memory_order_acquire) : 0;
+    const size_t base = (size_t) L * (size_t) E;
+    // Rank uncached routed experts hottest-first so PROMPT_HOT cache slots and bounce lookahead serve top experts first.
+    struct PreCand {
+        int e;
+        int cnt;
+    };
+    std::vector<PreCand> cands;
+    cands.reserve((size_t) E);
+    for (int e = 0; e < E; ++e) {
+        if (pf.m5_io_seen[(size_t) e]) continue;
+        if (!str.routed_inc[base + (size_t) e].load(std::memory_order_acquire)) continue;
+        if (g.m.n_slots && g.m.resident[base + (size_t) e] >= 0) {
+            pf.m5_io_seen[(size_t) e] = 1;
+            continue;
+        }
+        const int64_t key = (int64_t) L * (int64_t) E + e;
+        if (g.m.src(key).pinned || g.m.lend_buf_ptr(key) != nullptr || !g.m.on_ssd(key) ||
+            g.m.ssd_has_nonblocking(key, true) || pf.m5_io.count(key)) {
+            pf.m5_io_seen[(size_t) e] = 1;
+            continue;
+        }
+        const int ce = str.routed_cnt ? (int) str.routed_cnt[base + (size_t) e].load(std::memory_order_relaxed) : 0;
+        cands.push_back({e, ce});
+    }
+    if (str.routed_cnt && cands.size() > 1)
+        std::sort(cands.begin(), cands.end(), [](const PreCand& a, const PreCand& b) {
+            return a.cnt != b.cnt ? a.cnt > b.cnt : a.e < b.e;
+        });
+    bool did = false, need_retry = false;
+    for (const PreCand& pc : cands) {
+        if (str.stop.load(std::memory_order_acquire)) return false;
+        const int e = pc.e;
+        const int64_t key = (int64_t) L * (int64_t) E + e;
+        if (g.m.rio->keep_on) {
+            const int ci = g.m.prompt_keep_slot(key, pc.cnt, rows, -1, str.one_piece, false, str.no_evict, false);
+            if (ci == -2) {
+                pf.m5_io_seen[(size_t) e] = 1;
+                continue;
+            }
+            if (ci >= 0) {
+                pf.m5_io[key] = {-1 - ci, g.m.rio->cs[(size_t) ci].h};
+                pf.m5_io_seen[(size_t) e] = 1;
+                did = true;
+                continue;
+            }
+        }
+        if (pf.bounces() + 4 < g.rbounce.size()) {
+            const int b = take_free_bounce(g, pf, false);
+            if (b >= 0) {
+                if (cudaEventQuery(g.rbounce_ev[b]) != cudaSuccess) {
+                    cudaGetLastError();
+                    need_retry = true;
+                    continue;
+                }
+                pf.bounce_held[(size_t) b] = 1;
+                g.m.ctr('b', key);
+                pf.m5_io[key] = {b, g.m.rec_submit(L, e, g.rbounce[b])};
+                pf.m5_io_seen[(size_t) e] = 1;
+                did = true;
+                continue;
+            }
+        }
+        need_retry = true;
+    }
+    pf.m5_io_chunks = rc;
+    pf.m5_io_retry = need_retry;
+    return did;
+}
+
+/// Reads m5_wave_prefetch_ssd sent ahead for a layer the stream has left: the CPU share took their experts (it holds their
+/// cache slots itself while it reads them), so no ring entry comes to take them over.  Their holds end here instead of with the
+/// window, and the slots can be evicted again; a read still under way waits for the next layer
+void drop_m5_io_before(Stage& g, Prefetch& pf, int l) {
+    const int64_t first = (int64_t) l * g.hp.n_expert;
+    for (auto it = pf.m5_io.begin(); it != pf.m5_io.end();) {
+        const Prefetch::IncIo& io = it->second;
+        if (it->first >= first || (io.h && !io.h->done.load(std::memory_order_acquire))) {
+            ++it;
+            continue;
+        }
+        if (io.slot < 0) {
+            const int ci = -1 - io.slot;
+            if (g.m.rio->cs[(size_t) ci].unpinned) g.m.ssd_release(ci);
+        } else if ((size_t) io.slot < pf.bounce_held.size()) {
+            pf.bounce_held[(size_t) io.slot] = 0;
+        }
+        it = pf.m5_io.erase(it);
+    }
+}
+
+/// Persistent issuer for Mistral 5 wave-partitioned layer-major windows: consumes compact routed waves appended to `str.seq`
+/// up to `str.wave_pushed` (every wave has <= ring_n routed entries, eliminating unrouted ring-slot waste and deadlock even
+/// at 1M context), while overlapping O_DIRECT SSD lookahead reads for the next MoE layer via `m5_wave_prefetch_ssd`.
+void start_m5_wave_issuer(Stage& g, Stream& str) {
+    str.issuer = std::thread([&g, &str] {
+        cudaSetDevice(g.dev);
+        Prefetch pf;
+        struct Drain {
+            Stage& g;
+            Prefetch& pf;
+            ~Drain() {
+                for (const auto& x : pf.q) {
+                    g.m.rio->io->wait(x.h);
+                    if (x.b < 0) {
+                        const int ci = -1 - x.b;
+                        if (g.m.rio->cs[(size_t) ci].unpinned) g.m.ssd_release(ci);
+                    } else if ((size_t) x.b < pf.bounce_held.size()) {
+                        pf.bounce_held[(size_t) x.b] = 0;
+                    }
+                }
+                for (const auto& kv : pf.m5_io) {
+                    g.m.rio->io->wait(kv.second.h);
+                    if (kv.second.slot < 0) {
+                        const int ci = -1 - kv.second.slot;
+                        if (g.m.rio->cs[(size_t) ci].unpinned) g.m.ssd_release(ci);
+                    } else if ((size_t) kv.second.slot < pf.bounce_held.size()) {
+                        pf.bounce_held[(size_t) kv.second.slot] = 0;
+                    }
+                }
+                pf.m5_io.clear();
+            }
+        } drain{g, pf};
+        const int64_t E = g.hp.n_expert;
+        size_t idx = 0;
+        int at_l = -1;   // the layer of the last entry taken: the stream runs through the layers in order
+        for (;;) {
+            if (str.stop.load(std::memory_order_acquire)) return;
+            size_t avail = str.wave_pushed.load(std::memory_order_acquire);
+            while (idx >= avail) {
+                if (str.stop.load(std::memory_order_acquire)) return;
+                if (str.wave_done.load(std::memory_order_acquire)) {
+                    avail = str.wave_pushed.load(std::memory_order_acquire);
+                    if (idx >= avail) return;
+                    break;
+                }
+                if (m5_wave_prefetch_ssd(g, str, pf)) {
+                    avail = str.wave_pushed.load(std::memory_order_acquire);
+                    continue;
+                }
+                idle_turn(g, pf, &Engine::Impl::RecordIo::us_gate, [] { std::this_thread::sleep_for(std::chrono::microseconds(100)); });
+                avail = str.wave_pushed.load(std::memory_order_acquire);
+            }
+            while (idx >= str.consumed.load(std::memory_order_acquire) + (size_t) g.ring_n) {
+                if (str.stop.load(std::memory_order_acquire)) return;
+                read_ahead(g, str, pf, idx, false);
+                m5_wave_prefetch_ssd(g, str, pf);
+                idle_turn(g, pf, &Engine::Impl::RecordIo::us_ring, [] { std::this_thread::yield(); });
+            }
+            const Stream::Entry& en = str.seq[idx];
+            const int sl = (int) (idx % (size_t) g.ring_n);
+            const int64_t key = (int64_t) en.l * E + en.e;
+            if (en.l != at_l) {
+                at_l = en.l;
+                if (!pf.m5_io.empty()) drop_m5_io_before(g, pf, at_l);
+            }
+            if (auto it = pf.m5_io.find(key); it != pf.m5_io.end()) {
+                g.m.rio->io->wait(it->second.h);
+                const bool ok = it->second.h->error.load() == 0;
+                const int slot = it->second.slot;
+                pf.m5_io.erase(it);
+                if (inc_copy_ready(g, pf, en, sl, slot, ok)) {
+                    drop_before(g, pf, idx + 1);
+                    read_ahead(g, str, pf, idx + 1, true);
+                    str.set_issued(idx + 1);
+                    g.hb_issued.store(idx + 1, std::memory_order_relaxed);
+                    g.hb_ahead.store((int) pf.q.size(), std::memory_order_relaxed);
+                    ++idx;
+                    continue;
+                }
+            }
+            read_ahead(g, str, pf, idx, true);
+            issue_entry(g, en, sl, idx, pf);
+            str.set_issued(idx + 1);
+            g.hb_issued.store(idx + 1, std::memory_order_relaxed);
+            g.hb_ahead.store((int) pf.q.size(), std::memory_order_relaxed);
+            ++idx;
+        }
+    });
+}
+
 void stop_issuer(Stream& str) {
     if (!str.issuer.joinable()) return;
     str.stop.store(true, std::memory_order_seq_cst);
@@ -1933,6 +2422,11 @@ int prompt_cpu_share_cfg() {
     }();
     return v;
 }
+/// ... and in a gated layer-major window: opt-in STRATA_SSD_LM_CPU_SHARE=1 (Stage::prompt_window)
+bool lm_cpu_share_on() {
+    static const bool on = ssd_policy::ssd_env_flag("LM_CPU_SHARE", false);
+    return on;
+}
 double ssd_share_units(int32_t tokens) {
     const int32_t jobs = (tokens + kc::MAXT - 1) / kc::MAXT;
     return (double) jobs + 0.2 * (double) (tokens - jobs);
@@ -1942,7 +2436,7 @@ double ssd_share_units(int32_t tokens) {
 bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     const Layer& l = L[(size_t) il];
     const kc::NativeFmt& f = l.fmt;
-    const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used, nf = (int) hp.n_ff_exp;
+    const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used, nf = (int) hp.ff_exp(il);
     // Hy4-flash's and ERNIE-5.5's latent MoE (hy4.cpp): the router and the shared expert read cur, the routed experts xl, nx wide
     const bool lat = (bool) l.r_down;
     const int nx = lat ? (int) hp.ex() : n;
@@ -1950,7 +2444,21 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     const auto t0 = clk::now();
     const int cpu_sh_cfg = prompt_cpu_share_cfg();
     const bool ssd_share = cpu_sh_cfg > 0 && str.gate && !str.pre_ids && !str.hold && m.rio && m.pool && !m.imx && T <= 4096;
-    if (ssd_share) {
+    const bool wave_sub = str.wave_mode && (str.wave_save_dm || str.wave_merge_dm);
+    const bool wave_has_cpu = str.wave_cpu != nullptr && str.wave_cpu_is != nullptr &&
+                              !str.wave_cpu->empty() && m.pool && !m.imx && T <= 8192;
+    const int32_t* ids_host = str.pre_h_ids ? str.pre_h_ids : h_ids;
+    bool wave_cpu_run = false;
+    if (wave_has_cpu && !str.wave_save_dm && str.pre_h_ids) {
+        for (int i = 0; i < R; ++i) {
+            const int e = str.pre_h_ids[i];
+            if (e >= 0 && e < E && str.wave_cpu_is[(size_t) e]) {
+                wave_cpu_run = true;
+                break;
+            }
+        }
+    }
+    if (ssd_share || wave_cpu_run) {
         if (h_cx_rows < T) {
             if (sh_ev[2]) cudaEventSynchronize(sh_ev[2]);
             host_free(h_cx);
@@ -1962,25 +2470,42 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
         if (!sh_ev[0])
             for (cudaEvent_t& e : sh_ev)
                 if (cudaEventCreate(&e) != cudaSuccess) return m.fail(err, "the SSD CPU-share's events");
+    }
+    if (ssd_share || (str.wave_mode && cpu_sh_cfg > 0)) {
         if (!ssd_sh_ev[0])
             for (cudaEvent_t& e : ssd_sh_ev)
                 if (cudaEventCreate(&e) != cudaSuccess) return m.fail(err, "the SSD CPU-share's timing events");
     }
+    if (str.wave_mode && m5_wave_ev_pend && ssd_sh_ev[0] && ssd_sh_ev[1]) {
+        if (cudaEventQuery(ssd_sh_ev[1]) == cudaSuccess) {
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, ssd_sh_ev[0], ssd_sh_ev[1]) == cudaSuccess && ms > 0.2f) {
+                const double per_c = (double) ms / (double) m5_wave_ev_k;
+                m5_wave_gpu_ms = m5_wave_gpu_ms > 0.0 ? m5_wave_gpu_ms + 0.3 * (per_c - m5_wave_gpu_ms) : per_c;
+            }
+            m5_wave_ev_pend = false;
+        } else {
+            cudaGetLastError();
+        }
+    }
     const float* r_in = (hp.arch == Arch::mistral5 && l.m5_sc_norm) ? m5_sc_x : cur;
+    const float* w_use = str.pre_wts ? str.pre_wts : wts;
     if (str.pre_ids) {   // moex: a gated window's routing pass routed the chunk - its ids and weights
         // (`router` then holds the window's last chunk's logits, not this chunk's: nothing below reads it here)
-        cudaMemcpyAsync(ids, str.pre_ids, (size_t) R * sizeof(int32_t), cudaMemcpyDeviceToDevice, s);
-        cudaMemcpyAsync(wts, str.pre_wts, (size_t) R * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        if (!str.pre_h_ids || m.sync_check)
+            cudaMemcpyAsync(ids, str.pre_ids, (size_t) R * sizeof(int32_t), cudaMemcpyDeviceToDevice, s);
     } else {
         gemv_dt(l.gate_inp, r_in, router, n, (int) l.gate_inp.n_out(), T);   // (ERNIE-5.5: 2 E logits)
         route(il, T, d_toks, m.prompt_pen_for(il));   // DeepSeek-V4's hash layers: the chunk's tokens (prompt_chunk uploaded them)
         strong_mark(il, T);   // (moex: STRATA_DSV41_STRONG_LEARN; a gated window's pass marks its own)
     }
     if (!sync_check("MoE routing", il, err)) return false;
-    cudaMemcpyAsync(h_ids, ids, (size_t) R * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
-    cudaEventRecord(ev, s);
-    if (ssd_share && lat) hy4_moe_in(il, T, r_in);   // needed before the CPU-share D2H copy of hxl
-    if (ssd_share) {
+    if (!str.pre_h_ids) {
+        cudaMemcpyAsync(h_ids, ids, (size_t) R * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+        cudaEventRecord(ev, s);
+    }
+    if ((ssd_share || wave_cpu_run) && lat && !str.wave_have_hxl) hy4_moe_in(il, T, r_in);   // needed before CPU-share D2H of hxl
+    if (ssd_share || wave_cpu_run) {
         if (s2 && fork_ev) {
             cudaEventRecord(fork_ev, s);
             cudaStreamWaitEvent(s2, fork_ev, 0);
@@ -1991,24 +2516,28 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             cudaEventRecord(sh_ev[2], s);
         }
     }
-    // the shared expert while the host waits for the routing
-    for (int b0 = 0; hp.shexp && b0 < T; b0 += SB) {
-        const int tn = std::min(SB, T - b0);
-        swiglu_ffn(il, tn, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur + (size_t) b0 * n,
-                   shared + (size_t) b0 * n);
+    // the shared expert while the host waits for the routing (deferred to final wave when multi-wave)
+    if (!str.wave_skip_shared) {
+        for (int b0 = 0; hp.shexp && b0 < T; b0 += SB) {
+            const int tn = std::min(SB, T - b0);
+            swiglu_ffn(il, tn, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il], cur + (size_t) b0 * n,
+                       shared + (size_t) b0 * n);
+        }
     }
-    if (!ssd_share && lat) hy4_moe_in(il, T, r_in);   // ... and the experts' latent input, meanwhile too
-    const auto tw = clk::now();
-    if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "the routing's readback failed");
-    st.ms_prefill_wait += ms_since(tw);
+    if (!ssd_share && !wave_cpu_run && lat && !str.wave_have_hxl) hy4_moe_in(il, T, r_in);   // ... and the experts' latent input, meanwhile too
+    if (!str.pre_h_ids) {
+        const auto tw = clk::now();
+        if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "the routing's readback failed");
+        st.ms_prefill_wait += ms_since(tw);
+    }
     strong_take();
-    m.trace_route(1000 + il, T, k, h_ids);   // (STRATA_ROUTE_TRACE: a prompt chunk's layer, marked + 1000)
+    if (!str.wave_save_dm) m.trace_route(1000 + il, T, k, ids_host);   // (STRATA_ROUTE_TRACE: a prompt chunk's layer, marked + 1000)
     if (!image_batch && !img_mix && !str.pre_ids)   // (moex: LEAD_TRACE; text only - a gated window's routing pass traces its own)
-        m.lead_trace(il, T, k, h_ids, router, l.probs_b, s, di);
+        m.lead_trace(il, T, k, ids_host, router, l.probs_b, s, di);
     // the counting sort by expert (token order kept within an expert)
     std::vector<int32_t> cnt((size_t) E, 0), off((size_t) E + 1, 0);
     for (int i = 0; i < R; ++i) {
-        const int e = h_ids[i];
+        const int e = ids_host[i];
         if (e < 0 || e >= E) return m.fail(err, "router produced expert " + std::to_string(e));
         cnt[(size_t) e]++;
     }
@@ -2192,7 +2721,8 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
                 }
                 const int si = it->second;
                 const auto& slc = m.rio->cs[(size_t) si];
-                if ((slc.h && !slc.h->done.load(std::memory_order_acquire)) ||
+                // (a failed read is done too, over bytes that are not this record: the stream takes the expert, and reads it again)
+                if ((slc.h && (!slc.h->done.load(std::memory_order_acquire) || slc.h->error.load())) ||
                     (slc.eblock >= 0 && m.rio->elastic_parked[(size_t) slc.eblock])) {
                     ++n_ssd;
                     continue;
@@ -2255,11 +2785,22 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             }
         }
     }
+    if (wave_cpu_run) {
+        is_cpu.assign(str.wave_cpu_is, str.wave_cpu_is + E);
+        cpu_items.reserve(str.wave_cpu->size());
+        for (const Stream::WaveCpuItem& wc : *str.wave_cpu) {
+            const int32_t c_e = cnt[(size_t) wc.e];
+            if (c_e <= 0) continue;
+            cpu_items.push_back({wc.e, wc.g, wc.u, wc.d, c_e});
+            cpu_units += ssd_share_units(c_e);
+        }
+    }
     // the issuer waits for this: a short chunk on the SSD tier reads only the routed experts (moex: a gated window's
     // routing pass published the union of its chunks')
     bool time_ssd_copies = false;
     if (str.gate && !str.pre_ids) {
         if (ssd_share && !str.ram_ahead && ssd_sh_ev[0] && ssd_sh_ev[1]) {
+            m5_wave_ev_pend = false;
             cudaEventRecord(ssd_sh_ev[0], cs);
             time_ssd_copies = true;
         }
@@ -2271,9 +2812,35 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             gate_publish(str, il, cnt, T);
         }
     }
+    const uint8_t* skip_cpu = wave_has_cpu ? str.wave_cpu_is : (is_cpu.empty() ? nullptr : is_cpu.data());
     std::vector<int32_t> order;
-    int32_t R_gpu = R, R_cpu = 0;
-    if (!cpu_items.empty()) {
+    int32_t R_gpu = R, R_cpu = 0, R_cpu_base = R;
+    if (wave_sub) {
+        const int32_t e0 = str.wave_e0, e1 = str.wave_e1;
+        int32_t p = 0;
+        for (int e = e0; e < e1; ++e)
+            if (cnt[(size_t) e] > 0 && !(skip_cpu && skip_cpu[(size_t) e])) {
+                order.push_back(e);
+                off[(size_t) e] = p;
+                p += cnt[(size_t) e];
+            }
+        R_gpu = p;
+        if (str.wave_merge_dm) {
+            if (!str.wave_gpu_accum) {
+                for (int e = 0; e < e0; ++e)
+                    if (cnt[(size_t) e] > 0 && !(skip_cpu && skip_cpu[(size_t) e])) {
+                        off[(size_t) e] = p;
+                        p += cnt[(size_t) e];
+                    }
+            }
+            R_cpu_base = p;
+            for (const CpuItem& ci : cpu_items) {
+                off[(size_t) ci.e] = p;
+                p += ci.cnt;
+            }
+            R_cpu = p - R_cpu_base;
+        }
+    } else if (!cpu_items.empty()) {
         int32_t p = 0;
         for (int e = 0; e < E; ++e)
             if (cnt[(size_t) e] > 0 && !is_cpu[(size_t) e]) {
@@ -2282,6 +2849,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
                 p += cnt[(size_t) e];
             }
         R_gpu = p;
+        R_cpu_base = p;
         R_cpu = R - R_gpu;
         for (const CpuItem& ci : cpu_items) {
             off[(size_t) ci.e] = p;
@@ -2291,34 +2859,92 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
         for (int e = 0; e < E; ++e)
             if (cnt[(size_t) e] > 0) order.push_back(e);
     }
+    if (str.h_grp_pend) {
+        if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "mistral5 wave h_grp sync failed");
+        str.h_grp_pend = false;
+    }
     int32_t* src_h = h_grp;
     int32_t* slot_h = h_grp + R;
     {
         std::vector<int32_t> fill(off.begin(), off.begin() + E);
-        for (int i = 0; i < R; ++i) {
-            const int e = h_ids[i];
-            const int32_t p = fill[(size_t) e]++;
-            slot_h[i] = p;
-            src_h[p] = i / k;
+        if (wave_sub) {
+            const int32_t e0 = str.wave_e0, e1 = str.wave_e1;
+            if (str.wave_gpu_accum) std::fill(slot_h, slot_h + R, -1);
+            for (int i = 0; i < R; ++i) {
+                const int e = ids_host[i];
+                if (skip_cpu && skip_cpu[(size_t) e]) {
+                    if (str.wave_merge_dm) {
+                        const int32_t p = fill[(size_t) e]++;
+                        slot_h[i] = p;
+                        src_h[p] = i / k;
+                    }
+                } else if (e >= e0 && e < e1) {
+                    const int32_t p = fill[(size_t) e]++;
+                    slot_h[i] = p;
+                    src_h[p] = i / k;
+                } else if (str.wave_merge_dm && !str.wave_gpu_accum && e < e0) {
+                    slot_h[i] = fill[(size_t) e]++;
+                }
+            }
+        } else {
+            for (int i = 0; i < R; ++i) {
+                const int e = ids_host[i];
+                const int32_t p = fill[(size_t) e]++;
+                slot_h[i] = p;
+                src_h[p] = i / k;
+            }
         }
     }
-    const int nu = (int) order.size(), ngr = (nu + kGroup - 1) / kGroup;
+    const int nu = (int) order.size();
+    const bool grp_scoped = mb.cap_grp > 0 && mb.cap_grp < mb.rows;
+    std::vector<int32_t> g_j0, g_ngx;
+    if (grp_scoped) {
+        g_j0.reserve((size_t) nu);
+        g_ngx.reserve((size_t) nu);
+        int j = 0;
+        while (j < nu) {
+            const int j0 = j;
+            int64_t gr = 0;
+            while (j < nu && j - j0 < kGroup) {
+                const int64_t ce = cnt[(size_t) order[(size_t) j]];
+                if (j > j0 && gr + ce > mb.cap_grp) break;
+                gr += ce;
+                ++j;
+            }
+            g_j0.push_back(j0);
+            g_ngx.push_back(j - j0);
+        }
+    } else {
+        const int ngr0 = (nu + kGroup - 1) / kGroup;
+        g_j0.reserve((size_t) ngr0);
+        g_ngx.reserve((size_t) ngr0);
+        for (int gi = 0; gi < ngr0; ++gi) {
+            const int j0 = gi * kGroup;
+            g_j0.push_back(j0);
+            g_ngx.push_back(std::min(kGroup, nu - j0));
+        }
+    }
+    const int ngr = (int) g_j0.size();
     int32_t* abs_h = slot_h + R;
     int32_t* rel_h = abs_h + (nu + 1);
     for (int j = 0; j < nu; ++j) abs_h[j] = off[(size_t) order[(size_t) j]];
     abs_h[nu] = R_gpu;
     for (int gi = 0; gi < ngr; ++gi) {
-        const int j0 = gi * kGroup, ngx = std::min(kGroup, nu - j0);
+        const int j0 = g_j0[(size_t) gi], ngx = g_ngx[(size_t) gi];
         for (int qi = 0; qi <= kGroup; ++qi)
             rel_h[gi * (kGroup + 1) + qi] = abs_h[j0 + std::min(ngx, qi)] - abs_h[j0];
     }
     const size_t ints = (size_t) (2 * R + (nu + 1) + ngr * (kGroup + 1));
     cudaMemcpyAsync(mb.grp, h_grp, ints * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    if (str.pre_h_ids) {
+        cudaEventRecord(ev, s);
+        str.h_grp_pend = true;
+    }
     const int32_t* d_src = mb.grp;
     const int32_t* d_slot = mb.grp + R;
     const int32_t* d_abs = d_slot + R;
     const int32_t* d_rel = d_abs + (nu + 1);
-    if (R_gpu > 0) mmq::quantize(lat ? hxl : cur, d_src, mb.xq, f.gu_type, nx, nx, R_gpu, s);   // the activations once, in expert order
+    if (R_gpu > 0 && !grp_scoped) mmq::quantize(lat ? hxl : cur, d_src, mb.xq, f.gu_type, nx, nx, R_gpu, s);   // the activations once, in expert order
     double cpu_ms = 0.0;
     std::future<bool> cpu_fut;
     if (R_cpu > 0) {
@@ -2337,7 +2963,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
         const bool wait_cdm = sh_cdm_pend;
         sh_cdm_pend = false;
         const double bytes = (double) f.bytes;
-        cpu_fut = std::async(std::launch::async, [this, &f, &off, &cpu_items, &cpu_ms, src_h, R_gpu, T, nx, bytes, cpu_units, wait_cdm]() -> bool {
+        cpu_fut = std::async(std::launch::async, [this, &f, &off, &cpu_items, &cpu_ms, src_h, R_cpu_base, T, nx, bytes, cpu_units, wait_cdm]() -> bool {
             const auto tc = clk::now();
             cudaSetDevice(dev);
             if (cact.size() < (size_t) T * kc::kNativeActBytes) cact.resize((size_t) T * kc::kNativeActBytes);
@@ -2360,7 +2986,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
                     for (int qi = 0; qi < jb.nt; ++qi) {
                         const int32_t row = off[(size_t) ci.e] + q0 + qi;
                         jb.nact[qi] = cact.data() + (size_t) src_h[row] * kc::kNativeActBytes;
-                        jb.out[qi] = h_cdm + (size_t) (row - R_gpu) * nx;
+                        jb.out[qi] = h_cdm + (size_t) (row - R_cpu_base) * nx;
                     }
                     jobs.push_back(jb);
                 }
@@ -2374,6 +3000,8 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
                 const int32_t* qidx;
                 int nq, nx;
             } qctx{&f, h_cx, cact.data(), qidx.data(), (int) qidx.size(), nx};
+            // h_cdm's last rows have left it before the pool is taken: the other stage's share must not wait for this GPU
+            if (wait_cdm && sh_ev[1] && cudaEventSynchronize(sh_ev[1]) != cudaSuccess) return false;
             std::lock_guard<std::mutex> lk(m.pool_mu);
             const auto tp = clk::now();
             if (qctx.nq >= 32) {
@@ -2392,7 +3020,6 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             } else {
                 for (int t : qidx) kc::native_quant_act(f, h_cx + (size_t) t * nx, cact.data() + (size_t) t * kc::kNativeActBytes);
             }
-            if (wait_cdm && sh_ev[1] && cudaEventSynchronize(sh_ev[1]) != cudaSuccess) return false;
             m.pool->run_split_multi_native(f, jobs.data(), (int) jobs.size());
             const double work_ms = ms_since(tw0);
             const double pool_ms = ms_since(tp);
@@ -2425,14 +3052,14 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
     const size_t gub = ng ? gu_half : 2 * gu_half, db = d_bytes;
     const size_t up_base = mix ? (((size_t) kGroup * gu_half + kMmqTail + 255) & ~(size_t) 255) : 0;
     const bool same_q8 = !mix || mmq_q8_layout(f.gu_type) == mmq_q8_layout(f.up_type());
-    const size_t kend = str.start[(size_t) il + 1];
+    const size_t kend = str.wave_mode ? str.wave_end : str.start[(size_t) il + 1];
     mmq::GatherGroup gg;
     int gslots[kGroup];
     int gn = 0;   // the open group's streamed slots not yet gathered
     auto flush = [&]() {
         if (gg.n <= gg.first) return;
         if (gn > 0) cudaStreamWaitEvent(s, copied[(size_t) gslots[gn - 1]], 0);   // the copies land in order
-        if (str.have || str.ram_ahead || str.lm_route_ahead)   // moex (§33 / RAM_AHEAD / LM_ROUTE_AHEAD): slots may have landed out of order
+        if (str.have || str.ram_ahead || str.lm_route_ahead || str.wave_mode)   // moex (§33 / RAM_AHEAD / LM_ROUTE_AHEAD): slots may have landed out of order
             for (int i = 0; i + 1 < gn; ++i) cudaStreamWaitEvent(s, copied[(size_t) gslots[i]], 0);
         if (ng) {
             if (!mmq::gather_native_group_nongated(gg, gu_half, f.down_off, d_bytes, mb.grp_gu, gub, mb.grp_d, db, s))
@@ -2505,6 +3132,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
         } else {
             cudaMemsetAsync(mb.grp_gu + (size_t) ngx * gub, 0, kMmqTail, s);
             cudaMemsetAsync(mb.grp_d + (size_t) ngx * db, 0, kMmqTail, s);
+            if (grp_scoped) mmq::quantize(lat ? hxl : cur, d_src + r0, mb.xq, f.gu_type, nx, nx, nr, s);
             mmq::Product gu;
             gu.w = mb.grp_gu;
             gu.type = f.gu_type;
@@ -2513,37 +3141,55 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             gu.expert_bytes = gub;
             gu.n = ngx;
             gu.xq = mb.xq;
-            gu.bounds = d_abs + j0;
+            gu.bounds = grp_scoped ? (d_rel + gi * (kGroup + 1)) : (d_abs + j0);
             gu.ids = mb.ident;
-            gu.total_rows = R_gpu;
+            gu.total_rows = grp_scoped ? nr : R_gpu;
             gu.max_rows = maxr;
             gu.dst = mb.gu;
             gu.ld_dst = mb.ld_gu;
             mq->run(gu, s);
         }
+        float* gu_row = grp_scoped ? mb.gu : (mb.gu + (size_t) r0 * mb.ld_gu);
+        float* hb_row = mb.hb ? (grp_scoped ? mb.hb : (mb.hb + (size_t) r0 * nf)) : nullptr;
         if (ng) {   // (Mistral 5's non-gated experts: the decode path's activation kernel, the exact tanhf - the MMQ library is
                     // built with -use_fast_math)
-            float* dst_act = mb.hb ? (mb.hb + (size_t) r0 * nf) : (mb.gu + (size_t) r0 * mb.ld_gu);
-            if (mb.ld_gu == nf) {
-                m5_clamped_relu2(mb.gu + (size_t) r0 * mb.ld_gu, dst_act, (int64_t) nr * nf, f.relu2_clamp, s);
+            static const bool fused_act_mmq = [] {
+                const char* e = std::getenv("STRATA_M5_PREFILL_FUSED_ACT");
+                return !(e && e[0] == '0');
+            }();
+            if (fused_act_mmq && !m.imx && f.d_type == 39 /* GGML_TYPE_MXFP4 */ && (nf & 3) == 0) {
+                m5_clamped_relu2_quant_mmq_d4(gu_row, mb.ld_gu, mb.hq, nr, nf, f.relu2_clamp, s);
             } else {
-                for (int r = 0; r < nr; ++r)
-                    m5_clamped_relu2(mb.gu + (size_t) (r0 + r) * mb.ld_gu, dst_act + (size_t) r * (mb.hb ? nf : mb.ld_gu),
-                                       nf, f.relu2_clamp, s);
+                float* dst_act = hb_row ? hb_row : gu_row;
+                if (mb.ld_gu == nf) {
+                    m5_clamped_relu2(gu_row, dst_act, (int64_t) nr * nf, f.relu2_clamp, s);
+                } else {
+                    m5_clamped_relu2_strided(gu_row, mb.ld_gu, dst_act, hb_row ? nf : mb.ld_gu,
+                                             nr, nf, f.relu2_clamp, s);
+                }
+                mmq::quantize(dst_act, nullptr, mb.hq, f.d_type, nf, hb_row ? nf : mb.ld_gu, nr, s);
             }
-            mmq::quantize(dst_act, nullptr, mb.hq, f.d_type, nf, mb.hb ? nf : mb.ld_gu, nr, s);
-        } else if (mb.hb) {   // STRATA_X_MOE_ALIAS=0
-            if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
-                bailingmoe3_swiglu_clamp_split(mb.gu + (size_t) r0 * mb.ld_gu, mb.hb + (size_t) r0 * nf, nr, nf, f.swiglu_limit, s);
-            else
-                swiglu_clamp_split(mb.gu + (size_t) r0 * mb.ld_gu, mb.hb + (size_t) r0 * nf, nr, nf, f.swiglu_limit, s);
-            mmq::quantize(mb.hb + (size_t) r0 * nf, nullptr, mb.hq, f.d_type, nf, nf, nr, s);
         } else {
-            if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
-                bailingmoe3_swiglu_clamp_inplace(mb.gu + (size_t) r0 * mb.ld_gu, nr, nf, f.swiglu_limit, s, mb.ld_gu);
-            else
-                swiglu_clamp_inplace(mb.gu + (size_t) r0 * mb.ld_gu, nr, nf, f.swiglu_limit, s, mb.ld_gu);
-            mmq::quantize(mb.gu + (size_t) r0 * mb.ld_gu, nullptr, mb.hq, f.d_type, nf, mb.ld_gu, nr, s);
+            static const bool fused_glu_mmq = [] {
+                const char* e = std::getenv("STRATA_DSV41_PREFILL_FUSED_ACT");
+                return !(e && e[0] == '0');
+            }();
+            if (fused_glu_mmq && !m.imx &&
+                swiglu_clamp_quant_mmq(gu_row, mb.ld_gu, mb.hq, f.d_type, nr, nf, f.swiglu_limit, f.post_silu_clamp, s)) {
+                // Fused bit-exact SwiGLU + MMQ Q8_1 quantization completed directly into mb.hq.
+            } else if (hb_row) {   // STRATA_X_MOE_ALIAS=0
+                if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
+                    bailingmoe3_swiglu_clamp_split(gu_row, hb_row, nr, nf, f.swiglu_limit, s);
+                else
+                    swiglu_clamp_split(gu_row, hb_row, nr, nf, f.swiglu_limit, s);
+                mmq::quantize(hb_row, nullptr, mb.hq, f.d_type, nf, nf, nr, s);
+            } else {
+                if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
+                    bailingmoe3_swiglu_clamp_inplace(gu_row, nr, nf, f.swiglu_limit, s, mb.ld_gu);
+                else
+                    swiglu_clamp_inplace(gu_row, nr, nf, f.swiglu_limit, s, mb.ld_gu);
+                mmq::quantize(gu_row, nullptr, mb.hq, f.d_type, nf, mb.ld_gu, nr, s);
+            }
         }
         if (m.imx)   // the imatrix: the group's SwiGLU rows (absolute rows; read before the down product reuses gu)
             dsv41_imx_sumsq(mb.hb ? mb.hb : mb.gu, mb.hb ? nf : mb.ld_gu, nullptr, d_abs + j0, imx_order + j0, ngx, nf,
@@ -2585,11 +3231,19 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
             if (gn == 0) give_back();
         }
     };
+    const bool time_m5_gpu = str.wave_mode && !str.wave_save_dm && !str.wave_first_chunk &&
+                             cpu_sh_cfg > 0 && !m5_wave_ev_pend && ssd_sh_ev[0] && ssd_sh_ev[1] && nu > 0;
+    if (time_m5_gpu) {
+        ssd_sh_pend_bytes = 0.0;   // (a short read's sample not read yet: these events were its own)
+        cudaEventRecord(ssd_sh_ev[0], s);
+    }
     int n_gpu_streamed = 0;
+    int cur_gi = 0;
     for (int j = 0; j < nu; ++j) {
         const int32_t e = order[(size_t) j];
         release_to(e);
-        const int qi = j % kGroup;
+        const int j0 = g_j0[(size_t) cur_gi], ngx = g_ngx[(size_t) cur_gi];
+        const int qi = j - j0;
         const uint8_t* blob;
         if (str.k < kend && str.seq[str.k].e == e) {
             const int sl = (int) (str.k % (size_t) ring_n);
@@ -2606,15 +3260,49 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
         }
         gg.blob[qi] = blob;
         gg.n = qi + 1;
-        if (qi + 1 == kGroup || j + 1 == nu) {
+        if (qi + 1 == ngx) {
             flush();
             gg = mmq::GatherGroup{};
             give_back();   // the group is gathered: its ring slots are free for the issuer
-            products(j - qi, qi + 1, j / kGroup);
+            products(j0, ngx, cur_gi);
+            ++cur_gi;
         }
     }
-    release_to(E);
+    if (time_m5_gpu) {
+        cudaEventRecord(ssd_sh_ev[1], s);
+        m5_wave_ev_pend = true;
+        m5_wave_ev_k = 1;
+    }
+    release_to(wave_sub ? str.wave_e1 : E);
     give_back();
+    if (str.wave_save_dm) {
+        if (str.wave_gpu_accum) {
+            if (str.wave_acc_d) {
+                m5_wave_accum_rows(mb.dm, d_slot, w_use, str.wave_acc_d, nx, k, T, !str.wave_first, s);
+            } else {
+                if (!str.wave_first)
+                    cudaMemcpyAsync(hml, str.wave_acc_h, (size_t) T * (size_t) nx * sizeof(float), cudaMemcpyHostToDevice, s);
+                m5_wave_accum_rows(mb.dm, d_slot, w_use, hml, nx, k, T, !str.wave_first, s);
+                cudaMemcpyAsync(str.wave_acc_h, hml, (size_t) T * (size_t) nx * sizeof(float), cudaMemcpyDeviceToHost, s);
+            }
+        } else {
+            if (R_gpu > 0)
+                cudaMemcpyAsync(str.wave_dm_h + (size_t) str.wave_dm_prev * (size_t) nx, mb.dm,
+                                (size_t) R_gpu * (size_t) nx * sizeof(float), cudaMemcpyDeviceToHost, s);
+            str.wave_dm_saved = R_gpu;
+        }
+        st.ms_prefill_moe += ms_since(t0);
+        return true;
+    }
+    if (str.wave_merge_dm && !str.wave_gpu_accum) {
+        const int32_t R_prev = R - R_gpu - R_cpu;
+        if (R_prev != str.wave_dm_prev)
+            return m.fail(err, "mistral5 wave merge row count mismatch (" + std::to_string(R_prev) + " vs " +
+                                   std::to_string(str.wave_dm_prev) + ")");
+        if (R_prev > 0)
+            cudaMemcpyAsync(mb.dm + (size_t) R_gpu * (size_t) nx, str.wave_dm_h,
+                            (size_t) R_prev * (size_t) nx * sizeof(float), cudaMemcpyHostToDevice, s);
+    }
     if (time_ssd_copies && n_gpu_streamed >= 8) {
         str.wait_issued(kend, true);
         if (!str.stop.load(std::memory_order_acquire)) {
@@ -2628,16 +3316,26 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
         const bool ok = cpu_fut.get();
         hold_guard.release();
         if (!ok) return m.fail(err, "the SSD CPU-share's FFN inputs failed to land");
-        cudaMemcpyAsync(mb.dm + (size_t) R_gpu * nx, h_cdm, (size_t) R_cpu * nx * sizeof(float), cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(mb.dm + (size_t) R_cpu_base * nx, h_cdm, (size_t) R_cpu * nx * sizeof(float), cudaMemcpyHostToDevice, s);
         cudaEventRecord(sh_ev[1], s);
         sh_cdm_pend = true;
         st.ms_prefill_cpu += cpu_ms;
     }
     if (lat) {   // the sum in the latent, then routed_up, the shared expert and the MLP's post-norm
-        moe_combine_rows(mb.dm, d_slot, wts, nullptr, hml, nx, k, T, s);
+        if (str.wave_gpu_accum && str.wave_merge_dm) {
+            if (str.wave_acc_d) {
+                m5_wave_accum_rows(mb.dm, d_slot, w_use, str.wave_acc_d, nx, k, T, true, s);
+                cudaMemcpyAsync(hml, str.wave_acc_d, (size_t) T * (size_t) nx * sizeof(float), cudaMemcpyDeviceToDevice, s);
+            } else {
+                cudaMemcpyAsync(hml, str.wave_acc_h, (size_t) T * (size_t) nx * sizeof(float), cudaMemcpyHostToDevice, s);
+                m5_wave_accum_rows(mb.dm, d_slot, w_use, hml, nx, k, T, true, s);
+            }
+        } else {
+            moe_combine_rows(mb.dm, d_slot, w_use, nullptr, hml, nx, k, T, s);
+        }
         hy4_moe_out(il, T, out);
     } else {
-        moe_combine_rows(mb.dm, d_slot, wts, hp.shexp ? shared : nullptr, out, n, k, T, s);
+        moe_combine_rows(mb.dm, d_slot, w_use, hp.shexp ? shared : nullptr, out, n, k, T, s);
     }
     st.ms_prefill_moe += ms_since(t0);
     return true;
@@ -2652,7 +3350,7 @@ bool Stage::moe_prompt(int il, int T, Stream& str, std::string& err) {
 bool Stage::moe_prompt_cpu(int il, int T, std::string& err) {
     const Layer& l = L[(size_t) il];
     const kc::NativeFmt& f = l.fmt;
-    const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used, nf = (int) hp.n_ff_exp;
+    const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used, nf = (int) hp.ff_exp(il);
     const bool lat = (bool) l.r_down;   // Hy4-flash's and ERNIE-5.5's latent MoE (moe_prompt's)
     const int nx = lat ? (int) hp.ex() : n;
     const int R = T * k;
@@ -2668,6 +3366,8 @@ bool Stage::moe_prompt_cpu(int il, int T, std::string& err) {
         h_cx_rows = T;
     }
     if (h_cdm_rows < R) {
+        if (sh_cdm_pend && sh_ev[1]) cudaEventSynchronize(sh_ev[1]);   // (a share's last copy out of it, as above)
+        sh_cdm_pend = false;
         host_free(h_cdm);
         h_cdm_rows = 0;
         if (!(h_cdm = static_cast<float*>(host_buf((size_t) R * n * sizeof(float))))) return m.fail(err, "CPU expert rows (out of memory)");
@@ -2715,14 +3415,45 @@ bool Stage::moe_prompt_cpu(int il, int T, std::string& err) {
             src_h[q] = i / k;
         }
     }
-    const int nu = (int) gpu_order.size(), ngr = (nu + kGroup - 1) / kGroup;
+    const int nu = (int) gpu_order.size();
+    const bool grp_scoped = mb.cap_grp > 0 && mb.cap_grp < mb.rows;
+    std::vector<int32_t> g_j0, g_ngx;
+    if (grp_scoped) {
+        g_j0.reserve((size_t) nu);
+        g_ngx.reserve((size_t) nu);
+        int j = 0;
+        while (j < nu) {
+            const int j0 = j;
+            int64_t gr = 0;
+            while (j < nu && j - j0 < kGroup) {
+                const int64_t ce = cnt[(size_t) gpu_order[(size_t) j]];
+                if (j > j0 && gr + ce > mb.cap_grp) break;
+                gr += ce;
+                ++j;
+            }
+            g_j0.push_back(j0);
+            g_ngx.push_back(j - j0);
+        }
+    } else {
+        const int ngr0 = (nu + kGroup - 1) / kGroup;
+        g_j0.reserve((size_t) ngr0);
+        g_ngx.reserve((size_t) ngr0);
+        for (int gi = 0; gi < ngr0; ++gi) {
+            const int j0 = gi * kGroup;
+            g_j0.push_back(j0);
+            g_ngx.push_back(std::min(kGroup, nu - j0));
+        }
+    }
+    const int ngr = (int) g_j0.size();
     int32_t* abs_h = slot_h + R;
     int32_t* rel_h = abs_h + (nu + 1);
     for (int j = 0; j < nu; ++j) abs_h[j] = off[(size_t) gpu_order[(size_t) j]];
     abs_h[nu] = R_gpu;
-    for (int gi = 0; gi < ngr; ++gi)
+    for (int gi = 0; gi < ngr; ++gi) {
+        const int j0 = g_j0[(size_t) gi], ngx = g_ngx[(size_t) gi];
         for (int qi = 0; qi <= kGroup; ++qi)
-            rel_h[gi * (kGroup + 1) + qi] = abs_h[std::min(nu, gi * kGroup + qi)] - abs_h[gi * kGroup];
+            rel_h[gi * (kGroup + 1) + qi] = abs_h[j0 + std::min(ngx, qi)] - abs_h[j0];
+    }
     const size_t ints = (size_t) (2 * R + (nu + 1) + ngr * (kGroup + 1));
     cudaMemcpyAsync(mb.grp, h_grp, ints * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     const int32_t* d_src = mb.grp;
@@ -2734,14 +3465,14 @@ bool Stage::moe_prompt_cpu(int il, int T, std::string& err) {
         const bool mix = f.mixed_gu();
         const bool ng = f.non_gated;
         const bool same_q8 = !mix || mmq_q8_layout(f.gu_type) == mmq_q8_layout(f.up_type());
-        if (same_q8) mmq::quantize(lat ? hxl : cur, d_src, mb.xq, f.gu_type, nx, nx, R_gpu, s);
+        if (same_q8 && !grp_scoped) mmq::quantize(lat ? hxl : cur, d_src, mb.xq, f.gu_type, nx, nx, R_gpu, s);
         const size_t gu_half = mmq::matrix_bytes(f.gu_type, nf, nx);
         const size_t up_half = mix ? mmq::matrix_bytes(f.up_type(), nf, nx) : gu_half;
         const size_t d_bytes = mmq::matrix_bytes(f.d_type, nx, nf);
         const size_t gub = ng ? gu_half : 2 * gu_half, db = d_bytes;
         const size_t up_base = mix ? (((size_t) kGroup * gu_half + kMmqTail + 255) & ~(size_t) 255) : 0;
         for (int gi = 0; gi < ngr; ++gi) {
-            const int j0 = gi * kGroup, ngx = std::min(kGroup, nu - j0);
+            const int j0 = g_j0[(size_t) gi], ngx = g_ngx[(size_t) gi];
             mmq::GatherGroup gg;
             for (int qi = 0; qi < ngx; ++qi) gg.blob[qi] = m.slot_ptr(m.resident[(size_t) il * E + gpu_order[(size_t) (j0 + qi)]]);
             gg.n = ngx;
@@ -2807,6 +3538,7 @@ bool Stage::moe_prompt_cpu(int il, int T, std::string& err) {
             } else {
                 cudaMemsetAsync(mb.grp_gu + (size_t) ngx * gub, 0, kMmqTail, s);
                 cudaMemsetAsync(mb.grp_d + (size_t) ngx * db, 0, kMmqTail, s);
+                if (grp_scoped) mmq::quantize(lat ? hxl : cur, d_src + r0, mb.xq, f.gu_type, nx, nx, nr, s);
                 mmq::Product gu;
                 gu.w = mb.grp_gu;
                 gu.type = f.gu_type;
@@ -2815,36 +3547,53 @@ bool Stage::moe_prompt_cpu(int il, int T, std::string& err) {
                 gu.expert_bytes = gub;
                 gu.n = ngx;
                 gu.xq = mb.xq;
-                gu.bounds = d_abs + j0;
+                gu.bounds = grp_scoped ? (d_rel + gi * (kGroup + 1)) : (d_abs + j0);
                 gu.ids = mb.ident;
-                gu.total_rows = R_gpu;
+                gu.total_rows = grp_scoped ? nr : R_gpu;
                 gu.max_rows = maxr;
                 gu.dst = mb.gu;
                 gu.ld_dst = mb.ld_gu;
                 mq->run(gu, s);
             }
+            float* gu_row = grp_scoped ? mb.gu : (mb.gu + (size_t) r0 * mb.ld_gu);
+            float* hb_row = mb.hb ? (grp_scoped ? mb.hb : (mb.hb + (size_t) r0 * nf)) : nullptr;
             if (ng) {
-                float* dst_act = mb.hb ? (mb.hb + (size_t) r0 * nf) : (mb.gu + (size_t) r0 * mb.ld_gu);
-                if (mb.ld_gu == nf) {
-                    m5_clamped_relu2(mb.gu + (size_t) r0 * mb.ld_gu, dst_act, (int64_t) nr * nf, f.relu2_clamp, s);
+                static const bool fused_act_mmq = [] {
+                    const char* e = std::getenv("STRATA_M5_PREFILL_FUSED_ACT");
+                    return !(e && e[0] == '0');
+                }();
+                if (fused_act_mmq && f.d_type == 39 /* GGML_TYPE_MXFP4 */ && (nf & 3) == 0) {
+                    m5_clamped_relu2_quant_mmq_d4(gu_row, mb.ld_gu, mb.hq, nr, nf, f.relu2_clamp, s);
                 } else {
-                    for (int r = 0; r < nr; ++r)
-                        m5_clamped_relu2(mb.gu + (size_t) (r0 + r) * mb.ld_gu, dst_act + (size_t) r * (mb.hb ? nf : mb.ld_gu),
-                                           nf, f.relu2_clamp, s);
+                    float* dst_act = hb_row ? hb_row : gu_row;
+                    if (mb.ld_gu == nf) {
+                        m5_clamped_relu2(gu_row, dst_act, (int64_t) nr * nf, f.relu2_clamp, s);
+                    } else {
+                        m5_clamped_relu2_strided(gu_row, mb.ld_gu, dst_act, hb_row ? nf : mb.ld_gu,
+                                                 nr, nf, f.relu2_clamp, s);
+                    }
+                    mmq::quantize(dst_act, nullptr, mb.hq, f.d_type, nf, hb_row ? nf : mb.ld_gu, nr, s);
                 }
-                mmq::quantize(dst_act, nullptr, mb.hq, f.d_type, nf, mb.hb ? nf : mb.ld_gu, nr, s);
-            } else if (mb.hb) {   // STRATA_X_MOE_ALIAS=0
-                if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
-                    bailingmoe3_swiglu_clamp_split(mb.gu + (size_t) r0 * mb.ld_gu, mb.hb + (size_t) r0 * nf, nr, nf, f.swiglu_limit, s);
-                else
-                    swiglu_clamp_split(mb.gu + (size_t) r0 * mb.ld_gu, mb.hb + (size_t) r0 * nf, nr, nf, f.swiglu_limit, s);
-                mmq::quantize(mb.hb + (size_t) r0 * nf, nullptr, mb.hq, f.d_type, nf, nf, nr, s);
             } else {
-                if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
-                    bailingmoe3_swiglu_clamp_inplace(mb.gu + (size_t) r0 * mb.ld_gu, nr, nf, f.swiglu_limit, s, mb.ld_gu);
-                else
-                    swiglu_clamp_inplace(mb.gu + (size_t) r0 * mb.ld_gu, nr, nf, f.swiglu_limit, s, mb.ld_gu);
-                mmq::quantize(mb.gu + (size_t) r0 * mb.ld_gu, nullptr, mb.hq, f.d_type, nf, mb.ld_gu, nr, s);
+                static const bool fused_glu_mmq = [] {
+                    const char* e = std::getenv("STRATA_DSV41_PREFILL_FUSED_ACT");
+                    return !(e && e[0] == '0');
+                }();
+                if (fused_glu_mmq && !m.imx &&
+                    swiglu_clamp_quant_mmq(gu_row, mb.ld_gu, mb.hq, f.d_type, nr, nf, f.swiglu_limit, f.post_silu_clamp, s)) {
+                } else if (hb_row) {   // STRATA_X_MOE_ALIAS=0
+                    if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
+                        bailingmoe3_swiglu_clamp_split(gu_row, hb_row, nr, nf, f.swiglu_limit, s);
+                    else
+                        swiglu_clamp_split(gu_row, hb_row, nr, nf, f.swiglu_limit, s);
+                    mmq::quantize(hb_row, nullptr, mb.hq, f.d_type, nf, nf, nr, s);
+                } else {
+                    if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
+                        bailingmoe3_swiglu_clamp_inplace(gu_row, nr, nf, f.swiglu_limit, s, mb.ld_gu);
+                    else
+                        swiglu_clamp_inplace(gu_row, nr, nf, f.swiglu_limit, s, mb.ld_gu);
+                    mmq::quantize(gu_row, nullptr, mb.hq, f.d_type, nf, mb.ld_gu, nr, s);
+                }
             }
             mmq::Product dn;
             dn.w = mb.grp_d;
@@ -2935,7 +3684,7 @@ double share_units(int32_t tokens) {
 bool Stage::moe_prompt_share(int il, int T, std::string& err) {
     const Layer& l = L[(size_t) il];
     const kc::NativeFmt& f = l.fmt;
-    const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used, nf = (int) hp.n_ff_exp;
+    const int n = (int) hp.n_embd, E = (int) hp.n_expert, k = (int) hp.n_used, nf = (int) hp.ff_exp(il);
     const bool lat = (bool) l.r_down;   // Hy4-flash's and ERNIE-5.5's latent MoE (moe_prompt's)
     const int nx = lat ? (int) hp.ex() : n;
     const int R = T * k;
@@ -3044,14 +3793,45 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
     }
     std::vector<int32_t> gpu_order(res_order);
     gpu_order.insert(gpu_order.end(), str_order.begin(), str_order.end());
-    const int nres = (int) res_order.size(), nu = (int) gpu_order.size(), ngr = (nu + kGroup - 1) / kGroup;
+    const int nres = (int) res_order.size(), nu = (int) gpu_order.size();
+    const bool grp_scoped = mb.cap_grp > 0 && mb.cap_grp < mb.rows;
+    std::vector<int32_t> g_j0, g_ngx;
+    if (grp_scoped) {
+        g_j0.reserve((size_t) nu);
+        g_ngx.reserve((size_t) nu);
+        int j = 0;
+        while (j < nu) {
+            const int j0 = j;
+            int64_t gr = 0;
+            while (j < nu && j - j0 < kGroup) {
+                const int64_t ce = cnt[(size_t) gpu_order[(size_t) j]];
+                if (j > j0 && gr + ce > mb.cap_grp) break;
+                gr += ce;
+                ++j;
+            }
+            g_j0.push_back(j0);
+            g_ngx.push_back(j - j0);
+        }
+    } else {
+        const int ngr0 = (nu + kGroup - 1) / kGroup;
+        g_j0.reserve((size_t) ngr0);
+        g_ngx.reserve((size_t) ngr0);
+        for (int gi = 0; gi < ngr0; ++gi) {
+            const int j0 = gi * kGroup;
+            g_j0.push_back(j0);
+            g_ngx.push_back(std::min(kGroup, nu - j0));
+        }
+    }
+    const int ngr = (int) g_j0.size();
     int32_t* abs_h = slot_h + R;
     int32_t* rel_h = abs_h + (nu + 1);
     for (int j = 0; j < nu; ++j) abs_h[j] = off[(size_t) gpu_order[(size_t) j]];
     abs_h[nu] = R_gpu;
-    for (int gi = 0; gi < ngr; ++gi)
+    for (int gi = 0; gi < ngr; ++gi) {
+        const int j0 = g_j0[(size_t) gi], ngx = g_ngx[(size_t) gi];
         for (int qi = 0; qi <= kGroup; ++qi)
-            rel_h[gi * (kGroup + 1) + qi] = abs_h[std::min(nu, gi * kGroup + qi)] - abs_h[gi * kGroup];
+            rel_h[gi * (kGroup + 1) + qi] = abs_h[j0 + std::min(ngx, qi)] - abs_h[j0];
+    }
     const size_t ints = (size_t) (2 * R + (nu + 1) + ngr * (kGroup + 1));
     cudaMemcpyAsync(mb.grp, h_grp, ints * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     const int32_t* d_src = mb.grp;
@@ -3073,6 +3853,8 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
     if (R_cpu > 0) {
         if (h_cdm_rows < R_cpu) {
             const int64_t want = std::max<int64_t>(R_cpu, h_cdm_rows + h_cdm_rows / 2);   // grow by half: few reallocations
+            if (sh_cdm_pend && sh_ev[1]) cudaEventSynchronize(sh_ev[1]);   // (a share's last copy out of it)
+            sh_cdm_pend = false;
             host_free(h_cdm);
             h_cdm_rows = 0;
             if (!(h_cdm = static_cast<float*>(host_buf((size_t) want * n * sizeof(float)))))
@@ -3124,7 +3906,7 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
     if (nu > 0) {
         const bool mix = f.mixed_gu();
         const bool same_q8 = !mix || mmq_q8_layout(f.gu_type) == mmq_q8_layout(f.up_type());
-        if (same_q8) mmq::quantize(lat ? hxl : cur, d_src, mb.xq, f.gu_type, nx, nx, R_gpu, s);
+        if (same_q8 && !grp_scoped) mmq::quantize(lat ? hxl : cur, d_src, mb.xq, f.gu_type, nx, nx, R_gpu, s);
         const size_t gu_half = mmq::matrix_bytes(f.gu_type, nf, nx);
         const size_t up_half = mix ? mmq::matrix_bytes(f.up_type(), nf, nx) : gu_half;
         const size_t d_bytes = mmq::matrix_bytes(f.d_type, nx, nf);
@@ -3163,9 +3945,11 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
             gn = 0;
             gg.first = gg.n;
         };
+        int cur_gi = 0;
         for (int j = 0; j < nu; ++j) {
             const int32_t e = gpu_order[(size_t) j];
-            const int qi = j % kGroup;
+            const int j0 = g_j0[(size_t) cur_gi], ngx = g_ngx[(size_t) cur_gi];
+            const int qi = j - j0;
             const uint8_t* blob;
             if (j >= nres) {
                 const int sl = (int) (str.k % (size_t) ring_n);
@@ -3179,11 +3963,11 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
             }
             gg.blob[qi] = blob;
             gg.n = qi + 1;
-            if (qi + 1 == kGroup || j + 1 == nu) {
+            if (qi + 1 == ngx) {
                 flush();
                 gg = mmq::GatherGroup{};
                 str.consumed.store(str.k, std::memory_order_release);   // the group is gathered: its ring slots are free
-                const int j0 = j - qi, ngx = qi + 1, gi = j / kGroup;
+                const int gi = cur_gi++;
                 const int32_t r0 = abs_h[j0], nr = abs_h[j0 + ngx] - r0;
                 int32_t maxr = 0;
                 for (int i = j0; i < j0 + ngx; ++i) maxr = std::max(maxr, cnt[(size_t) gpu_order[(size_t) i]]);
@@ -3230,6 +4014,7 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
                 } else {
                     cudaMemsetAsync(mb.grp_gu + (size_t) ngx * gub, 0, kMmqTail, s);
                     cudaMemsetAsync(mb.grp_d + (size_t) ngx * db, 0, kMmqTail, s);
+                    if (grp_scoped) mmq::quantize(lat ? hxl : cur, d_src + r0, mb.xq, f.gu_type, nx, nx, nr, s);
                     mmq::Product gu;
                     gu.w = mb.grp_gu;
                     gu.type = f.gu_type;
@@ -3238,36 +4023,53 @@ bool Stage::moe_prompt_share(int il, int T, std::string& err) {
                     gu.expert_bytes = gub;
                     gu.n = ngx;
                     gu.xq = mb.xq;
-                    gu.bounds = d_abs + j0;
+                    gu.bounds = grp_scoped ? (d_rel + gi * (kGroup + 1)) : (d_abs + j0);
                     gu.ids = mb.ident;
-                    gu.total_rows = R_gpu;
+                    gu.total_rows = grp_scoped ? nr : R_gpu;
                     gu.max_rows = maxr;
                     gu.dst = mb.gu;
                     gu.ld_dst = mb.ld_gu;
                     mq->run(gu, s);
                 }
+                float* gu_row = grp_scoped ? mb.gu : (mb.gu + (size_t) r0 * mb.ld_gu);
+                float* hb_row = mb.hb ? (grp_scoped ? mb.hb : (mb.hb + (size_t) r0 * nf)) : nullptr;
                 if (ng) {
-                    float* dst_act = mb.hb ? (mb.hb + (size_t) r0 * nf) : (mb.gu + (size_t) r0 * mb.ld_gu);
-                    if (mb.ld_gu == nf) {
-                        m5_clamped_relu2(mb.gu + (size_t) r0 * mb.ld_gu, dst_act, (int64_t) nr * nf, f.relu2_clamp, s);
+                    static const bool fused_act_mmq = [] {
+                        const char* e = std::getenv("STRATA_M5_PREFILL_FUSED_ACT");
+                        return !(e && e[0] == '0');
+                    }();
+                    if (fused_act_mmq && f.d_type == 39 /* GGML_TYPE_MXFP4 */ && (nf & 3) == 0) {
+                        m5_clamped_relu2_quant_mmq_d4(gu_row, mb.ld_gu, mb.hq, nr, nf, f.relu2_clamp, s);
                     } else {
-                        for (int r = 0; r < nr; ++r)
-                            m5_clamped_relu2(mb.gu + (size_t) (r0 + r) * mb.ld_gu, dst_act + (size_t) r * (mb.hb ? nf : mb.ld_gu),
-                                               nf, f.relu2_clamp, s);
+                        float* dst_act = hb_row ? hb_row : gu_row;
+                        if (mb.ld_gu == nf) {
+                            m5_clamped_relu2(gu_row, dst_act, (int64_t) nr * nf, f.relu2_clamp, s);
+                        } else {
+                            m5_clamped_relu2_strided(gu_row, mb.ld_gu, dst_act, hb_row ? nf : mb.ld_gu,
+                                                     nr, nf, f.relu2_clamp, s);
+                        }
+                        mmq::quantize(dst_act, nullptr, mb.hq, f.d_type, nf, hb_row ? nf : mb.ld_gu, nr, s);
                     }
-                    mmq::quantize(dst_act, nullptr, mb.hq, f.d_type, nf, mb.hb ? nf : mb.ld_gu, nr, s);
-                } else if (mb.hb) {   // STRATA_X_MOE_ALIAS=0
-                    if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
-                        bailingmoe3_swiglu_clamp_split(mb.gu + (size_t) r0 * mb.ld_gu, mb.hb + (size_t) r0 * nf, nr, nf, f.swiglu_limit, s);
-                    else
-                        swiglu_clamp_split(mb.gu + (size_t) r0 * mb.ld_gu, mb.hb + (size_t) r0 * nf, nr, nf, f.swiglu_limit, s);
-                    mmq::quantize(mb.hb + (size_t) r0 * nf, nullptr, mb.hq, f.d_type, nf, nf, nr, s);
                 } else {
-                    if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
-                        bailingmoe3_swiglu_clamp_inplace(mb.gu + (size_t) r0 * mb.ld_gu, nr, nf, f.swiglu_limit, s, mb.ld_gu);
-                    else
-                        swiglu_clamp_inplace(mb.gu + (size_t) r0 * mb.ld_gu, nr, nf, f.swiglu_limit, s, mb.ld_gu);
-                    mmq::quantize(mb.gu + (size_t) r0 * mb.ld_gu, nullptr, mb.hq, f.d_type, nf, mb.ld_gu, nr, s);
+                    static const bool fused_glu_mmq = [] {
+                        const char* e = std::getenv("STRATA_DSV41_PREFILL_FUSED_ACT");
+                        return !(e && e[0] == '0');
+                    }();
+                    if (fused_glu_mmq && !m.imx &&
+                        swiglu_clamp_quant_mmq(gu_row, mb.ld_gu, mb.hq, f.d_type, nr, nf, f.swiglu_limit, f.post_silu_clamp, s)) {
+                    } else if (hb_row) {   // STRATA_X_MOE_ALIAS=0
+                        if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
+                            bailingmoe3_swiglu_clamp_split(gu_row, hb_row, nr, nf, f.swiglu_limit, s);
+                        else
+                            swiglu_clamp_split(gu_row, hb_row, nr, nf, f.swiglu_limit, s);
+                        mmq::quantize(hb_row, nullptr, mb.hq, f.d_type, nf, nf, nr, s);
+                    } else {
+                        if (f.post_silu_clamp && f.swiglu_limit > 0.0f)
+                            bailingmoe3_swiglu_clamp_inplace(gu_row, nr, nf, f.swiglu_limit, s, mb.ld_gu);
+                        else
+                            swiglu_clamp_inplace(gu_row, nr, nf, f.swiglu_limit, s, mb.ld_gu);
+                        mmq::quantize(gu_row, nullptr, mb.hq, f.d_type, nf, mb.ld_gu, nr, s);
+                    }
                 }
                 mmq::Product dn;
                 dn.w = mb.grp_d;
@@ -3386,6 +4188,20 @@ bool Stage::prompt_layer(int il, int T, int64_t pos0, Stream& str, std::string& 
             t_attn = clk::now();
         }
         // the attention half, sub-batch by sub-batch (the KDA state, the conv state and the DSA caches carry over)
+        if (str.l20_kv_only) {
+            for (int b0 = 0; b0 < T; b0 += SB) {
+                const int tn = std::min(SB, T - b0);
+                float* Rr = R + (size_t) b0 * hcn;
+                float* cr = cur + (size_t) b0 * n;
+                float* co = coef + (size_t) b0 * 24;
+                mix_in(il, tn, Rr, cr, co, true);
+                if (!sync_check("attention norm", il, err) || !nan_check("attention norm", il, cr, (size_t) tn * n, err))
+                    return false;
+                dsv41_kv_only(il, pos0 + b0, tn, cr);
+                if (!sync_check("kv_only", il, err)) return false;
+            }
+            return true;
+        }
         for (int b0 = 0; b0 < T; b0 += SB) {
             const int tn = std::min(SB, T - b0);
             float* Rr = R + (size_t) b0 * hcn;
@@ -3473,9 +4289,17 @@ bool Stage::prompt_layer(int il, int T, int64_t pos0, Stream& str, std::string& 
         cudaStreamSynchronize(s);
         t_ffn = clk::now();
     }
-    for (int b0 = 0; b0 < T; b0 += SB) {
-        const int tn = std::min(SB, T - b0);
-        mix_in(il, tn, R + (size_t) b0 * hcn, cur + (size_t) b0 * n, coef + (size_t) b0 * 24, false);
+    if (str.pre_cur) {
+        cudaMemcpyAsync(cur, str.pre_cur, (size_t) T * (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        if (str.pre_coef)
+            cudaMemcpyAsync(coef, str.pre_coef, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        if (hp.v41 && cpre && str.pre_cpre_post)
+            cudaMemcpyAsync(cpre, str.pre_cpre_post, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    } else {
+        for (int b0 = 0; b0 < T; b0 += SB) {
+            const int tn = std::min(SB, T - b0);
+            mix_in(il, tn, R + (size_t) b0 * hcn, cur + (size_t) b0 * n, coef + (size_t) b0 * 24, false);
+        }
     }
     if (pt) {
         cudaStreamSynchronize(s);
@@ -3612,6 +4436,16 @@ bool Stage::prompt_chunk(const int32_t* toks, const float* hand_in, int T, int64
         }
         // (moex, §30: a deferred tail streams those layers in the tails' run, not here)
         const bool defer = tail_batch && m.replay_layer >= 0 && m.replay_layer < le && r0 < T && tail_at >= 0;
+        // Opt-in STRATA_DSV41_L20_SKIP=1 (#77): when r0 >= T (no token enters replay_layer..le-1), Layer (replay_layer-1)
+        // only needs its KV/compressor/index caches populated for later tail chunks — skip its attention & 384-expert MoE.
+        static const bool l20_skip_env = [] {
+            const char* e = std::getenv("STRATA_DSV41_L20_SKIP");
+            return e && e[0] == '1';
+        }();
+        const int64_t l20_il = m.replay_layer - 1;
+        const bool l20_skip = l20_skip_env && hp.v41 && m.replay_layer > lb && m.replay_layer <= le && r0 >= T &&
+                              hp.cratio[(size_t) l20_il] > 0 && hp.kv_owner(l20_il) && m.eg_index(l20_il) < 0 &&
+                              !m.rec && !m.imx && !m.dfl && !m.ik_dsp && !nextn && (!m.dsp || m.dsp_k(l20_il) < 0);
         // moex (#108): nor a layer whose cone holds none of this chunk's rows (pos0 + T at or before cut - 128 (40 - il), and so
         // every later one) - the layer loop stops there, and its entries left in the stream held the issuer at a full ring and
         // the chunk's last wait below forever (a call of 8,192 + 2,049-2,559 tokens with one read start: the audit of 2026-10-24)
@@ -3619,7 +4453,8 @@ bool Stage::prompt_chunk(const int32_t* toks, const float* hand_in, int T, int64
             return replay_cone() && m.replay_layer >= 0 && il >= m.replay_layer && tail_at >= 0 && cone_rows(il, pos0, T, tail_at) <= 0;
         };
         for (int64_t il = lb; il < le; ++il)   // only the stage's MoE layers' (and the NextN's) starts are read
-            if (hp.is_moe(il) && ahead && !(m.replay_layer >= 0 && il >= m.replay_layer && (r0 >= T || defer)) && !cone_empty(il) &&
+            if (hp.is_moe(il) && ahead && !(l20_skip && il == l20_il) &&
+                !(m.replay_layer >= 0 && il >= m.replay_layer && (r0 >= T || defer)) && !cone_empty(il) &&
                 !m.last_ring_only(il))
                 add_layer(il);
         if (nextn && hp.arch == Arch::glm5 && ahead) add_layer(hp.n_layer);
@@ -3710,9 +4545,12 @@ bool Stage::prompt_chunk(const int32_t* toks, const float* hand_in, int T, int64
                     Tl = need;
                 }
             }
-            if (hp.is_moe(il)) str.k = str.start[(size_t) il];
+            if (hp.is_moe(il) && !(l20_skip && il == l20_il)) str.k = str.start[(size_t) il];
             hb_il = (int) il;
-            if (!prompt_layer((int) il, Tl, pl, str, err)) return false;
+            str.l20_kv_only = l20_skip && il == l20_il;
+            const bool lay_ok = prompt_layer((int) il, Tl, pl, str, err);
+            str.l20_kv_only = false;
+            if (!lay_ok) return false;
             m.pl_add(1);
         }
         if (str.have && stopped_at < 0) {   // moex (§33): the issuer done with the chunk's entries before the next chunk's starts
@@ -3857,6 +4695,7 @@ bool Stage::prompt_tails(std::string& err, bool past_stop) {
         const int64_t n = hp.n_embd, nf = hp.n_ff_exp, R_ = (int64_t) TM * hp.n_used;
         const int64_t max_in = max_proj_in(hp);
         mb.rows = R_;
+        mb.cap_grp = R_;
         mb.xq = c.take<uint8_t>(std::max(mmq::q8_bytes(R_, n), mmq::q8_bytes(sub, max_in)));
         mb.hq = c.take<uint8_t>(mmq::q8_bytes(R_, nf));
         mb.ld_gu = gu_ld(hp);
@@ -3867,7 +4706,8 @@ bool Stage::prompt_tails(std::string& err, bool past_stop) {
         mb.grp_d = c.take<uint8_t>(kGroup * m.db_max + kMmqTail);
         const int64_t n_ident = std::max<int64_t>(R_, max_in);
         mb.ident = c.take<int32_t>((size_t) n_ident + 512);   // (moex, Maya #645: MMQ's read past the last row)
-        mb.grp = c.take<int32_t>((size_t) (2 * R_ + (E + 1) + ((E + kGroup - 1) / kGroup) * (kGroup + 1)));
+        mb.grp_cap = (size_t) (2 * R_ + (E + 1) + ((E + kGroup - 1) / kGroup) * (kGroup + 1));
+        mb.grp = c.take<int32_t>(mb.grp_cap);
         ring_stride = m.ring_blob(this->di);
         ring_n = E;
         ring = c.take<uint8_t>((size_t) ring_n * ring_stride);
@@ -3904,7 +4744,13 @@ bool Stage::prompt_tails(std::string& err, bool past_stop) {
             if (lm_route_ahead_on() && tails.size() >= 2) {
                 str.lm_route_ahead = true;
                 str.routed_inc = std::make_unique<std::atomic<uint8_t>[]>((size_t) m.n_load * (size_t) E);
-                for (size_t zi = 0; zi < (size_t) m.n_load * (size_t) E; ++zi) str.routed_inc[zi].store(0, std::memory_order_relaxed);
+                str.routed_cnt = std::make_unique<std::atomic<uint32_t>[]>((size_t) m.n_load * (size_t) E);
+                str.routed_rows = std::make_unique<std::atomic<uint32_t>[]>((size_t) m.n_load);
+                for (size_t zi = 0; zi < (size_t) m.n_load * (size_t) E; ++zi) {
+                    str.routed_inc[zi].store(0, std::memory_order_relaxed);
+                    str.routed_cnt[zi].store(0, std::memory_order_relaxed);
+                }
+                for (size_t zi = 0; zi < (size_t) m.n_load; ++zi) str.routed_rows[zi].store(0, std::memory_order_relaxed);
                 log_lm_route_ahead_once();
             }
         }
@@ -3939,6 +4785,8 @@ bool Stage::prompt_tails(std::string& err, bool past_stop) {
                     img_pos0 = t.pos;
                     return t.T;
                 },
+                [](int, float*& a, float*& b, float*& c) { a = b = c = nullptr; },
+                [](std::vector<int32_t>&) {},
                 err);
         };
         bool stopped = false;
@@ -3962,6 +4810,8 @@ bool Stage::prompt_tails(std::string& err, bool past_stop) {
             }
             const int n_pass = tail_gate ? 2 : 1;
             const bool inc_tail = tail_gate && str.lm_route_ahead && hp.is_moe(il) && !m.last_ring_only(il);
+            const bool inc_async = inc_tail && lw_h_ids != nullptr && s2 != nullptr && fork_ev != nullptr &&
+                                   lw_ev[0] != nullptr && lw_ev[1] != nullptr && !m.sync_check && !lead_trace_env_on();
             std::vector<int32_t> inc_cnt;
             int inc_rows = 0;
             clk::time_point inc_t0{};
@@ -3971,6 +4821,22 @@ bool Stage::prompt_tails(std::string& err, bool past_stop) {
                 if (tail_gate && half == 2 && !inc_tail && hp.is_moe(il) && !m.last_ring_only(il)) {
                     if (!route_tails(il)) return false;
                 }
+                int prev_ti = -1, prev_slot = 0;
+                bool any_inc_enq = false;
+                auto flush_prev_tail = [&](bool publish) -> bool {
+                    if (prev_ti < 0) return true;
+                    const int pti = prev_ti, psl = prev_slot;
+                    prev_ti = -1;
+                    const auto tw = clk::now();
+                    if (cudaEventSynchronize(lw_ev[psl]) != cudaSuccess)
+                        return m.fail(err, "the deferred tails' routing readback failed");
+                    str.h_grp_pend = false;
+                    st.ms_prefill_wait += ms_since(tw);
+                    if (!publish) return true;
+                    const int pT = tails[(size_t) pti].T;
+                    const size_t pslice = (size_t) pti * (size_t) lw_cap * (size_t) kk;
+                    return route_gated_publish_ids(*this, il, pT, lw_h_ids + pslice, inc_cnt, &str, err);
+                };
                 for (size_t ti = 0; ti < tails.size(); ++ti) {
                     if (pass == 0 && (!tail_gate || ti == 0) && !past_stop && m.stop_asked()) {
                         stopped = true;
@@ -3996,22 +4862,40 @@ bool Stage::prompt_tails(std::string& err, bool past_stop) {
                             }
                     }
                     if (tail_gate && half == 2 && hp.is_moe(il) && !m.last_ring_only(il)) {
-                        str.pre_ids = lw_ids + ti * (size_t) lw_cap * (size_t) kk;
-                        str.pre_wts = lw_wts + ti * (size_t) lw_cap * (size_t) kk;
+                        const size_t slice = ti * (size_t) lw_cap * (size_t) kk;
+                        str.pre_ids = lw_ids + slice;
+                        str.pre_wts = lw_wts + slice;
+                        str.pre_h_ids = lw_h_ids ? (lw_h_ids + slice) : nullptr;
                     }
                     hb_il = (int) il;
                     hb_c = (int) ti;
                     const bool lay_ok = prompt_layer((int) il, t.T, t.pos, str, err, half);
                     str.pre_ids = nullptr;
                     str.pre_wts = nullptr;
-                    if (!lay_ok) return false;
+                    str.pre_h_ids = nullptr;
+                    if (!lay_ok) {
+                        (void) flush_prev_tail(false);
+                        return false;
+                    }
                     if (half != 2 && t.snap) run_snap_layer(il, *t.snap);
                     if (inc_tail && half == 1) {
                         inc_t0 = clk::now();
                         img_pos0 = t.pos;
-                        if (!route_gated_chunk(*this, il, (int) ti, t.T, inc_cnt, &str,
-                                               "the deferred tails' routing readback failed", err))
-                            return false;
+                        if (inc_async) {
+                            if (!flush_prev_tail(true)) return false;
+                            const int slot = (int) (ti & 1);
+                            const size_t slice = ti * (size_t) lw_cap * (size_t) kk;
+                            if (!route_gated_enqueue(*this, il, (int) ti, t.T, lw_h_ids + slice, true, lw_ev[slot],
+                                                     any_inc_enq, nullptr, nullptr, nullptr, err))
+                                return false;
+                            any_inc_enq = true;
+                            prev_ti = (int) ti;
+                            prev_slot = slot;
+                        } else {
+                            if (!route_gated_chunk(*this, il, (int) ti, t.T, inc_cnt, &str,
+                                                   "the deferred tails' routing readback failed", err))
+                                return false;
+                        }
                         inc_rows += t.T;
                         st.ms_prefill_moe += ms_since(inc_t0);
                     }
@@ -4024,10 +4908,18 @@ bool Stage::prompt_tails(std::string& err, bool past_stop) {
                             for (int64_t j = 0; j < m.dsp->n; ++j) run_snap_layer(m.dsp->base + j, *t.snap);
                     }
                 }
+                if (inc_async && pass == 0) {
+                    if (!flush_prev_tail(!stopped)) return false;
+                    if (!stopped) strong_take();
+                }
                 if (inc_tail && pass == 0 && !stopped) gate_publish(str, il, inc_cnt, inc_rows);
                 if (!stopped && !any_active && half != 1 && hp.is_moe(il) && !m.last_ring_only(il))
                     str.consumed.store(str.start[(size_t) il + 1], std::memory_order_release);
             }
+        }
+        if (str.h_grp_pend) {
+            cudaEventSynchronize(ev);
+            str.h_grp_pend = false;
         }
         if (stopped) {
             stop_issuer(str);
@@ -4187,12 +5079,12 @@ void Stage::eg_lm_fetch(int b, const std::vector<LmChunk>& w) {
     });
 }
 
-void Stage::strong_mark(int il, int T) {
+void Stage::strong_mark(int il, int T, bool accumulate) {
     if (!m.strong_on || !h_smark || il < hp.n_hash || il >= hp.n_layer || image_batch || T <= 0) return;
     const int E = (int) hp.E_of(il), k = (int) hp.k_of(il);
     if (E != (int) hp.n_expert || k < 1 || k >= 32 || k >= E) return;   // (the trunk's routed layers only; the kernel's bounds)
     const Layer& l = L[(size_t) il];
-    if (smark_il >= 0) {   // (a mark never taken - its call failed after it: dropped, once its kernel is done with the buffer)
+    if (smark_il >= 0 && !(accumulate && smark_il == il)) {   // (a mark never taken - its call failed after it: dropped, once its kernel is done with the buffer)
         cudaStreamSynchronize(s);
         std::memset(h_smark, 0, (size_t) hp.n_expert);
     }
@@ -4204,6 +5096,8 @@ void Stage::strong_mark(int il, int T) {
             inkling2_strong_mark(lg, bias, E, k, nr, m.strong_margin, h_smark, s);
         else if (hp.arch == Arch::bailingmoe3)
             bailingmoe3_strong_mark(lg, bias, E, k, (int) hp.n_exp_group, (int) hp.n_exp_group_used, nr, m.strong_margin, h_smark, s);
+        else if (hp.arch == Arch::mistral5)
+            m5_strong_mark(lg, bias, E, k, nr, m.strong_margin, hp.m5_bias_on_logits, h_smark, s);
         else
             dsv41_strong_mark(lg, bias, E, k, nr, m.strong_margin, hp.v41, h_smark, s);
     };
@@ -4252,16 +5146,19 @@ void Engine::Impl::strong_fold() {
 }
 
 bool Stage::lw_grow(int K, int64_t rows, std::string& err) {
-    if (lw_ids && lw_k >= K && lw_cap >= rows) return true;
+    if (lw_ids && lw_h_ids && lw_k >= K && lw_cap >= rows) return true;
     K = std::max(K, lw_k);   // (never smaller than before in either: windows of several shapes take turns)
     rows = std::max(rows, lw_cap);
     cudaSetDevice(dev);
     cudaStreamSynchronize(s);   // (the window before's chunks may still read the old ones)
+    if (s2) cudaStreamSynchronize(s2);
     auto drop = [&] {
         for (void* p : {(void*) lw_ids, (void*) lw_wts, (void*) lw_cpre}) dfree(p);
         lw_ids = nullptr;
         lw_wts = nullptr;
         lw_cpre = nullptr;
+        host_free(lw_h_ids);
+        lw_h_ids = nullptr;
         lw_k = 0;
         lw_cap = 0;
     };
@@ -4271,6 +5168,16 @@ bool Stage::lw_grow(int K, int64_t rows, std::string& err) {
         drop();
         return false;
     }
+    if (!(lw_h_ids = static_cast<int32_t*>(host_buf(n * sizeof(int32_t))))) {
+        drop();
+        return m.fail(err, "the window gate's host routing buffer (out of memory)");
+    }
+    for (cudaEvent_t& e : lw_ev) {
+        if (!e && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            e = nullptr;
+        }
+    }
     // dalloc zeroes them on the legacy stream, which the stage's non-blocking streams do not wait for: done before any use
     if (cudaDeviceSynchronize() != cudaSuccess) {
         drop();
@@ -4279,6 +5186,79 @@ bool Stage::lw_grow(int K, int64_t rows, std::string& err) {
     }
     lw_k = K;
     lw_cap = rows;
+    return true;
+}
+
+void Stage::lm_wave_free() {
+    if (lm_hxl_h) host_free(lm_hxl_h);
+    if (lm_dm_h) host_free(lm_dm_h);
+    if (lm_snap_h) {
+        run_snaps.clear();
+        host_free(lm_snap_h);
+    }
+    lm_hxl_h = nullptr;
+    lm_dm_h = nullptr;
+    lm_snap_h = nullptr;
+    lm_hxl_cap = 0;
+    lm_dm_cap = 0;
+    lm_snap_h_bytes = 0;
+}
+
+/// `bytes` of the GPU's free memory for a call's windows (Stage::lm_mix), at most 256 MiB: false for more, or when that would
+/// leave the first GPU under 256 MiB or a later one under its --vram-reserve-later-mib (the display's).  Tried once a call for
+/// each size, freed at its end (Engine::Impl::prompt's WaveFreeEnd)
+bool Stage::lm_mix_ensure(size_t bytes) {
+    if (bytes > (256ull << 20)) return false;
+    if (lm_mix && lm_mix_bytes >= bytes) return true;
+    if (lm_mix_no && bytes >= lm_mix_no) return false;
+    m.set_dev_now(dev);
+    if (lm_mix) cudaStreamSynchronize(s);   // (the window before's chunks may still read it)
+    lm_mix_free();
+    const size_t keep = std::max<size_t>(256ull << 20, di == 0 ? 0 : (size_t) std::max<int64_t>(0, m.opt.vram_reserve_later_mib) << 20);
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= bytes + keep && cudaMalloc(&lm_mix, bytes) == cudaSuccess) {
+        lm_mix_bytes = bytes;
+        return true;
+    }
+    cudaGetLastError();   // (no window's error)
+    lm_mix = nullptr;
+    lm_mix_no = bytes;
+    static std::atomic<bool> said[2] = {};
+    if (m.opt.verbose && !said[di == 0 ? 0 : 1].exchange(true))
+        fprintf(stderr, "strata-x: GPU %d has no %zu MiB to spare for a window's mixer rows: the FFN pass runs the mixer again\n",
+                dev, bytes >> 20);
+    return false;
+}
+
+void Stage::lm_mix_free() {
+    if (lm_mix) cudaFree(lm_mix);
+    lm_mix = nullptr;
+    lm_mix_bytes = 0;
+}
+
+bool Stage::lm_wave_ensure(size_t hxl_floats, size_t dm_floats, std::string& err) {
+    if ((lm_hxl_h && hxl_floats > lm_hxl_cap) || (lm_dm_h && dm_floats > lm_dm_cap))
+        cudaStreamSynchronize(s);   // (a copy to or from the smaller buffer may still be under way)
+    if (hxl_floats > lm_hxl_cap) {
+        if (lm_hxl_h) host_free(lm_hxl_h);
+        lm_hxl_h = nullptr;
+        lm_hxl_cap = 0;
+        const size_t bytes = hxl_floats * sizeof(float);
+        m.elastic_ensure_room(bytes);
+        lm_hxl_h = static_cast<float*>(host_buf(bytes));
+        if (!lm_hxl_h) return m.fail(err, "mistral5 wave hxl staging buffer (out of memory)");
+        lm_hxl_cap = hxl_floats;
+    }
+    if (dm_floats > lm_dm_cap) {
+        if (lm_dm_h) host_free(lm_dm_h);
+        lm_dm_h = nullptr;
+        lm_dm_cap = 0;
+        const size_t bytes = dm_floats * sizeof(float);
+        m.elastic_ensure_room(bytes);
+        lm_dm_h = static_cast<float*>(host_buf(bytes));
+        if (!lm_dm_h) return m.fail(err, "mistral5 wave dm staging buffer (out of memory)");
+        lm_dm_cap = dm_floats;
+    }
     return true;
 }
 
@@ -4397,6 +5377,1217 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
         //    behind the window before's, or now - and then the next window's (each chunk's first engram layer waits for its
         //    own).  A chunk's own fetch beside a whole layer's stream queued its page reads behind the records: 116.7 s of
         //    waits on the cold 44K read, against the chunk loop's 26.0; one fetch for a whole window, 196.9 s (2026-10-21)
+        Stream str;
+        std::vector<RunSnap*> ends((size_t) K, nullptr);
+        const bool m5_wave = hp.arch == Arch::mistral5 && m.rio != nullptr && !m.rec;
+        if (m5_wave) {
+            const int kk = (int) hp.n_used;
+            if (!lw_grow(2 * K, TM, err)) return false;
+            str.wave_mode = true;
+            str.gate = false;
+            str.lm_gate = false;
+            str.routed_inc = std::make_unique<std::atomic<uint8_t>[]>((size_t) m.n_load * (size_t) E);
+            str.routed_cnt = std::make_unique<std::atomic<uint32_t>[]>((size_t) m.n_load * (size_t) E);
+            str.routed_rows = std::make_unique<std::atomic<uint32_t>[]>((size_t) m.n_load);
+            for (size_t zi = 0; zi < (size_t) m.n_load * (size_t) E; ++zi) {
+                str.routed_inc[zi].store(0, std::memory_order_relaxed);
+                str.routed_cnt[zi].store(0, std::memory_order_relaxed);
+            }
+            for (size_t zi = 0; zi < (size_t) m.n_load; ++zi) str.routed_rows[zi].store(0, std::memory_order_relaxed);
+            str.seq.resize((size_t) (le - lb) * (size_t) E);
+            if (ssd_policy::ssd_env_flag("KEEP_DONE_LM", false)) str.one_piece = one_piece;
+            str.no_evict = stream_pic_no_evict(*this, [&](auto&& fn) {
+                for (const LmChunk& c : w) fn(c.pos0, c.T);
+            });
+            static const bool deep_ring_dpin = ssd_policy::ssd_env_flag("DEEP_RING", false);
+            struct DpinEnd {
+                Stage& g;
+                ~DpinEnd() {
+                    if (deep_ring_dpin && g.lm_release) {
+                        cudaStreamSynchronize(g.cs);
+                        g.m.prompt_keep_release_dpin(g.lb, g.le);
+                    }
+                }
+            } dpin_end{*this};
+            struct WaveJoin {
+                Stream& s;
+                ~WaveJoin() {
+                    s.wave_done.store(true, std::memory_order_release);
+                    stop_issuer(s);
+                }
+            } wjoin{str};
+            hb_total = 0;
+            hb_issued = 0;
+            start_m5_wave_issuer(*this, str);
+
+            std::vector<int32_t> m5_h_ids[2];
+            m5_h_ids[0].resize((size_t) K * (size_t) lw_cap * (size_t) kk);
+            m5_h_ids[1].resize((size_t) K * (size_t) lw_cap * (size_t) kk);
+            std::vector<int32_t> m5_cnt[2];
+            int cur_half = 0;
+
+            if (!run_snap_at(w[0].pos0)) run_snap_take(w[0].pos0);
+            for (int c = 0; c < K; ++c) ends[(size_t) c] = run_snap_new(w[(size_t) c].pos0 + w[(size_t) c].T);
+
+            if (lm_release && rel_ev.empty()) {
+                rel_ev.assign((size_t) (le - lb), nullptr);
+                for (auto& ev : rel_ev) cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+            }
+            std::deque<int64_t> rel_q;
+            auto release_done = [&](bool wait) {
+                while (!rel_q.empty()) {
+                    cudaEvent_t ev = rel_ev[(size_t) (rel_q.front() - lb)];
+                    if (wait) cudaEventSynchronize(ev);
+                    else if (cudaEventQuery(ev) != cudaSuccess) {
+                        cudaGetLastError();
+                        break;
+                    }
+                    m.prompt_keep_release(rel_q.front(), lm_release_dpin_only);
+                    rel_q.pop_front();
+                }
+            };
+
+            // If this stage's first layer is MoE (e.g. GPU 1 starting on an MoE layer), pre-route it once on entry R.
+            if (hp.is_moe(lb) && !m.last_ring_only(lb)) {
+                m5_cnt[cur_half].assign((size_t) E, 0);
+                for (int c = 0; c < K; ++c) {
+                    if (host) {
+                        lm_rows(0);
+                        if (!embed(c)) return m.fail(err, "token out of range");
+                    } else {
+                        lm_rows(c);
+                    }
+                    img_pos0 = w[(size_t) c].pos0;
+                    if (!route_m5_shortcut_chunk(*this, lb, c, K, w[(size_t) c].T, cur_half, m5_cnt[cur_half],
+                                                 m5_h_ids[cur_half].data() + (size_t) c * (size_t) lw_cap * (size_t) kk,
+                                                 &str, err))
+                        return false;
+                }
+            }
+
+            struct WaveSpan {
+                size_t s0, s1;
+                int32_t e0, e1;
+            };
+            auto push_waves = [&](int64_t il, const std::vector<int32_t>& ucnt,
+                                  const uint8_t* skip_e) -> std::vector<WaveSpan> {
+                std::vector<int32_t> U;
+                U.reserve((size_t) E);
+                for (int32_t e = 0; e < E; ++e) {
+                    if (ucnt[(size_t) e] <= 0) continue;
+                    if (skip_e && skip_e[(size_t) e]) continue;
+                    if (m.n_slots && m.resident[(size_t) il * (size_t) E + (size_t) e] >= 0) continue;
+                    U.push_back(e);
+                }
+                std::vector<WaveSpan> ws;
+                // the layer's waves go in together and the stream reads them itself: its look-ahead (m5_wave_prefetch_ssd) ends
+                // here, or it would read the experts that came through a bounce slot a second time
+                if (str.wave_pre_l.load(std::memory_order_relaxed) == (int) il) str.wave_pre_l.store(-1, std::memory_order_release);
+                size_t p = str.wave_pushed.load(std::memory_order_relaxed);
+                if (U.size() <= (size_t) ring_n) {
+                    const size_t s0 = p;
+                    for (int32_t e : U) str.seq[p++] = {(int32_t) il, e};
+                    str.wave_pushed.store(p, std::memory_order_release);
+                    hb_total.store(p, std::memory_order_relaxed);
+                    ws.push_back({s0, p, 0, E});
+                    return ws;
+                }
+                for (size_t u0 = 0; u0 < U.size(); u0 += (size_t) ring_n) {
+                    const size_t u1 = std::min(U.size(), u0 + (size_t) ring_n);
+                    const int32_t e0 = u0 == 0 ? 0 : U[u0];
+                    const int32_t e1 = u1 == U.size() ? E : U[u1];
+                    const size_t s0 = p;
+                    for (size_t j = u0; j < u1; ++j) str.seq[p++] = {(int32_t) il, U[j]};
+                    ws.push_back({s0, p, e0, e1});
+                }
+                str.wave_pushed.store(p, std::memory_order_release);
+                hb_total.store(p, std::memory_order_relaxed);
+                return ws;
+            };
+
+            const int cpu_sh_cfg = prompt_cpu_share_cfg();
+            static const bool wave_p_lru = [] {
+                const char* e = ssd_policy::ssd_env("PROMPT_LRU");
+                return e && e[0] == '1';
+            }();
+            static const double wave_fixed_frac = [] {
+                const char* e = ssd_policy::ssd_env("PROMPT_CPU_FRAC");
+                return e ? std::clamp(std::atof(e), 0.0, 1.0) : -1.0;
+            }();
+            size_t host_step = 0;
+            const size_t nx = (size_t) hp.ex();
+            const size_t hcn = (size_t) hp.hc * (size_t) n;
+            // Hoist multi-wave & window-batched MoE VRAM scratch buffers outside the per-layer loop so cudaFree
+            // never forces a device-wide sync barrier between layers (stalling issuer H2D copies).
+            float* vram_hxl = nullptr;
+            float* vram_acc = nullptr;
+            float* h_batch_wts = nullptr;
+            bool vram_hxl_tried = false, vram_acc_tried = false;
+            struct WaveVramGuard {
+                cudaStream_t s;
+                float*& a;
+                float*& b;
+                float*& hw;
+                ~WaveVramGuard() {
+                    if (a || b || hw) cudaStreamSynchronize(s);   // (cudaFreeHost does not say it waits for the GPU)
+                    if (a) { cudaFree(a); a = nullptr; }
+                    if (b) { cudaFree(b); b = nullptr; }
+                    if (hw) { host_free(hw); hw = nullptr; }
+                }
+            } wv_guard{s, vram_hxl, vram_acc, h_batch_wts};
+            std::vector<int32_t> batch_tok_seen;
+            std::vector<int32_t> tok_off((size_t) K + 1, 0);
+            for (int c = 0; c < K; ++c) tok_off[(size_t) c + 1] = tok_off[(size_t) c] + w[(size_t) c].T;
+            const int32_t T_tot = tok_off[(size_t) K];
+            auto try_wave_vram = [&](bool want_hxl, bool want_acc, size_t head_b) {
+                if ((!want_hxl || vram_hxl_tried) && (!want_acc || vram_acc_tried)) return;
+                const size_t hxl_tot = (size_t) K * (size_t) TM * nx;
+                size_t free_b = 0, tot_b = 0;
+                if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
+                    if (want_hxl && !vram_hxl_tried) {
+                        vram_hxl_tried = true;
+                        if (free_b > hxl_tot * sizeof(float) + head_b) {
+                            if (cudaMalloc(&vram_hxl, hxl_tot * sizeof(float)) == cudaSuccess)
+                                free_b -= hxl_tot * sizeof(float);
+                            else { cudaGetLastError(); vram_hxl = nullptr; }
+                        }
+                    }
+                    if (want_acc && !vram_acc_tried) {
+                        vram_acc_tried = true;
+                        if (free_b > hxl_tot * sizeof(float) + head_b) {
+                            if (cudaMalloc(&vram_acc, hxl_tot * sizeof(float)) != cudaSuccess) {
+                                cudaGetLastError();
+                                vram_acc = nullptr;
+                            }
+                        }
+                    }
+                } else {
+                    if (want_hxl) vram_hxl_tried = true;
+                    if (want_acc) vram_acc_tried = true;
+                }
+            };
+            for (int64_t il = lb; il < le && stopped_il < 0; ++il) {
+                if (lm_release) release_done(false);
+                const bool is_moe_l = hp.is_moe(il) && !m.last_ring_only(il);
+                const bool has_next_moe = (il + 1 < le) && hp.is_moe(il + 1) && !m.last_ring_only(il + 1);
+                const int next_half = 1 - cur_half;
+                if (has_next_moe) m5_cnt[next_half].assign((size_t) E, 0);
+
+                // Opt-in STRATA_SSD_PROMPT_CPU_SHARE in m5_wave: peel lightest already-RAM-resident non-VRAM experts
+                // onto the CPU pool BEFORE push_waves so they never consume PCIe bandwidth or ring slots (and can
+                // collapse 2-wave layers down to 1 wave, eliminating the multi-wave host dm staging bounce).
+                std::vector<Stream::WaveCpuItem> wave_cpu_items;
+                std::vector<uint8_t> wave_cpu_is;
+                std::vector<int> wave_held_slots;
+                struct WaveHoldGuard {
+                    Engine::Impl& m;
+                    std::vector<int>& slots;
+                    Stream& str;
+                    void release() {
+                        str.wave_cpu = nullptr;
+                        str.wave_cpu_is = nullptr;
+                        if (slots.empty() || !m.rio) return;
+                        std::lock_guard<std::mutex> lk(m.rio->mu);
+                        for (const int si : slots)
+                            if (m.rio->hold[(size_t) si] > 0) --m.rio->hold[(size_t) si];
+                        slots.clear();
+                    }
+                    ~WaveHoldGuard() { release(); }
+                } wave_hold{m, wave_held_slots, str};
+                if (is_moe_l && cpu_sh_cfg > 0 && m.rio && m.pool && !m.imx && TM <= 8192) {
+                    const kc::NativeFmt& f = L[(size_t) il].fmt;
+                    const int32_t max_cnt = cpu_sh_cfg > 1 ? cpu_sh_cfg : 64;
+                    std::vector<int32_t> ccnt((size_t) K * (size_t) E, 0);
+                    for (int c = 0; c < K; ++c) {
+                        const int32_t* hi = m5_h_ids[cur_half].data() + (size_t) c * (size_t) lw_cap * (size_t) kk;
+                        const int Rc = w[(size_t) c].T * kk;
+                        int32_t* cc = ccnt.data() + (size_t) c * (size_t) E;
+                        for (int i = 0; i < Rc; ++i) {
+                            const int e = hi[i];
+                            if (e >= 0 && e < E) ++cc[e];
+                        }
+                    }
+                    struct WaveCand {
+                        double tot_units;
+                        int32_t tot_cnt, e;
+                        const uint8_t *g, *u, *d;
+                        int rio_slot;
+                        bool from_lend;
+                    };
+                    std::vector<WaveCand> cands;
+                    std::vector<int32_t> rio_check;
+                    int n_nonvram = 0, n_ssd = 0;
+                    auto add_cand = [&](int32_t e, const uint8_t* g, const uint8_t* u, const uint8_t* d,
+                                        int rio_slot, bool from_lend) {
+                        int32_t max_c = 0;
+                        double tu = 0.0;
+                        for (int c = 0; c < K; ++c) {
+                            const int32_t cv = ccnt[(size_t) c * (size_t) E + (size_t) e];
+                            if (cv > 0) {
+                                if (cv > max_c) max_c = cv;
+                                tu += ssd_share_units(cv);
+                            }
+                        }
+                        if (max_c > 0 && max_c <= max_cnt)
+                            cands.push_back({tu, m5_cnt[cur_half][(size_t) e], e, g, u, d, rio_slot, from_lend});
+                    };
+                    for (int32_t e = 0; e < E; ++e) {
+                        if (m5_cnt[cur_half][(size_t) e] <= 0) continue;
+                        if (m.n_slots && m.resident[(size_t) il * (size_t) E + (size_t) e] >= 0) continue;
+                        ++n_nonvram;
+                        const int64_t key = il * (int64_t) E + e;
+                        const Engine::Impl::Src sr = m.src(key);
+                        if (sr.pinned) {
+                            const bool one = sr.u == sr.g + f.up_off && sr.d == sr.g + f.down_off;
+                            add_cand(e, sr.g, one ? nullptr : sr.u, one ? nullptr : sr.d, -1, false);
+                        } else if (const uint8_t* lp = m.lend_buf_ptr(key); lp) {
+                            add_cand(e, lp, nullptr, nullptr, -1, true);
+                        } else if (m.on_ssd(key)) {
+                            rio_check.push_back(e);
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(m.rio->mu);
+                        for (const int32_t e : rio_check) {
+                            const int64_t key = il * (int64_t) E + e;
+                            auto it = m.rio->where.find(key);
+                            if (it == m.rio->where.end()) {
+                                ++n_ssd;
+                                continue;
+                            }
+                            const int si = it->second;
+                            const auto& slc = m.rio->cs[(size_t) si];
+                            if ((slc.h && (!slc.h->done.load(std::memory_order_acquire) || slc.h->error.load())) ||
+                                (slc.eblock >= 0 && m.rio->elastic_parked[(size_t) slc.eblock])) {
+                                ++n_ssd;
+                                continue;
+                            }
+                            add_cand(e, slc.p, nullptr, nullptr, si, false);
+                        }
+                        std::sort(cands.begin(), cands.end(), [](const WaveCand& a, const WaveCand& b) {
+                            if (a.tot_units != b.tot_units) return a.tot_units < b.tot_units;
+                            return a.tot_cnt != b.tot_cnt ? a.tot_cnt < b.tot_cnt : a.e < b.e;
+                        });
+                        const double bytes = (double) f.bytes;
+                        const double link = ssd_share_link > 0.0 ? ssd_share_link : 8.0e6;
+                        const double rate0 = m.share_cpu_rate.load(std::memory_order_relaxed);
+                        const double eff_cpu = (rate0 > 0.0 ? rate0 : 50.0e6) / (m.stages.size() > 1 ? 2.0 : 1.0);
+                        const double ssd0 = m.share_ssd_rate.load(std::memory_order_relaxed);
+                        const double ssd_rate = ssd0 > 0.0 ? ssd0 : 2.5e6;
+                        const double g_step = bytes / link;
+                        const double g_ssd = (double) n_ssd * bytes / ssd_rate;
+                        const double gpu_chunk_ms =
+                            m5_wave_gpu_ms > 0.0 ? m5_wave_gpu_ms : std::max(4.0, (double) TM * (double) kk * 0.002);
+                        std::vector<size_t> picked;
+                        if (wave_fixed_frac >= 0.0) {
+                            const size_t n_take = std::min(cands.size(), (size_t) std::llround(wave_fixed_frac * (double) cands.size()));
+                            picked.reserve(n_take);
+                            for (size_t i = 0; i < n_take; ++i) picked.push_back(i);
+                        } else if (!cands.empty()) {
+                            std::vector<double> ch_cpu((size_t) K, 0.0);
+                            int rem_gpu = n_nonvram;
+                            // Allow slightly higher per-chunk budget when offloading can collapse a 2-wave layer -> 1 wave
+                            const bool can_collapse = n_nonvram > ring_n && (n_nonvram - (int) cands.size()) <= ring_n;
+                            const double ch_frac = can_collapse ? 0.90 : 0.70;
+                            const double ch_bud = ch_frac * gpu_chunk_ms;
+                            for (size_t i = 0; i < cands.size(); ++i) {
+                                const WaveCand& cd = cands[i];
+                                const double c0_stream = 0.65 * std::max((double) std::min(rem_gpu, ring_n) * g_step, g_ssd);
+                                const double bud0 = (K == 1 || rem_gpu <= ring_n) ? std::max(ch_bud, c0_stream) : ch_bud;
+                                bool fits = true;
+                                for (int c = 0; c < K; ++c) {
+                                    const int32_t cv = ccnt[(size_t) c * (size_t) E + (size_t) cd.e];
+                                    if (cv <= 0) continue;
+                                    const double add_ms = ssd_share_units(cv) * bytes / eff_cpu;
+                                    const double lim = (c == 0) ? bud0 : ch_bud;
+                                    if (ch_cpu[(size_t) c] + add_ms > lim) {
+                                        fits = false;
+                                        break;
+                                    }
+                                }
+                                if (!fits) continue;
+                                for (int c = 0; c < K; ++c) {
+                                    const int32_t cv = ccnt[(size_t) c * (size_t) E + (size_t) cd.e];
+                                    if (cv > 0) ch_cpu[(size_t) c] += ssd_share_units(cv) * bytes / eff_cpu;
+                                }
+                                picked.push_back(i);
+                                --rem_gpu;
+                            }
+                        }
+                        if (!picked.empty()) {
+                            wave_cpu_is.assign((size_t) E, 0);
+                            wave_cpu_items.reserve(picked.size());
+                            for (const size_t pi : picked) {
+                                const WaveCand& cd = cands[pi];
+                                const int64_t key = il * (int64_t) E + cd.e;
+                                if (cd.rio_slot >= 0) {
+                                    ++m.rio->hold[(size_t) cd.rio_slot];
+                                    wave_held_slots.push_back(cd.rio_slot);
+                                    if (wave_p_lru) {
+                                        m.rio->cs[(size_t) cd.rio_slot].tick = ++m.rio->clock;
+                                        if (cd.tot_cnt >= 4 || (m.strong_prob_pct() > 0 && m.rio->cs[(size_t) cd.rio_slot].strong_tick == 0))
+                                            m.rio->cs[(size_t) cd.rio_slot].strong_tick = ++m.rio->strong_clock;
+                                    }
+                                    m.rio->rec_cached.fetch_add(1, std::memory_order_relaxed);
+                                    m.ctr('q', key);
+                                } else if (cd.from_lend) {
+                                    m.rio->rec_cached.fetch_add(1, std::memory_order_relaxed);
+                                    m.ctr('L', key);
+                                }
+                                wave_cpu_is[(size_t) cd.e] = 1;
+                                wave_cpu_items.push_back({cd.e, cd.g, cd.u, cd.d});
+                            }
+                            std::sort(wave_cpu_items.begin(), wave_cpu_items.end(),
+                                      [](const Stream::WaveCpuItem& a, const Stream::WaveCpuItem& b) { return a.e < b.e; });
+                            str.wave_cpu = &wave_cpu_items;
+                            str.wave_cpu_is = wave_cpu_is.data();
+                        }
+                    }
+                }
+
+                std::vector<WaveSpan> waves;
+                if (is_moe_l) waves = push_waves(il, m5_cnt[cur_half], wave_cpu_is.empty() ? nullptr : wave_cpu_is.data());
+
+                // Opt-in STRATA_M5_WAVE_BATCH_MOE=1: the window's K chunks through a layer's MoE at once, in three passes.
+                // Pass 1: every chunk's attention and hy4_moe_in -> vram_hxl (the GDP projections stay in the wcache).
+                // Pass 2: one MMQ pass over the rows of all K chunks: each expert gathered and read once (str.hold = false).
+                // Pass 3: every chunk's FFN mix_in, shared expert (its weights stay in the wcache), hy4_moe_out, mix_out and
+                // next route.
+                bool use_batch_moe = m5_wave_batch_moe_on() && is_moe_l && K >= 2 && !m.imx &&
+                                     (bool) L[(size_t) il].r_down && L[(size_t) il].fmt.non_gated &&
+                                     !L[(size_t) il].fmt.mixed_gu();
+                if (use_batch_moe) {
+                    try_wave_vram(true, true, 192ull << 20);
+                    if (!vram_hxl || !vram_acc) use_batch_moe = false;
+                    if (use_batch_moe && !h_batch_wts) {
+                        h_batch_wts = static_cast<float*>(host_buf((size_t) K * (size_t) lw_cap * (size_t) kk * sizeof(float)));
+                        if (!h_batch_wts) use_batch_moe = false;
+                    }
+                }
+                if (use_batch_moe) {
+                    const Layer& l = L[(size_t) il];
+                    const kc::NativeFmt& f = l.fmt;
+                    const int nf = (int) hp.ff_exp(il);
+                    // Kick off cur_half lw_wts D2H before Pass 1 so it runs behind the K attention chunks.
+                    const size_t cur_wts_cnt = (size_t) K * (size_t) lw_cap * (size_t) kk;
+                    cudaMemcpyAsync(h_batch_wts, lw_wts + (size_t) cur_half * cur_wts_cnt,
+                                    cur_wts_cnt * sizeof(float), cudaMemcpyDeviceToHost, s);
+                    if (!sh_ev[0])
+                        for (cudaEvent_t& e : sh_ev)
+                            if (cudaEventCreate(&e) != cudaSuccess) return m.fail(err, "mistral5 batch MoE events");
+                    cudaEventRecord(sh_ev[0], s);
+
+                    // ---- Pass 1: attention + hy4_moe_in for all K chunks
+                    for (int c = 0; c < K; ++c) {
+                        if (m.stop_asked()) {
+                            stopped_il = il;
+                            stopped_c = c;
+                            break;
+                        }
+                        const int T = w[(size_t) c].T;
+                        int set = c;
+                        if (host) {
+                            set = (int) (host_step++ % (size_t) NS);
+                            lm_rows(set);
+                            if (il == lb) {
+                                cudaStreamWaitEvent(s, lm_dn_ev[(size_t) set], 0);
+                                if (!embed(c)) return m.fail(err, "token out of range");
+                            } else {
+                                cudaStreamWaitEvent(lm_cs[0], lm_dn_ev[(size_t) set], 0);
+                                rows_copy(c, set, true, lm_cs[0]);
+                                cudaEventRecord(lm_up_ev[(size_t) set], lm_cs[0]);
+                                cudaStreamWaitEvent(s, lm_up_ev[(size_t) set], 0);
+                            }
+                        } else {
+                            lm_rows(c);
+                        }
+                        hb_il = (int) il;
+                        hb_c = c;
+                        if (!prompt_layer((int) il, T, w[(size_t) c].pos0, str, err, 1)) return false;
+                        if (ends[(size_t) c]) run_snap_layer(il, *ends[(size_t) c]);
+                        hy4_moe_in((int) il, T, m5_sc_x);
+                        cudaMemcpyAsync(vram_hxl + (size_t) tok_off[(size_t) c] * nx, hxl,
+                                        (size_t) T * nx * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                        if (host) {
+                            cudaEventRecord(lm_done_ev[(size_t) set], s);
+                            cudaStreamWaitEvent(lm_cs[1], lm_done_ev[(size_t) set], 0);
+                            rows_copy(c, set, false, lm_cs[1]);
+                            cudaEventRecord(lm_dn_ev[(size_t) set], lm_cs[1]);
+                        }
+                    }
+
+                    // ---- Pass 2: ONE window-batched MMQ pass across all K chunks (+ parallel CPU share)
+                    if (stopped_il < 0) {
+                        const auto t_moe0 = clk::now();
+                        if (cudaEventSynchronize(sh_ev[0]) != cudaSuccess)
+                            return m.fail(err, "mistral5 batch MoE weights D2H failed");
+                        cudaMemsetAsync(vram_acc, 0, (size_t) T_tot * nx * sizeof(float), s);
+                        if (m5_wave_ev_pend && ssd_sh_ev[0] && ssd_sh_ev[1]) {
+                            if (cudaEventQuery(ssd_sh_ev[1]) == cudaSuccess) {
+                                float ms = 0.0f;
+                                if (cudaEventElapsedTime(&ms, ssd_sh_ev[0], ssd_sh_ev[1]) == cudaSuccess && ms > 0.2f) {
+                                    const double per_c = (double) ms / (double) m5_wave_ev_k;   // (its window's chunks)
+                                    m5_wave_gpu_ms = m5_wave_gpu_ms > 0.0 ? m5_wave_gpu_ms + 0.3 * (per_c - m5_wave_gpu_ms) : per_c;
+                                }
+                                m5_wave_ev_pend = false;
+                            } else {
+                                cudaGetLastError();
+                            }
+                        }
+                        if (cpu_sh_cfg > 0 && !ssd_sh_ev[0])
+                            for (cudaEvent_t& e : ssd_sh_ev)
+                                if (cudaEventCreate(&e) != cudaSuccess) return m.fail(err, "mistral5 batch MoE timing events");
+
+                        std::vector<int32_t> tot_cnt((size_t) E, 0);
+                        for (int c = 0; c < K; ++c) {
+                            const int32_t* hi = m5_h_ids[cur_half].data() + (size_t) c * (size_t) lw_cap * (size_t) kk;
+                            const int Rc = w[(size_t) c].T * kk;
+                            m.trace_route(1000 + (int) il, w[(size_t) c].T, kk, hi);
+                            for (int i = 0; i < Rc; ++i) {
+                                const int e = hi[i];
+                                if (e < 0 || e >= E) return m.fail(err, "router produced expert " + std::to_string(e));
+                                ++tot_cnt[(size_t) e];
+                            }
+                        }
+                        std::vector<int32_t> e_off((size_t) E + 1, 0);
+                        for (int e = 0; e < E; ++e) e_off[(size_t) e + 1] = e_off[(size_t) e] + tot_cnt[(size_t) e];
+                        const int32_t R_tot = e_off[(size_t) E];
+                        std::vector<int32_t> all_gt((size_t) R_tot);
+                        std::vector<float> all_wt((size_t) R_tot);
+                        {
+                            std::vector<int32_t> fill(e_off.begin(), e_off.begin() + E);
+                            for (int c = 0; c < K; ++c) {
+                                const int32_t base_gt = tok_off[(size_t) c];
+                                const int32_t* hi = m5_h_ids[cur_half].data() + (size_t) c * (size_t) lw_cap * (size_t) kk;
+                                const float* hw = h_batch_wts + (size_t) c * (size_t) lw_cap * (size_t) kk;
+                                const int Rc = w[(size_t) c].T * kk;
+                                for (int i = 0; i < Rc; ++i) {
+                                    const int e = hi[i];
+                                    const int32_t pos = fill[(size_t) e]++;
+                                    all_gt[(size_t) pos] = base_gt + i / kk;
+                                    all_wt[(size_t) pos] = hw[i];
+                                }
+                            }
+                        }
+
+                        // Parallel CPU share over all K chunks combined (runs concurrently with GPU waves)
+                        int32_t R_cpu_tot = 0;
+                        double cpu_units_tot = 0.0;
+                        for (const auto& wi_c : wave_cpu_items) {
+                            const int32_t ce = tot_cnt[(size_t) wi_c.e];
+                            if (ce > 0) {
+                                R_cpu_tot += ce;
+                                cpu_units_tot += ssd_share_units(ce);
+                            }
+                        }
+                        double cpu_ms = 0.0;
+                        std::vector<int32_t> cpu_row_gt;
+                        std::vector<float> cpu_row_wt;
+                        std::future<bool> cpu_fut;   // after what its thread uses: a future from std::async waits for it when destroyed
+                        if (R_cpu_tot > 0) {
+                            const int64_t need_cx = std::max<int64_t>(TM, ((int64_t) T_tot * (int64_t) nx + n - 1) / n);
+                            if (h_cx_rows < need_cx) {
+                                if (sh_ev[2]) cudaEventSynchronize(sh_ev[2]);
+                                host_free(h_cx);
+                                h_cx_rows = 0;
+                                if (!(h_cx = static_cast<float*>(host_buf((size_t) need_cx * n * sizeof(float)))))
+                                    return m.fail(err, "mistral5 batch CPU-share rows (out of memory)");
+                                h_cx_rows = need_cx;
+                            }
+                            const int64_t need_cdm = std::max<int64_t>(TM, ((int64_t) R_cpu_tot * (int64_t) nx + n - 1) / n);   // (rows of n floats)
+                            if (h_cdm_rows < need_cdm) {
+                                if (sh_cdm_pend && sh_ev[1]) {
+                                    cudaEventSynchronize(sh_ev[1]);
+                                    sh_cdm_pend = false;
+                                }
+                                host_free(h_cdm);
+                                h_cdm_rows = 0;
+                                if (!(h_cdm = static_cast<float*>(host_buf((size_t) need_cdm * n * sizeof(float)))))
+                                    return m.fail(err, "mistral5 batch CPU-share expert rows (out of memory)");
+                                h_cdm_rows = need_cdm;
+                            }
+                            if (s2 && fork_ev) {
+                                cudaEventRecord(fork_ev, s);
+                                cudaStreamWaitEvent(s2, fork_ev, 0);
+                                cudaMemcpyAsync(h_cx, vram_hxl, (size_t) T_tot * nx * sizeof(float), cudaMemcpyDeviceToHost, s2);
+                                cudaEventRecord(sh_ev[2], s2);
+                            } else {
+                                cudaMemcpyAsync(h_cx, vram_hxl, (size_t) T_tot * nx * sizeof(float), cudaMemcpyDeviceToHost, s);
+                                cudaEventRecord(sh_ev[2], s);
+                            }
+                            cpu_row_gt.reserve((size_t) R_cpu_tot);
+                            cpu_row_wt.reserve((size_t) R_cpu_tot);
+                            for (const auto& wi_c : wave_cpu_items) {
+                                const int32_t o0 = e_off[(size_t) wi_c.e], ce = tot_cnt[(size_t) wi_c.e];
+                                for (int32_t q = 0; q < ce; ++q) {
+                                    cpu_row_gt.push_back(all_gt[(size_t) (o0 + q)]);
+                                    cpu_row_wt.push_back(all_wt[(size_t) (o0 + q)]);
+                                }
+                            }
+                            const bool wait_cdm = sh_cdm_pend;
+                            sh_cdm_pend = false;
+                            const double bytes = (double) f.bytes;
+                            cpu_fut = std::async(std::launch::async, [this, &f, &wave_cpu_items, &tot_cnt, &cpu_row_gt, &cpu_ms, T_tot, nx, bytes, cpu_units_tot, wait_cdm]() -> bool {
+                                const auto tc = clk::now();
+                                cudaSetDevice(dev);
+                                std::vector<int32_t> tok_to_q((size_t) T_tot, -1);
+                                std::vector<int32_t> qidx;
+                                qidx.reserve((size_t) T_tot);
+                                for (const int32_t gt : cpu_row_gt) {
+                                    if (tok_to_q[(size_t) gt] < 0) {
+                                        tok_to_q[(size_t) gt] = (int32_t) qidx.size();
+                                        qidx.push_back(gt);
+                                    }
+                                }
+                                if (cact.size() < qidx.size() * kc::kNativeActBytes)
+                                    cact.resize(qidx.size() * kc::kNativeActBytes);
+                                std::vector<kc::ExpertJobMulti> jobs;
+                                jobs.reserve(wave_cpu_items.size() * 4);
+                                int32_t crow = 0;
+                                for (const auto& wi_c : wave_cpu_items) {
+                                    const int32_t ce = tot_cnt[(size_t) wi_c.e];
+                                    for (int32_t q0 = 0; q0 < ce; q0 += kc::MAXT) {
+                                        kc::ExpertJobMulti jb;
+                                        jb.blob = wi_c.g;
+                                        jb.up = wi_c.u;
+                                        jb.down = wi_c.d;
+                                        jb.nt = std::min<int32_t>(kc::MAXT, ce - q0);
+                                        for (int qi = 0; qi < jb.nt; ++qi) {
+                                            const int32_t r_idx = crow + q0 + qi;
+                                            const int32_t qslot = tok_to_q[(size_t) cpu_row_gt[(size_t) r_idx]];
+                                            jb.nact[qi] = cact.data() + (size_t) qslot * kc::kNativeActBytes;
+                                            jb.out[qi] = h_cdm + (size_t) r_idx * nx;
+                                        }
+                                        jobs.push_back(jb);
+                                    }
+                                    crow += ce;
+                                }
+                                if (cudaEventSynchronize(sh_ev[2]) != cudaSuccess) return false;
+                                const auto tw0 = clk::now();
+                                struct QCtx {
+                                    const kc::NativeFmt* f;
+                                    const float* h_cx;
+                                    uint8_t* cact;
+                                    const int32_t* qidx;
+                                    int nq, nx;
+                                } qctx{&f, h_cx, cact.data(), qidx.data(), (int) qidx.size(), (int) nx};
+                                // (h_cdm's last rows have left it before the pool is taken, as moe_prompt's share)
+                                if (wait_cdm && sh_ev[1] && cudaEventSynchronize(sh_ev[1]) != cudaSuccess) return false;
+                                std::lock_guard<std::mutex> lk(m.pool_mu);
+                                const auto tp = clk::now();
+                                if (qctx.nq >= 32) {
+                                    constexpr int kQChunk = 16;
+                                    const int ntasks = (qctx.nq + kQChunk - 1) / kQChunk;
+                                    m.pool->run_tasks(
+                                        [](void* a, int ti) {
+                                            const auto* c = static_cast<const QCtx*>(a);
+                                            const int i0 = ti * 16, i1 = std::min(c->nq, i0 + 16);
+                                            for (int i = i0; i < i1; ++i) {
+                                                const int gt = c->qidx[i];
+                                                kc::native_quant_act(*c->f, c->h_cx + (size_t) gt * c->nx,
+                                                                     c->cact + (size_t) i * kc::kNativeActBytes);
+                                            }
+                                        },
+                                        &qctx, ntasks);
+                                } else {
+                                    for (int i = 0; i < qctx.nq; ++i) {
+                                        const int gt = qidx[(size_t) i];
+                                        kc::native_quant_act(f, h_cx + (size_t) gt * nx, cact.data() + (size_t) i * kc::kNativeActBytes);
+                                    }
+                                }
+                                m.pool->run_split_multi_native(f, jobs.data(), (int) jobs.size());
+                                const double work_ms = ms_since(tw0);
+                                const double pool_ms = ms_since(tp);
+                                cpu_ms = ms_since(tc);
+                                if (pool_ms > 0.5 && cpu_units_tot > 0.0) {
+                                    const double v = cpu_units_tot * bytes / work_ms;
+                                    const double r = m.share_cpu_rate.load(std::memory_order_relaxed);
+                                    m.share_cpu_rate.store(r > 0.0 ? r + 0.3 * (v - r) : v, std::memory_order_relaxed);
+                                }
+                                return true;
+                            });
+                        }
+
+                        // Compute safe per-group row cap bounded by cap_grp, mb.rows, and mb.grp_cap
+                        int64_t batch_cap = std::min<int64_t>(mb.cap_grp > 0 ? mb.cap_grp : mb.rows, mb.rows);
+                        if (mb.grp_cap > (size_t) (kGroup + 18))
+                            batch_cap = std::min<int64_t>(batch_cap, (int64_t) ((mb.grp_cap - (size_t) (kGroup + 18)) / 5));
+                        if (batch_cap < 1) batch_cap = 1;
+                        if ((int32_t) batch_tok_seen.size() < T_tot) batch_tok_seen.assign((size_t) T_tot, -1);
+
+                        const size_t gu_half = mmq::matrix_bytes(f.gu_type, nf, (int64_t) nx);
+                        const size_t d_bytes = mmq::matrix_bytes(f.d_type, (int64_t) nx, nf);
+                        const size_t gub = gu_half, db = d_bytes;
+                        static const bool fused_act_mmq = [] {
+                            const char* e = std::getenv("STRATA_M5_PREFILL_FUSED_ACT");
+                            return !(e && e[0] == '0');
+                        }();
+
+                        auto run_batch_slice = [&](const int32_t* grp_e, int ngx, const int32_t* seg_off, const int32_t* seg_cnt) -> bool {
+                            int32_t nr = 0, maxr = 0;
+                            for (int q = 0; q < ngx; ++q) {
+                                nr += seg_cnt[q];
+                                if (seg_cnt[q] > maxr) maxr = seg_cnt[q];
+                            }
+                            if (nr <= 0) return true;
+                            if (str.h_grp_pend) {
+                                if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "mistral5 batch h_grp sync failed");
+                                str.h_grp_pend = false;
+                            }
+                            int32_t* src_h = h_grp;
+                            int32_t* rel_h = src_h + nr;
+                            int32_t* agt_h = rel_h + (kGroup + 1);
+                            int32_t r_cur = 0;
+                            for (int q = 0; q <= kGroup; ++q) {
+                                rel_h[q] = r_cur;
+                                if (q < ngx) r_cur += seg_cnt[q];
+                            }
+                            // Build deterministic per-token CSR lists in ascending expert order
+                            int32_t n_active = 0;
+                            int32_t rr = 0;
+                            for (int q = 0; q < ngx; ++q) {
+                                const int32_t o0 = seg_off[q], cnt_q = seg_cnt[q];
+                                for (int32_t k_i = 0; k_i < cnt_q; ++k_i, ++rr) {
+                                    const int32_t gt = all_gt[(size_t) (o0 + k_i)];
+                                    src_h[rr] = gt;
+                                    if (batch_tok_seen[(size_t) gt] < 0) {
+                                        batch_tok_seen[(size_t) gt] = n_active;
+                                        agt_h[n_active++] = gt;
+                                    }
+                                }
+                            }
+                            int32_t* goff_h = agt_h + n_active;
+                            int32_t* grow_h = goff_h + (n_active + 1);
+                            float* gwt_h = reinterpret_cast<float*>(grow_h + nr);
+                            std::fill(goff_h, goff_h + n_active + 1, 0);
+                            for (int32_t r = 0; r < nr; ++r) ++goff_h[batch_tok_seen[(size_t) src_h[r]] + 1];
+                            for (int32_t u = 0; u < n_active; ++u) goff_h[u + 1] += goff_h[u];
+                            std::vector<int32_t> fill_u(goff_h, goff_h + n_active);
+                            rr = 0;
+                            for (int q = 0; q < ngx; ++q) {
+                                const int32_t o0 = seg_off[q], cnt_q = seg_cnt[q];
+                                for (int32_t k_i = 0; k_i < cnt_q; ++k_i, ++rr) {
+                                    const int32_t gt = all_gt[(size_t) (o0 + k_i)];
+                                    const int32_t u = batch_tok_seen[(size_t) gt];
+                                    const int32_t pos = fill_u[(size_t) u]++;
+                                    grow_h[pos] = rr;
+                                    gwt_h[pos] = all_wt[(size_t) (o0 + k_i)];
+                                }
+                            }
+                            for (int32_t u = 0; u < n_active; ++u) batch_tok_seen[(size_t) agt_h[u]] = -1;
+                            const size_t words = (size_t) (nr + (kGroup + 1) + n_active + (n_active + 1) + 2 * nr);
+                            cudaMemcpyAsync(mb.grp, h_grp, words * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+                            cudaEventRecord(ev, s);
+                            str.h_grp_pend = true;
+                            const int32_t* d_src_g = mb.grp;
+                            const int32_t* d_rel_g = d_src_g + nr;
+                            const int32_t* d_agt = d_rel_g + (kGroup + 1);
+                            const int32_t* d_goff = d_agt + n_active;
+                            const int32_t* d_grow = d_goff + (n_active + 1);
+                            const float* d_gwt = reinterpret_cast<const float*>(d_grow + nr);
+
+                            mmq::quantize(vram_hxl, d_src_g, mb.xq, f.gu_type, (int64_t) nx, (int64_t) nx, nr, s);
+                            mmq::Product gu;
+                            gu.w = mb.grp_gu;
+                            gu.type = f.gu_type;
+                            gu.w_rows = nf;
+                            gu.w_cols = (int64_t) nx;
+                            gu.expert_bytes = gub;
+                            gu.n = ngx;
+                            gu.xq = mb.xq;
+                            gu.bounds = d_rel_g;
+                            gu.ids = mb.ident;
+                            gu.total_rows = nr;
+                            gu.max_rows = maxr;
+                            gu.dst = mb.gu;
+                            gu.ld_dst = mb.ld_gu;
+                            mq->run(gu, s);
+                            if (fused_act_mmq && f.d_type == 39 /* GGML_TYPE_MXFP4 */ && (nf & 3) == 0) {
+                                m5_clamped_relu2_quant_mmq_d4(mb.gu, mb.ld_gu, mb.hq, nr, nf, f.relu2_clamp, s);
+                            } else {
+                                float* dst_act = mb.hb ? mb.hb : mb.gu;
+                                if (mb.ld_gu == nf)
+                                    m5_clamped_relu2(mb.gu, dst_act, (int64_t) nr * nf, f.relu2_clamp, s);
+                                else
+                                    m5_clamped_relu2_strided(mb.gu, mb.ld_gu, dst_act, mb.hb ? nf : mb.ld_gu, nr, nf, f.relu2_clamp, s);
+                                mmq::quantize(dst_act, nullptr, mb.hq, f.d_type, nf, mb.hb ? nf : mb.ld_gu, nr, s);
+                            }
+                            mmq::Product dn;
+                            dn.w = mb.grp_d;
+                            dn.type = f.d_type;
+                            dn.w_rows = (int64_t) nx;
+                            dn.w_cols = nf;
+                            dn.expert_bytes = db;
+                            dn.n = ngx;
+                            dn.xq = mb.hq;
+                            dn.bounds = d_rel_g;
+                            dn.ids = mb.ident;
+                            dn.total_rows = nr;
+                            dn.max_rows = maxr;
+                            dn.dst = mb.dm;
+                            dn.ld_dst = (int64_t) nx;
+                            mq->run(dn, s);
+                            m5_wave_group_accum(mb.dm, d_agt, d_goff, d_grow, d_gwt, vram_acc, n_active, (int) nx, s);
+                            (void) grp_e;
+                            return true;
+                        };
+
+                        const bool time_gpu = cpu_sh_cfg > 0 && !m5_wave_ev_pend && ssd_sh_ev[0] && ssd_sh_ev[1];
+                        if (time_gpu) {
+                            ssd_sh_pend_bytes = 0.0;
+                            cudaEventRecord(ssd_sh_ev[0], s);
+                        }
+                        for (size_t wi = 0; wi < waves.size(); ++wi) {
+                            str.k = waves[wi].s0;
+                            str.wave_end = waves[wi].s1;
+                            str.hold = false;   // Every expert is visited ONCE across all K chunks -> release ring slots immediately!
+                            const size_t kend = waves[wi].s1;
+                            mmq::GatherGroup gg;
+                            int gslots[kGroup];
+                            int gn = 0;
+                            int32_t grp_e[kGroup], seg_off[kGroup], seg_cnt[kGroup];
+                            int ngx = 0;
+                            int64_t grp_rows = 0;
+                            auto flush_gather = [&]() {
+                                if (gg.n <= gg.first) return;
+                                if (gn > 0) cudaStreamWaitEvent(s, copied[(size_t) gslots[gn - 1]], 0);
+                                for (int i = 0; i + 1 < gn; ++i) cudaStreamWaitEvent(s, copied[(size_t) gslots[i]], 0);
+                                if (!mmq::gather_native_group_nongated(gg, gu_half, f.down_off, d_bytes, mb.grp_gu, gub, mb.grp_d, db, s))
+                                    for (int i = gg.first; i < gg.n; ++i) {
+                                        const uint8_t* b = gg.blob[i];
+                                        mmq::gather_native_nongated(b, gu_half, b + f.down_off, d_bytes, mb.grp_gu + (size_t) i * gub,
+                                                                    mb.grp_d + (size_t) i * db, s);
+                                    }
+                                if (gn > 0) {
+                                    const int rel = gslots[gn - 1];
+                                    cudaEventRecord(used[(size_t) rel], s);
+                                    for (int i = 0; i < gn; ++i) used_of[(size_t) gslots[i]] = rel;
+                                }
+                                gn = 0;
+                                gg.first = gg.n;
+                            };
+                            auto dispatch_group = [&]() -> bool {
+                                if (ngx <= 0) return true;
+                                flush_gather();
+                                gg = mmq::GatherGroup{};
+                                str.consumed.store(str.k, std::memory_order_release);
+                                cudaMemsetAsync(mb.grp_gu + (size_t) ngx * gub, 0, kMmqTail, s);
+                                cudaMemsetAsync(mb.grp_d + (size_t) ngx * db, 0, kMmqTail, s);
+                                const bool ok = run_batch_slice(grp_e, ngx, seg_off, seg_cnt);
+                                ngx = 0;
+                                grp_rows = 0;
+                                return ok;
+                            };
+                            auto release_to = [&](int32_t e_stop) {
+                                while (str.k < kend && str.seq[str.k].e < e_stop) {
+                                    if (gn > 0) flush_gather();
+                                    const int sl = (int) (str.k % (size_t) ring_n);
+                                    cudaEventRecord(used[(size_t) sl], s);
+                                    used_of[(size_t) sl] = sl;
+                                    ++str.k;
+                                    if (gn == 0) str.consumed.store(str.k, std::memory_order_release);
+                                }
+                            };
+                            for (int32_t e = waves[wi].e0; e < waves[wi].e1; ++e) {
+                                const int32_t ce = tot_cnt[(size_t) e];
+                                if (ce <= 0) continue;
+                                if (!wave_cpu_is.empty() && wave_cpu_is[(size_t) e]) continue;
+                                release_to(e);
+                                // a full group first, before this expert's ring slot is taken: dispatch_group gives the issuer
+                                // back every slot below str.k, and a slot not gathered yet must not be among them
+                                if (ngx == kGroup || (ngx > 0 && grp_rows + ce > batch_cap)) {
+                                    if (!dispatch_group()) return false;
+                                }
+                                const uint8_t* blob;
+                                int stream_sl = -1;
+                                if (str.k < kend && str.seq[str.k].e == e) {
+                                    stream_sl = (int) (str.k % (size_t) ring_n);
+                                    str.wait_issued(str.k + 1);
+                                    blob = ring + (size_t) stream_sl * ring_stride;
+                                    ++str.k;
+                                    st.streamed++;
+                                } else {
+                                    const int32_t slot = m.resident[(size_t) il * E + e];
+                                    if (slot < 0) return m.fail(err, "an expert is neither resident nor streamed");
+                                    blob = m.slot_ptr(slot);
+                                }
+                                if (ce > batch_cap) {   // (on its own: any open group has just left)
+                                    gg.blob[0] = blob;
+                                    gg.n = 1;
+                                    if (stream_sl >= 0) gslots[gn++] = stream_sl;
+                                    flush_gather();
+                                    gg = mmq::GatherGroup{};
+                                    str.consumed.store(str.k, std::memory_order_release);
+                                    cudaMemsetAsync(mb.grp_gu + gub, 0, kMmqTail, s);
+                                    cudaMemsetAsync(mb.grp_d + db, 0, kMmqTail, s);
+                                    for (int32_t s0 = 0; s0 < ce; s0 += (int32_t) batch_cap) {
+                                        const int32_t sn = std::min<int32_t>((int32_t) batch_cap, ce - s0);
+                                        const int32_t so = e_off[(size_t) e] + s0;
+                                        if (!run_batch_slice(&e, 1, &so, &sn)) return false;
+                                    }
+                                    continue;
+                                }
+                                if (stream_sl >= 0) gslots[gn++] = stream_sl;
+                                gg.blob[ngx] = blob;
+                                gg.n = ngx + 1;
+                                grp_e[ngx] = e;
+                                seg_off[ngx] = e_off[(size_t) e];
+                                seg_cnt[ngx] = ce;
+                                ++ngx;
+                                grp_rows += ce;
+                            }
+                            if (!dispatch_group()) return false;
+                            release_to(waves[wi].e1);
+                            str.consumed.store(str.k, std::memory_order_release);
+                        }
+                        if (time_gpu) {
+                            cudaEventRecord(ssd_sh_ev[1], s);
+                            m5_wave_ev_pend = true;
+                            m5_wave_ev_k = K;
+                        }
+                        if (R_cpu_tot > 0) {
+                            const bool ok = cpu_fut.get();
+                            wave_hold.release();
+                            if (!ok) return m.fail(err, "mistral5 batch CPU-share inputs failed to land");
+                            // Fold CPU rows into vram_acc in slices of <= batch_cap using mb.dm + m5_wave_group_accum
+                            for (int32_t c0 = 0; c0 < R_cpu_tot; c0 += (int32_t) batch_cap) {
+                                const int32_t cn = std::min<int32_t>((int32_t) batch_cap, R_cpu_tot - c0);
+                                if (str.h_grp_pend) {
+                                    if (cudaEventSynchronize(ev) != cudaSuccess) return m.fail(err, "mistral5 batch CPU fold sync failed");
+                                    str.h_grp_pend = false;
+                                }
+                                int32_t* agt_h = h_grp;
+                                int32_t n_active = 0;
+                                for (int32_t r = 0; r < cn; ++r) {
+                                    const int32_t gt = cpu_row_gt[(size_t) (c0 + r)];
+                                    if (batch_tok_seen[(size_t) gt] < 0) {
+                                        batch_tok_seen[(size_t) gt] = n_active;
+                                        agt_h[n_active++] = gt;
+                                    }
+                                }
+                                int32_t* goff_h = agt_h + n_active;
+                                int32_t* grow_h = goff_h + (n_active + 1);
+                                float* gwt_h = reinterpret_cast<float*>(grow_h + cn);
+                                std::fill(goff_h, goff_h + n_active + 1, 0);
+                                for (int32_t r = 0; r < cn; ++r) ++goff_h[batch_tok_seen[(size_t) cpu_row_gt[(size_t) (c0 + r)]] + 1];
+                                for (int32_t u = 0; u < n_active; ++u) goff_h[u + 1] += goff_h[u];
+                                std::vector<int32_t> fill_u(goff_h, goff_h + n_active);
+                                for (int32_t r = 0; r < cn; ++r) {
+                                    const int32_t gt = cpu_row_gt[(size_t) (c0 + r)];
+                                    const int32_t u = batch_tok_seen[(size_t) gt];
+                                    const int32_t pos = fill_u[(size_t) u]++;
+                                    grow_h[pos] = r;
+                                    gwt_h[pos] = cpu_row_wt[(size_t) (c0 + r)];
+                                }
+                                for (int32_t u = 0; u < n_active; ++u) batch_tok_seen[(size_t) agt_h[u]] = -1;
+                                const size_t words = (size_t) (n_active + (n_active + 1) + 2 * cn);
+                                cudaMemcpyAsync(mb.grp, h_grp, words * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+                                cudaEventRecord(ev, s);
+                                str.h_grp_pend = true;
+                                cudaMemcpyAsync(mb.dm, h_cdm + (size_t) c0 * nx, (size_t) cn * nx * sizeof(float),
+                                                cudaMemcpyHostToDevice, s);
+                                const int32_t* d_agt = mb.grp;
+                                const int32_t* d_goff = d_agt + n_active;
+                                const int32_t* d_grow = d_goff + (n_active + 1);
+                                const float* d_gwt = reinterpret_cast<const float*>(d_grow + cn);
+                                m5_wave_group_accum(mb.dm, d_agt, d_goff, d_grow, d_gwt, vram_acc, n_active, (int) nx, s);
+                            }
+                            cudaEventRecord(sh_ev[1], s);
+                            sh_cdm_pend = true;
+                            st.ms_prefill_cpu += cpu_ms;
+                        }
+                        if (const int64_t kf = read_failed.exchange(0); kf > 0)
+                            return m.fail(err, "an O_DIRECT read of layer " + std::to_string((kf - 1) / hp.n_expert) + " expert " +
+                                                   std::to_string((kf - 1) % hp.n_expert) +
+                                                   " failed twice: the prompt is not read with that expert missing");
+                        if (!sync_check("MoE batch", (int) il, err)) return false;
+                        st.ms_prefill_moe += ms_since(t_moe0);
+                    }
+
+                    // ---- Pass 3: FFN mix_in + shared + hy4_moe_out + mix_out + next route for all K chunks
+                    if (stopped_il < 0) {
+                        if (host && cudaStreamSynchronize(lm_cs[1]) != cudaSuccess)
+                            return m.fail(err, "mistral5 batch Pass 1 host sync failed");
+                        for (int c = 0; c < K; ++c) {
+                            const int T = w[(size_t) c].T;
+                            int set = c;
+                            if (host) {
+                                set = (int) (host_step++ % (size_t) NS);
+                                lm_rows(set);
+                                cudaStreamWaitEvent(lm_cs[0], lm_dn_ev[(size_t) set], 0);
+                                rows_copy(c, set, true, lm_cs[0]);
+                                cudaEventRecord(lm_up_ev[(size_t) set], lm_cs[0]);
+                                cudaStreamWaitEvent(s, lm_up_ev[(size_t) set], 0);
+                            } else {
+                                lm_rows(c);
+                            }
+                            hb_il = (int) il;
+                            hb_c = c;
+                            for (int b0 = 0; b0 < T; b0 += SB) {
+                                const int tn = std::min(SB, T - b0);
+                                mix_in((int) il, tn, R + (size_t) b0 * hcn, cur + (size_t) b0 * n, coef + (size_t) b0 * 24, false);
+                            }
+                            if (!sync_check("FFN norm", (int) il, err) || !nan_check("FFN norm", (int) il, cur, (size_t) T * n, err))
+                                return false;
+                            for (int b0 = 0; hp.shexp && b0 < T; b0 += SB) {
+                                const int tn = std::min(SB, T - b0);
+                                swiglu_ffn((int) il, tn, l.sh_gate, l.sh_up, l.sh_down, hp.clamp_sh[(size_t) il],
+                                           cur + (size_t) b0 * n, shared + (size_t) b0 * n);
+                            }
+                            cudaMemcpyAsync(hml, vram_acc + (size_t) tok_off[(size_t) c] * nx,
+                                            (size_t) T * nx * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                            hy4_moe_out((int) il, T, out);
+                            if (!sync_check("MoE", (int) il, err) || !nan_check("MoE out", (int) il, out, (size_t) T * n, err))
+                                return false;
+                            mix_out((int) il, T, out, R, coef, false);
+                            if (has_next_moe) {
+                                img_pos0 = w[(size_t) c].pos0;
+                                if (!route_m5_shortcut_chunk(*this, il + 1, c, K, T, next_half, m5_cnt[next_half],
+                                                             m5_h_ids[next_half].data() + (size_t) c * (size_t) lw_cap * (size_t) kk,
+                                                             &str, err))
+                                    return false;
+                            }
+                            if (host) {
+                                cudaEventRecord(lm_done_ev[(size_t) set], s);
+                                cudaStreamWaitEvent(lm_cs[1], lm_done_ev[(size_t) set], 0);
+                                rows_copy(c, set, false, lm_cs[1]);
+                                cudaEventRecord(lm_dn_ev[(size_t) set], lm_cs[1]);
+                            }
+                            m.pl_add(1);
+                        }
+                    }
+                } else if (!is_moe_l || waves.size() == 1) {
+                    for (int c = 0; c < K; ++c) {
+                        if (m.stop_asked()) {
+                            stopped_il = il;
+                            stopped_c = c;
+                            break;
+                        }
+                        int set = c;
+                        if (host) {
+                            set = (int) (host_step++ % (size_t) NS);
+                            lm_rows(set);
+                            if (il == lb) {
+                                cudaStreamWaitEvent(s, lm_dn_ev[(size_t) set], 0);
+                                if (!embed(c)) return m.fail(err, "token out of range");
+                            } else {
+                                cudaStreamWaitEvent(lm_cs[0], lm_dn_ev[(size_t) set], 0);
+                                rows_copy(c, set, true, lm_cs[0]);
+                                cudaEventRecord(lm_up_ev[(size_t) set], lm_cs[0]);
+                                cudaStreamWaitEvent(s, lm_up_ev[(size_t) set], 0);
+                            }
+                        } else {
+                            lm_rows(c);
+                        }
+                        if (is_moe_l) {
+                            str.k = waves[0].s0;
+                            str.wave_end = waves[0].s1;
+                            str.hold = c + 1 < K;
+                            str.wave_first_chunk = (c == 0);
+                            str.wave_e0 = 0;
+                            str.wave_e1 = E;
+                            str.wave_have_hxl = false;
+                            str.wave_skip_shared = false;
+                            str.wave_save_dm = false;
+                            str.wave_merge_dm = false;
+                            const size_t slc = ((size_t) cur_half * (size_t) K + (size_t) c) * (size_t) lw_cap * (size_t) kk;
+                            str.pre_ids = lw_ids + slc;
+                            str.pre_wts = lw_wts + slc;
+                            str.pre_h_ids = m5_h_ids[cur_half].data() + (size_t) c * (size_t) lw_cap * (size_t) kk;
+                        }
+                        hb_il = (int) il;
+                        hb_c = c;
+                        const bool lay_ok = prompt_layer((int) il, w[(size_t) c].T, w[(size_t) c].pos0, str, err, 0);
+                        str.pre_ids = nullptr;
+                        str.pre_wts = nullptr;
+                        str.pre_h_ids = nullptr;
+                        if (!lay_ok) return false;
+                        if (ends[(size_t) c]) run_snap_layer(il, *ends[(size_t) c]);
+                        if (has_next_moe) {
+                            img_pos0 = w[(size_t) c].pos0;
+                            if (!route_m5_shortcut_chunk(*this, il + 1, c, K, w[(size_t) c].T, next_half, m5_cnt[next_half],
+                                                         m5_h_ids[next_half].data() + (size_t) c * (size_t) lw_cap * (size_t) kk,
+                                                         &str, err))
+                                return false;
+                        }
+                        if (host) {
+                            cudaEventRecord(lm_done_ev[(size_t) set], s);
+                            cudaStreamWaitEvent(lm_cs[1], lm_done_ev[(size_t) set], 0);
+                            rows_copy(c, set, false, lm_cs[1]);
+                            cudaEventRecord(lm_dn_ev[(size_t) set], lm_cs[1]);
+                        }
+                        m.pl_add(1);
+                    }
+                } else {
+                    // Multi-wave MoE (routed non-resident experts > ring_n):
+                    // Default: exact bit-identical merge via host dm staging; keep hxl in VRAM (or in-place for K==1) to avoid PCIe bounce.
+                    // Opt-in STRATA_M5_WAVE_GPU_ACCUM=1: accumulate weighted [K, TM, nx] sums (10x smaller; in VRAM when room allows).
+                    const bool use_gpu_accum = m5_wave_gpu_accum_on() && (bool) L[(size_t) il].r_down;
+                    const size_t hxl_tot = (size_t) K * (size_t) TM * nx;
+                    const size_t dm_tot = use_gpu_accum ? hxl_tot : ((size_t) K * (size_t) TM * (size_t) kk * nx);
+                    if ((K > 1 && !vram_hxl_tried) || (use_gpu_accum && !vram_acc_tried)) {
+                        size_t free_b = 0, tot_b = 0;
+                        if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
+                            const size_t head_b = 256ull << 20;
+                            if (K > 1 && !vram_hxl_tried) {
+                                vram_hxl_tried = true;
+                                if (free_b > hxl_tot * sizeof(float) + head_b) {
+                                    if (cudaMalloc(&vram_hxl, hxl_tot * sizeof(float)) == cudaSuccess)
+                                        free_b -= hxl_tot * sizeof(float);
+                                    else { cudaGetLastError(); vram_hxl = nullptr; }
+                                }
+                            }
+                            if (use_gpu_accum && !vram_acc_tried) {
+                                vram_acc_tried = true;
+                                if (free_b > hxl_tot * sizeof(float) + head_b) {
+                                    if (cudaMalloc(&vram_acc, hxl_tot * sizeof(float)) != cudaSuccess) {
+                                        cudaGetLastError();
+                                        vram_acc = nullptr;
+                                    }
+                                }
+                            }
+                        } else {
+                            vram_hxl_tried = true;
+                            vram_acc_tried = true;
+                        }
+                    }
+                    const size_t need_hxl_h = (K > 1 && !vram_hxl) ? hxl_tot : 0;
+                    const size_t need_dm_h = (use_gpu_accum && vram_acc) ? 0 : dm_tot;
+                    if ((need_hxl_h > 0 || need_dm_h > 0) && !lm_wave_ensure(need_hxl_h, need_dm_h, err))
+                        return false;
+                    if (host && cudaStreamSynchronize(lm_cs[1]) != cudaSuccess)
+                        return m.fail(err, "mistral5 wave host sync failed");
+                    std::vector<int32_t> chunk_dm_prev((size_t) K, 0);
+                    for (size_t wi = 0; wi < waves.size() && stopped_il < 0; ++wi) {
+                        const bool first_w = wi == 0;
+                        const bool last_w = wi + 1 == waves.size();
+                        for (int c = 0; c < K; ++c) {
+                            if (first_w && m.stop_asked()) {
+                                stopped_il = il;
+                                stopped_c = c;
+                                break;
+                            }
+                            const int T = w[(size_t) c].T;
+                            if (host) {
+                                lm_rows(0);
+                                if (first_w) {
+                                    if (il == lb) {
+                                        if (!embed(c)) return m.fail(err, "token out of range");
+                                    } else {
+                                        rows_copy(c, 0, true, s);
+                                    }
+                                } else if (last_w) {
+                                    rows_copy(c, 0, true, s);
+                                }
+                            } else {
+                                lm_rows(c);
+                            }
+                            const size_t c_hxl_off = (size_t) c * (size_t) TM * nx;
+                            float* ch_hxl = lm_hxl_h ? (lm_hxl_h + c_hxl_off) : nullptr;
+                            float* ch_dm = (!use_gpu_accum && lm_dm_h) ? (lm_dm_h + (size_t) c * (size_t) TM * (size_t) kk * nx) : nullptr;
+                            if (first_w) {
+                                if (!prompt_layer((int) il, T, w[(size_t) c].pos0, str, err, 1)) return false;
+                                if (ends[(size_t) c]) run_snap_layer(il, *ends[(size_t) c]);
+                                if (host) rows_copy(c, 0, false, s);
+                                hy4_moe_in((int) il, T, m5_sc_x);
+                                if (K > 1) {
+                                    if (vram_hxl)
+                                        cudaMemcpyAsync(vram_hxl + c_hxl_off, hxl, (size_t) T * nx * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                                    else
+                                        cudaMemcpyAsync(ch_hxl, hxl, (size_t) T * nx * sizeof(float), cudaMemcpyDeviceToHost, s);
+                                }
+                            } else if (K > 1) {
+                                if (vram_hxl)
+                                    cudaMemcpyAsync(hxl, vram_hxl + c_hxl_off, (size_t) T * nx * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                                else
+                                    cudaMemcpyAsync(hxl, ch_hxl, (size_t) T * nx * sizeof(float), cudaMemcpyHostToDevice, s);
+                            }
+                            str.k = waves[wi].s0;
+                            str.wave_end = waves[wi].s1;
+                            str.hold = c + 1 < K;
+                            str.wave_first_chunk = (c == 0);
+                            str.wave_e0 = waves[wi].e0;
+                            str.wave_e1 = waves[wi].e1;
+                            str.wave_have_hxl = true;
+                            str.wave_skip_shared = !last_w;
+                            str.wave_save_dm = !last_w;
+                            str.wave_merge_dm = last_w;
+                            str.wave_gpu_accum = use_gpu_accum;
+                            str.wave_first = first_w;
+                            str.wave_dm_h = ch_dm;
+                            str.wave_acc_d = (use_gpu_accum && vram_acc) ? (vram_acc + c_hxl_off) : nullptr;
+                            str.wave_acc_h = (use_gpu_accum && !vram_acc && lm_dm_h) ? (lm_dm_h + c_hxl_off) : nullptr;
+                            str.wave_dm_prev = chunk_dm_prev[(size_t) c];
+                            str.wave_dm_saved = 0;
+                            const size_t slc = ((size_t) cur_half * (size_t) K + (size_t) c) * (size_t) lw_cap * (size_t) kk;
+                            str.pre_ids = lw_ids + slc;
+                            str.pre_wts = lw_wts + slc;
+                            str.pre_h_ids = m5_h_ids[cur_half].data() + (size_t) c * (size_t) lw_cap * (size_t) kk;
+                            hb_il = (int) il;
+                            hb_c = c;
+                            bool step_ok = false;
+                            if (!last_w) {
+                                step_ok = moe_prompt((int) il, T, str, err);
+                                chunk_dm_prev[(size_t) c] += str.wave_dm_saved;
+                            } else {
+                                step_ok = prompt_layer((int) il, T, w[(size_t) c].pos0, str, err, 2);
+                            }
+                            str.pre_ids = nullptr;
+                            str.pre_wts = nullptr;
+                            str.pre_h_ids = nullptr;
+                            str.wave_have_hxl = false;
+                            str.wave_skip_shared = false;
+                            str.wave_save_dm = false;
+                            str.wave_merge_dm = false;
+                            str.wave_gpu_accum = false;
+                            str.wave_first = false;
+                            str.wave_acc_d = nullptr;
+                            str.wave_acc_h = nullptr;
+                            if (!step_ok) return false;
+                            if (last_w) {
+                                if (has_next_moe) {
+                                    img_pos0 = w[(size_t) c].pos0;
+                                    if (!route_m5_shortcut_chunk(*this, il + 1, c, K, T, next_half, m5_cnt[next_half],
+                                                                 m5_h_ids[next_half].data() + (size_t) c * (size_t) lw_cap * (size_t) kk,
+                                                                 &str, err))
+                                        return false;
+                                }
+                                if (host) rows_copy(c, 0, false, s);
+                                m.pl_add(1);
+                            }
+                        }
+                    }
+                    if (host && stopped_il < 0) {
+                        for (int si = 0; si < NS; ++si) cudaEventRecord(lm_dn_ev[(size_t) si], s);
+                    }
+                }
+                if (has_next_moe && stopped_il < 0) cur_half = next_half;
+                if (lm_release && stopped_il < 0 && hp.is_moe(il)) {
+                    cudaEventRecord(rel_ev[(size_t) (il - lb)], s);
+                    rel_q.push_back(il);
+                }
+            }
+            if (str.h_grp_pend) {   // the last group's table has landed before another window writes h_grp
+                cudaEventSynchronize(ev);
+                str.h_grp_pend = false;
+            }
+            if (lm_release) release_done(true);
+            if (host && cudaStreamSynchronize(lm_cs[1]) != cudaSuccess) return m.fail(err, "a host window's rows back");
+            if (stopped_il >= 0) {
+                str.wave_done.store(true, std::memory_order_release);
+                stop_issuer(str);
+                chunk_stopped = true;
+                if (stopped_il > lb || stopped_c > 0) run_pos = -1;
+                fprintf(stderr, "strata-x: a stop before layer %lld of the layer-major window's chunk %d at %lld (GPU %d)%s\n",
+                        (long long) stopped_il, stopped_c, (long long) w[(size_t) stopped_c].pos0, dev,
+                        run_pos < 0 ? ": its running state goes back" : "");
+            } else {
+                str.wave_done.store(true, std::memory_order_release);
+                const size_t total_p = str.wave_pushed.load(std::memory_order_acquire);
+                while (str.issuer.joinable() && str.issued.load(std::memory_order_acquire) < total_p) std::this_thread::yield();
+                stop_issuer(str);
+            }
+        } else {
         if (m.eg) {
             // (§63: every chunk's; step 2: each chunk's in its lent block, egc - the next window's then fetched as it starts,
             // its blocks the same)
@@ -4427,7 +6618,6 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
         const bool lm_split = lm_split_env && !host;   // (§63: a host window runs each layer whole - its rows go up once a layer)
         // 3. the stream: every non-resident expert of the stage's MoE layers, layer by layer in id order, ungated (the window
         //    routes nearly every expert, and the issuer reads the next layer while this one's chunks run) - or gated (below)
-        Stream str;
         str.start.assign((size_t) m.n_load + 1, 0);
         for (int64_t il = lb; il < le; ++il) {
             if (!hp.is_moe(il)) continue;
@@ -4476,7 +6666,15 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
             if (lm_route_ahead_on() && K >= 2) {
                 str.lm_route_ahead = true;
                 str.routed_inc = std::make_unique<std::atomic<uint8_t>[]>((size_t) m.n_load * (size_t) E);
-                for (size_t zi = 0; zi < (size_t) m.n_load * (size_t) E; ++zi) str.routed_inc[zi].store(0, std::memory_order_relaxed);
+                str.routed_cnt = std::make_unique<std::atomic<uint32_t>[]>((size_t) m.n_load * (size_t) E);
+                str.routed_rows = std::make_unique<std::atomic<uint32_t>[]>((size_t) m.n_load);
+                for (size_t zi = 0; zi < (size_t) m.n_load * (size_t) E; ++zi) {
+                    str.routed_inc[zi].store(0, std::memory_order_relaxed);
+                    str.routed_cnt[zi].store(0, std::memory_order_relaxed);
+                }
+                for (size_t zi = 0; zi < (size_t) m.n_load; ++zi) str.routed_rows[zi].store(0, std::memory_order_relaxed);
+                if (lm_cpu_share_on() && prompt_cpu_share_cfg() > 0)
+                    str.ring_ahead = std::make_unique<std::atomic<uint8_t>[]>((size_t) m.n_load * (size_t) E);   // (zeroed)
                 log_lm_route_ahead_once();
             }
         }
@@ -4509,20 +6707,193 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
         // after, so the FFN half reads what it reads without the pass.  (It repeats prompt_layer's FFN-half front and moe_prompt's
         // routing: keep the three alike.)
         const int kk = (int) hp.n_used;
-        auto route_window = [&](int64_t il) -> bool {
-            return route_gated_group(
-                *this, il, K, str, "a gated window's routing readback failed",
-                [&](int c) {
-                    lm_rows(c);
-                    img_pos0 = w[(size_t) c].pos0;
-                    return w[(size_t) c].T;
-                },
-                err);
+        // the routing pass's FFN mixer rows, kept for the FFN pass, which then copies them where it would run the same mixer again
+        // (the same bits).  In the GPU's free memory, if it has the room (lm_mix_ensure): else the mixer runs twice
+        const size_t mix_cur_stride = (size_t) TM * (size_t) n;
+        const size_t mix_24_stride = (size_t) TM * 24;
+        float *lm_mix_cur = nullptr, *lm_mix_coef = nullptr, *lm_mix_cpre = nullptr;
+        if (wgate && !m.sync_check &&
+            lm_mix_ensure((size_t) K * (mix_cur_stride + mix_24_stride * (hp.v41 ? 2 : 1)) * sizeof(float))) {
+            lm_mix_cur = lm_mix;
+            lm_mix_coef = lm_mix_cur + (size_t) K * mix_cur_stride;
+            if (hp.v41) lm_mix_cpre = lm_mix_coef + (size_t) K * mix_24_stride;
+        }
+        auto mix_ptrs_for = [&](int c, float*& dc, float*& dco, float*& dcp) {
+            if (lm_mix_cur) {
+                dc = lm_mix_cur + (size_t) c * mix_cur_stride;
+                dco = lm_mix_coef + (size_t) c * mix_24_stride;
+                dcp = lm_mix_cpre ? (lm_mix_cpre + (size_t) c * mix_24_stride) : nullptr;
+            } else {
+                dc = dco = dcp = nullptr;
+            }
+        };
+        const int lm_cpu_sh_cfg = lm_cpu_share_on() ? prompt_cpu_share_cfg() : 0;
+        static const bool lm_p_lru = [] {
+            const char* e = ssd_policy::ssd_env("PROMPT_LRU");
+            return e && e[0] == '1';
+        }();
+        static const double lm_fixed_frac = [] {
+            const char* e = ssd_policy::ssd_env("PROMPT_CPU_FRAC");
+            return e ? std::clamp(std::atof(e), 0.0, 1.0) : -1.0;
+        }();
+        // Opt-in STRATA_SSD_LM_CPU_SHARE=1, with PROMPT_CPU_SHARE: that share in a gated layer-major window too - its lightest
+        // experts that are in RAM, not in VRAM and not copied to the ring yet go to the CPU pool before the layer's stream is
+        // published.  The CPU's kernels round differently from the GPU's, and which experts go follows the measured rates
+        auto pick_lm_cpu_share = [&](int64_t il, std::vector<int32_t>& layer_cnt,
+                                     std::vector<Stream::WaveCpuItem>& out_items,
+                                     std::vector<uint8_t>& out_is,
+                                     std::vector<int>& out_held) {
+            if (!(wgate && lm_cpu_sh_cfg > 0 && m.rio && m.pool && !m.imx && TM <= 8192 && lw_h_ids != nullptr)) return;
+            const kc::NativeFmt& f = L[(size_t) il].fmt;
+            const int32_t max_cnt = lm_cpu_sh_cfg > 1 ? lm_cpu_sh_cfg : 64;
+            std::vector<int32_t> ccnt((size_t) K * (size_t) E, 0);
+            for (int c = 0; c < K; ++c) {
+                const int32_t* hi = lw_h_ids + (size_t) c * (size_t) lw_cap * (size_t) kk;
+                const int Rc = w[(size_t) c].T * kk;
+                int32_t* cc = ccnt.data() + (size_t) c * (size_t) E;
+                for (int i = 0; i < Rc; ++i) {
+                    const int e = hi[i];
+                    if (e >= 0 && e < E) ++cc[e];
+                }
+            }
+            struct LmCand {
+                double tot_units;
+                int32_t tot_cnt, e;
+                const uint8_t *g, *u, *d;
+                int rio_slot;
+                bool from_lend;
+            };
+            std::vector<LmCand> cands;
+            std::vector<int32_t> rio_check;
+            int n_nonvram = 0, n_ssd = 0;
+            auto add_cand = [&](int32_t e, const uint8_t* g, const uint8_t* u, const uint8_t* d,
+                                int rio_slot, bool from_lend) {
+                int32_t max_c = 0;
+                double tu = 0.0;
+                for (int c = 0; c < K; ++c) {
+                    const int32_t cv = ccnt[(size_t) c * (size_t) E + (size_t) e];
+                    if (cv > 0) {
+                        if (cv > max_c) max_c = cv;
+                        tu += ssd_share_units(cv);
+                    }
+                }
+                if (max_c > 0 && max_c <= max_cnt)
+                    cands.push_back({tu, layer_cnt[(size_t) e], e, g, u, d, rio_slot, from_lend});
+            };
+            for (int32_t e = 0; e < E; ++e) {
+                if (layer_cnt[(size_t) e] <= 0) continue;
+                if (m.n_slots && m.resident[(size_t) il * (size_t) E + (size_t) e] >= 0) continue;
+                if (str.ring_ahead && str.ring_ahead[(size_t) il * (size_t) E + (size_t) e].load(std::memory_order_acquire))
+                    continue;   // LM_ROUTE_AHEAD has copied it to the ring: the GPU's, or that copy was for nothing
+                ++n_nonvram;
+                const int64_t key = il * (int64_t) E + e;
+                const Engine::Impl::Src sr = m.src(key);
+                if (sr.pinned) {
+                    const bool one = sr.u == sr.g + f.up_off && sr.d == sr.g + f.down_off;
+                    add_cand(e, sr.g, one ? nullptr : sr.u, one ? nullptr : sr.d, -1, false);
+                } else if (const uint8_t* lp = m.lend_buf_ptr(key); lp) {
+                    add_cand(e, lp, nullptr, nullptr, -1, true);
+                } else if (m.on_ssd(key)) {
+                    rio_check.push_back(e);
+                }
+            }
+            std::lock_guard<std::mutex> lk(m.rio->mu);
+            for (const int32_t e : rio_check) {
+                const int64_t key = il * (int64_t) E + e;
+                auto it = m.rio->where.find(key);
+                if (it == m.rio->where.end()) {
+                    ++n_ssd;
+                    continue;
+                }
+                const int si = it->second;
+                const auto& slc = m.rio->cs[(size_t) si];
+                if ((slc.h && (!slc.h->done.load(std::memory_order_acquire) || slc.h->error.load())) ||
+                    (slc.eblock >= 0 && m.rio->elastic_parked[(size_t) slc.eblock])) {
+                    ++n_ssd;
+                    continue;
+                }
+                add_cand(e, slc.p, nullptr, nullptr, si, false);
+            }
+            std::sort(cands.begin(), cands.end(), [](const LmCand& a, const LmCand& b) {
+                if (a.tot_units != b.tot_units) return a.tot_units < b.tot_units;
+                return a.tot_cnt != b.tot_cnt ? a.tot_cnt < b.tot_cnt : a.e < b.e;
+            });
+            const double bytes = (double) f.bytes;
+            const double link = ssd_share_link > 0.0 ? ssd_share_link : 8.0e6;
+            const double rate0 = m.share_cpu_rate.load(std::memory_order_relaxed);
+            const double eff_cpu = (rate0 > 0.0 ? rate0 : 50.0e6) / (m.stages.size() > 1 ? 2.0 : 1.0);
+            const double ssd0 = m.share_ssd_rate.load(std::memory_order_relaxed);
+            const double ssd_rate = ssd0 > 0.0 ? ssd0 : 2.5e6;
+            const double g_step = bytes / link;
+            const double g_ssd = (double) n_ssd * bytes / ssd_rate;
+            const double gpu_chunk_ms = std::max(4.0, (double) TM * (double) kk * 0.002);
+            std::vector<size_t> picked;
+            if (lm_fixed_frac >= 0.0) {
+                const size_t n_take = std::min(cands.size(), (size_t) std::llround(lm_fixed_frac * (double) cands.size()));
+                picked.reserve(n_take);
+                for (size_t i = 0; i < n_take; ++i) picked.push_back(i);
+            } else if (!cands.empty()) {
+                std::vector<double> ch_cpu((size_t) K, 0.0);
+                int rem_gpu = n_nonvram;
+                const double ch_bud = 0.70 * gpu_chunk_ms;
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    const LmCand& cd = cands[i];
+                    const double c0_stream = 0.65 * std::max((double) rem_gpu * g_step, g_ssd);
+                    const double bud0 = std::max(ch_bud, c0_stream);
+                    bool fits = true;
+                    for (int c = 0; c < K; ++c) {
+                        const int32_t cv = ccnt[(size_t) c * (size_t) E + (size_t) cd.e];
+                        if (cv <= 0) continue;
+                        const double add_ms = ssd_share_units(cv) * bytes / eff_cpu;
+                        const double lim = (c == 0) ? bud0 : ch_bud;
+                        if (ch_cpu[(size_t) c] + add_ms > lim) {
+                            fits = false;
+                            break;
+                        }
+                    }
+                    if (!fits) continue;
+                    for (int c = 0; c < K; ++c) {
+                        const int32_t cv = ccnt[(size_t) c * (size_t) E + (size_t) cd.e];
+                        if (cv > 0) ch_cpu[(size_t) c] += ssd_share_units(cv) * bytes / eff_cpu;
+                    }
+                    picked.push_back(i);
+                    --rem_gpu;
+                }
+            }
+            if (!picked.empty()) {
+                out_is.assign((size_t) E, 0);
+                out_items.reserve(picked.size());
+                for (const size_t pi : picked) {
+                    const LmCand& cd = cands[pi];
+                    if (uint8_t was = 0; str.ring_ahead && !str.ring_ahead[(size_t) il * (size_t) E + (size_t) cd.e]
+                                                                .compare_exchange_strong(was, 2, std::memory_order_acq_rel))
+                        continue;   // (LM_ROUTE_AHEAD has begun its copy since the look above)
+                    const int64_t key = il * (int64_t) E + cd.e;
+                    if (cd.rio_slot >= 0) {
+                        ++m.rio->hold[(size_t) cd.rio_slot];
+                        out_held.push_back(cd.rio_slot);
+                        if (lm_p_lru) {
+                            m.rio->cs[(size_t) cd.rio_slot].tick = ++m.rio->clock;
+                            if (cd.tot_cnt >= 4 || (m.strong_prob_pct() > 0 && m.rio->cs[(size_t) cd.rio_slot].strong_tick == 0))
+                                m.rio->cs[(size_t) cd.rio_slot].strong_tick = ++m.rio->strong_clock;
+                        }
+                        m.rio->rec_cached.fetch_add(1, std::memory_order_relaxed);
+                        m.ctr('q', key);
+                    } else if (cd.from_lend) {
+                        m.rio->rec_cached.fetch_add(1, std::memory_order_relaxed);
+                        m.ctr('L', key);
+                    }
+                    out_is[(size_t) cd.e] = 1;
+                    out_items.push_back({cd.e, cd.g, cd.u, cd.d});
+                    layer_cnt[(size_t) cd.e] = 0;   // issuer skips CPU-offloaded experts
+                }
+                std::sort(out_items.begin(), out_items.end(),
+                          [](const Stream::WaveCpuItem& a, const Stream::WaveCpuItem& b) { return a.e < b.e; });
+            }
         };
         // 4. the running state's copies: the window's start (when no copy holds it yet: a call's first window) and each
         //    chunk end, put together as each layer finishes that chunk
         if (!run_snap_at(w[0].pos0)) run_snap_take(w[0].pos0);
-        std::vector<RunSnap*> ends((size_t) K, nullptr);
         for (int c = 0; c < K; ++c) ends[(size_t) c] = run_snap_new(w[(size_t) c].pos0 + w[(size_t) c].T);
         // 5. layer by layer, chunk by chunk; a stop is looked for before each (layer, chunk)
         // (moex, §37: the call's last window, its tails read ahead - each layer's kept cache slots go once its chunks' MoE has
@@ -4547,10 +6918,63 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
         for (int64_t il = lb; il < le && stopped_il < 0; ++il) {
             if (lm_release) release_done(false);
             const bool inc_win = wgate && str.lm_route_ahead && hp.is_moe(il) && !m.last_ring_only(il);
+            const bool inc_async = inc_win && lw_h_ids != nullptr && s2 != nullptr && fork_ev != nullptr &&
+                                   lw_ev[0] != nullptr && lw_ev[1] != nullptr && !m.sync_check && !lead_trace_env_on();
             std::vector<int32_t> inc_cnt;
             int inc_rows = 0;
             if (inc_win) inc_cnt.assign((size_t) E, 0);
+            std::vector<Stream::WaveCpuItem> lm_cpu_items;
+            std::vector<uint8_t> lm_cpu_is;
+            std::vector<int> lm_held_slots;
+            struct LmHoldGuard {
+                Engine::Impl& m;
+                std::vector<int>& slots;
+                Stream& str;
+                void release() {
+                    str.wave_cpu = nullptr;
+                    str.wave_cpu_is = nullptr;
+                    if (slots.empty() || !m.rio) return;
+                    std::lock_guard<std::mutex> lk(m.rio->mu);
+                    for (const int si : slots)
+                        if (m.rio->hold[(size_t) si] > 0) --m.rio->hold[(size_t) si];
+                    slots.clear();
+                }
+                ~LmHoldGuard() { release(); }
+            } lm_hold{m, lm_held_slots, str};
+            auto route_window = [&](int64_t il_r) -> bool {
+                return route_gated_group(
+                    *this, il_r, K, str, "a gated window's routing readback failed",
+                    [&](int c) {
+                        lm_rows(c);
+                        img_pos0 = w[(size_t) c].pos0;
+                        return w[(size_t) c].T;
+                    },
+                    mix_ptrs_for,
+                    [&](std::vector<int32_t>& lcnt) {
+                        pick_lm_cpu_share(il_r, lcnt, lm_cpu_items, lm_cpu_is, lm_held_slots);
+                        if (!lm_cpu_items.empty()) {
+                            str.wave_cpu = &lm_cpu_items;
+                            str.wave_cpu_is = lm_cpu_is.data();
+                        }
+                    },
+                    err);
+            };
             for (int pass = 0; pass < (lm_split ? 2 : 1) && stopped_il < 0; ++pass) {
+                int prev_c = -1, prev_slot = 0;
+                bool any_inc_enq = false;
+                auto flush_prev_win = [&](bool publish) -> bool {
+                    if (prev_c < 0) return true;
+                    const int pc = prev_c, psl = prev_slot;
+                    prev_c = -1;
+                    const auto tw = clk::now();
+                    if (cudaEventSynchronize(lw_ev[psl]) != cudaSuccess)
+                        return m.fail(err, "a gated window's routing readback failed");
+                    str.h_grp_pend = false;
+                    st.ms_prefill_wait += ms_since(tw);
+                    if (!publish) return true;
+                    const size_t pslice = (size_t) pc * (size_t) lw_cap * (size_t) kk;
+                    return route_gated_publish_ids(*this, il, w[(size_t) pc].T, lw_h_ids + pslice, inc_cnt, &str, err);
+                };
                 for (int c = 0; c < K; ++c) {
                     if (pass == 0 && (!lm_split || c == 0) && m.stop_asked()) {
                         stopped_il = il;
@@ -4601,8 +7025,15 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
                     if (wgate && half == 2 && hp.is_moe(il)) {   // (the gate) the FFN pass: every chunk routed first, then each its own
                         if (c == 0 && !inc_win && !route_window(il)) return false;
                         lm_rows(c);   // (the pass moved the rows)
-                        str.pre_ids = lw_ids + (size_t) c * lw_cap * kk;
-                        str.pre_wts = lw_wts + (size_t) c * lw_cap * kk;
+                        const size_t slice = (size_t) c * (size_t) lw_cap * (size_t) kk;
+                        str.pre_ids = lw_ids + slice;
+                        str.pre_wts = lw_wts + slice;
+                        str.pre_h_ids = lw_h_ids ? (lw_h_ids + slice) : nullptr;
+                        if (lm_mix_cur && !m.last_ring_only(il)) {
+                            str.pre_cur = lm_mix_cur + (size_t) c * mix_cur_stride;
+                            str.pre_coef = lm_mix_coef + (size_t) c * mix_24_stride;
+                            str.pre_cpre_post = lm_mix_cpre ? (lm_mix_cpre + (size_t) c * mix_24_stride) : nullptr;
+                        }
                     }
                     hb_il = (int) il;
                     hb_c = c;
@@ -4610,7 +7041,14 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
                     const bool lay_ok = prompt_layer((int) il, w[(size_t) c].T, w[(size_t) c].pos0, str, err, half);
                     str.pre_ids = nullptr;
                     str.pre_wts = nullptr;
-                    if (!lay_ok) return false;
+                    str.pre_h_ids = nullptr;
+                    str.pre_cur = nullptr;
+                    str.pre_coef = nullptr;
+                    str.pre_cpre_post = nullptr;
+                    if (!lay_ok) {
+                        (void) flush_prev_win(false);
+                        return false;
+                    }
                     // the chunk end's copy of the layer's running state (its ring, its compressor's rows): the attention half
                     // writes it, so in the split it is taken after that half - before the next chunk's moves it on
                     if (half != 2 && ends[(size_t) c]) run_snap_layer(il, *ends[(size_t) c]);
@@ -4626,9 +7064,23 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
                     if (inc_win && half == 1) {
                         const auto tr = clk::now();
                         img_pos0 = w[(size_t) c].pos0;
-                        if (!route_gated_chunk(*this, il, c, w[(size_t) c].T, inc_cnt, &str,
-                                               "a gated window's routing readback failed", err))
-                            return false;
+                        float *dc = nullptr, *dco = nullptr, *dcp = nullptr;
+                        mix_ptrs_for(c, dc, dco, dcp);
+                        if (inc_async) {
+                            if (!flush_prev_win(true)) return false;
+                            const int slot = c & 1;
+                            const size_t slice = (size_t) c * (size_t) lw_cap * (size_t) kk;
+                            if (!route_gated_enqueue(*this, il, c, w[(size_t) c].T, lw_h_ids + slice, true, lw_ev[slot],
+                                                     any_inc_enq, dc, dco, dcp, err))
+                                return false;
+                            any_inc_enq = true;
+                            prev_c = c;
+                            prev_slot = slot;
+                        } else {
+                            if (!route_gated_chunk(*this, il, c, w[(size_t) c].T, inc_cnt, &str,
+                                                   "a gated window's routing readback failed", err, dc, dco, dcp))
+                                return false;
+                        }
                         inc_rows += w[(size_t) c].T;
                         st.ms_prefill_moe += ms_since(tr);
                     }
@@ -4641,12 +7093,27 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
                     if (half == 1) continue;
                     m.pl_add(1);
                 }
-                if (inc_win && pass == 0 && stopped_il < 0) gate_publish(str, il, inc_cnt, inc_rows);
+                if (inc_async && pass == 0) {
+                    if (!flush_prev_win(stopped_il < 0)) return false;
+                    if (stopped_il < 0) strong_take();
+                }
+                if (inc_win && pass == 0 && stopped_il < 0) {
+                    pick_lm_cpu_share(il, inc_cnt, lm_cpu_items, lm_cpu_is, lm_held_slots);
+                    if (!lm_cpu_items.empty()) {
+                        str.wave_cpu = &lm_cpu_items;
+                        str.wave_cpu_is = lm_cpu_is.data();
+                    }
+                    gate_publish(str, il, inc_cnt, inc_rows);
+                }
             }
             if (lm_release && stopped_il < 0 && hp.is_moe(il)) {
                 cudaEventRecord(rel_ev[(size_t) (il - lb)], s);
                 rel_q.push_back(il);
             }
+        }
+        if (str.h_grp_pend) {
+            cudaEventSynchronize(ev);
+            str.h_grp_pend = false;
         }
         if (lm_release) release_done(true);
         if (host && cudaStreamSynchronize(lm_cs[1]) != cudaSuccess) return m.fail(err, "a host window's rows back");   // (§63)
@@ -4661,8 +7128,9 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
             while (str.issuer.joinable() && str.issued.load(std::memory_order_acquire) < str.seq.size()) std::this_thread::yield();
             stop_issuer(str);
         }
-        // BailingMoE3 NextN MTP: populate blk.72 MLA KV cache rows for every chunk in the window.
-        if (hp.arch == Arch::bailingmoe3 && m.mtp_on && last && stopped_il < 0) {
+        }
+        // BailingMoE3 / Mistral 5 NextN MTP: populate positional KV/indexer cache rows for every chunk in the window.
+        if ((hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5) && m.mtp_on && last && stopped_il < 0) {
             for (int c = 0; c < K; ++c) {
                 if (w[(size_t) c].n_next <= 0 || !w[(size_t) c].next_toks) continue;
                 if (host) {
@@ -4704,12 +7172,11 @@ bool Stage::prompt_window(const std::vector<LmChunk>& w, std::string& err) {
                 }
             }
         }
-        // ERNIE-5.5's DSpark drafter: the window's last rows into its ring (the captures hold the last chunk's rows only:
-        // with a last chunk shorter than dsp_rows the ring's rows before it stay as they were - its drafts, not the outputs),
-        // then the ring into EVERY chunk end's checkpoint: an earlier cut's drafter state is the window end's (real rows -
-        // a read from that cut drafts worse at first, never from the snapshot's uninitialised memory).  The other drafters'
-        // prompt rows go in as before
-        if (m.dsp && hp.arch == Arch::ernie && last && stopped_il < 0) {
+        // ERNIE-5.5's and DeepSeek-V4.1's DSpark drafter: the window's last rows into its ring (the captures hold the last chunk's
+        // rows only: with a last chunk shorter than dsp_rows the ring's rows before it stay as they were - its drafts, not the
+        // outputs), then the ring into EVERY chunk end's checkpoint: an earlier cut's drafter state is the window end's (real
+        // rows - a read from that cut drafts worse at first, never from the snapshot's uninitialised memory)
+        if (m.dsp && (hp.arch == Arch::ernie || hp.v41) && last && stopped_il < 0) {
             const int c = K - 1;
             if (host) {
                 lm_rows(0);
@@ -5103,7 +7570,65 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
             for (auto& gp : st) gp->cpu_moe = gp->share = false;
         }
     } cpu_off{stages};
-    const int TM0 = choose_chunk(n);
+    static const bool lm_env =
+        (ssd_policy::ssd_env("LAYER_MAJOR") && ssd_policy::ssd_env("LAYER_MAJOR")[0] == '1') ||
+        (std::getenv("STRATA_X_LAYER_MAJOR") && std::getenv("STRATA_X_LAYER_MAJOR")[0] == '1');
+    // (this call's, before choose_chunk counts the copies a stop inside a chunk needs: it read the last call's.  A layer-major
+    // window's own copies are counted where the window is sized)
+    static const bool stop_env = ssd_policy::ssd_env("STOP_LAYERS") && ssd_policy::ssd_env("STOP_LAYERS")[0] == '1';
+    const bool stop_can = (hp.v41 || hp.arch == Arch::inkling2 || hp.arch == Arch::ernie || hp.arch == Arch::mistral5) &&
+                          stages.size() >= 2 && pctl != nullptr;
+    stop_layers = stop_env && stop_can;
+    int TM0 = choose_chunk(n);
+    bool m5_lm_capped = false;
+    if (lm_env && hp.arch == Arch::mistral5 && rio && !rec && opt.prefill_chunk == 0 && n >= 4096) {
+        static const int lm_chunk_cap = [] {
+            const char* e = std::getenv("STRATA_X_LM_CHUNK");
+            if (!e || !*e) e = ssd_policy::ssd_env("LM_CHUNK");
+            return e && *e ? std::max(512, round256(std::atoi(e))) : 0;
+        }();
+        if (lm_chunk_cap > 0 && TM0 > lm_chunk_cap) {
+            TM0 = lm_chunk_cap;
+            m5_lm_capped = true;
+        }
+        auto m5_fits_ring = [&](int T, int k_sets, int min_r) {
+            const int sb = std::min(opt.prefill_sub, T);
+            const size_t lim_stages = std::min<size_t>(stages.size(), 2);
+            for (size_t si = 0; si < lim_stages; ++si) {
+                const Stage& g = *stages[si];
+                const size_t cap = g.lend_bytes(g.lendable_lm());
+                const size_t rb = ring_blob((int) si);
+                const size_t need = Stage::prompt_bytes(*this, T, sb, 0, g.last, g.di, 0, g.cand_rows()) +
+                                    g.lm_extra_bytes(T, k_sets, 0) + (size_t) min_r * rb;
+                if (need > cap) return false;
+            }
+            return true;
+        };
+        if (lm_chunk_cap == 0) {
+            // Prefer single-wave ring (>= 320 experts) with 3 staging sets so LM / LM_HOST avoids multi-wave host staging
+            for (const int target_r : {320, 256}) {
+                int cand = TM0;
+                while (cand > 1024 && !m5_fits_ring(cand, 3, target_r)) cand = std::max(1024, cand - 256);
+                if (m5_fits_ring(cand, 3, target_r)) {
+                    if (cand < TM0) {
+                        TM0 = cand;
+                        m5_lm_capped = true;
+                    }
+                    break;
+                }
+            }
+        }
+        const int tm_plain = TM0;
+        const bool capped_before = m5_lm_capped;
+        while (TM0 > 512 && !m5_fits_ring(TM0, 2, 64)) {
+            TM0 = std::max(512, TM0 - 256);
+            m5_lm_capped = true;
+        }
+        if (!m5_fits_ring(TM0, 2, 64)) {   // no window fits at any size: the chunks run one by one, at the size they had
+            TM0 = tm_plain;
+            m5_lm_capped = capped_before;
+        }
+    }
     // THE PLAN (moex): chunks of TM0 that end at each checkpoint position - and a segment whose last chunk would be a small
     // remainder (a quarter of a chunk or less) spread over its other chunks instead.  Every chunk streams each non-resident
     // expert once, ~7 s a stage on this box whatever its length, so a remainder cost a whole chunk: MiMo's 8385 tokens read in
@@ -5117,7 +7642,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                 if (cut - pos0 > 0 && cut - pos0 < n) bounds.push_back(cut - pos0);
         std::sort(bounds.begin(), bounds.end());
         bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
-        const int merge_cap = opt.prefill_chunk > 0 ? 0 : choose_chunk(std::min(n, TM0 + TM0 / 4), TM0 + TM0 / 4);
+        const int merge_cap = (opt.prefill_chunk > 0 || m5_lm_capped) ? 0 : choose_chunk(std::min(n, TM0 + TM0 / 4), TM0 + TM0 / 4);
         for (size_t b = 0; b + 1 < bounds.size(); ++b) {
             const int64_t len = bounds[b + 1] - bounds[b];
             int64_t nc = (len + TM0 - 1) / TM0, c = TM0;
@@ -5133,6 +7658,18 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     }
     const int TM = *std::max_element(plan.begin(), plan.end());
     last_prompt_chunks = (int) plan.size();
+    // Mistral 5's score rows sized to this prompt's last position (a multiple of 256, at least 4096) instead of the whole
+    // context: the loan's room goes to the ring and WCACHE.  Only where the context is a multiple of 128 itself: the rows'
+    // stride picks the selection kernel (m5_idx_select_impl), and it must stay the one the whole context's would
+    struct M5CtxGuard {
+        int64_t& dst;
+        int64_t prev;
+        ~M5CtxGuard() { dst = prev; }
+    } m5_ctx_guard{prompt_m5_ctx, prompt_m5_ctx};
+    if (hp.arch == Arch::mistral5 && opt.n_ctx % 128 == 0) {
+        const int64_t need_ctx = std::min<int64_t>(opt.n_ctx, std::max<int64_t>(pos0 + n + 64, 4096));
+        prompt_m5_ctx = std::min<int64_t>(opt.n_ctx, (need_ctx + 255) & ~255ll);
+    }
     // moex: a call of one piece - the plan ends a chunk at every checkpoint cut (its bounds), so one chunk is
     // one piece, which the stages run one after the other (PROMPT_KEEP_DONE's "every layer below finished")
     for (auto& gp : stages) gp->one_piece = plan.size() == 1;
@@ -5163,19 +7700,40 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     // chunks (default 4) layer by layer - as many as its loan holds: a ring of a whole layer's experts, the window's other
     // chunks' rows, the copies of the running state - for a call of two or more streamed chunks (DeepSeek-V4.1 on two or more
     // stages, its SSD tier, a call the serving layer controls)
-    static const bool lm_env =
-        (ssd_policy::ssd_env("LAYER_MAJOR") && ssd_policy::ssd_env("LAYER_MAJOR")[0] == '1') ||
-        (std::getenv("STRATA_X_LAYER_MAJOR") && std::getenv("STRATA_X_LAYER_MAJOR")[0] == '1');
     static const int lm_max = [] {
         if (const char* e = std::getenv("STRATA_X_LM_CHUNKS"); e && e[0]) return std::max(2, std::atoi(e));
         if (const char* e = ssd_policy::ssd_env("LM_CHUNKS"); e && e[0]) return std::max(2, std::atoi(e));
         return 4;
     }();
-    int lm_k = 0, lm_k1 = 0, lm_w = 0;
+    int lm_k = 0, lm_k1 = 0, lm_w = 0, lm_w1 = 0, lm_ring0 = 0, lm_ring1 = 0;
     bool lm_lend = false;           // (moex, §63 step 2: the host window's rows in the SSD cache's lent blocks)
     bool lm_dbl = false;            // ... two sets of them, one a window (STRATA_DSV41_LM_HOST=2)
     size_t lm_chunk_b = 0;          // ... a block's share: a chunk's rows, then its engram rows
     std::vector<uint8_t*> lm_blk;   // ... the blocks, lent as the window is sized (before the lend's own cache copies)
+    // Free the windows' mixer rows (Stage::lm_mix), Mistral 5 multi-wave host staging buffers and borrowed GPU 1 lmh aliases on
+    // every exit (runs after LendEnd).
+    struct WaveFreeEnd {
+        Engine::Impl& m;
+        ~WaveFreeEnd() {
+            for (auto& gp : m.stages) {
+                if (gp->lm_mix || gp->lm_hxl_h || gp->lm_dm_h || gp->lm_snap_h || (gp->di > 0 && gp->lmh_lent)) {
+                    m.set_dev_now(gp->dev);
+                    cudaStreamSynchronize(gp->s);
+                    for (cudaStream_t cst : gp->lm_cs)
+                        if (cst) cudaStreamSynchronize(cst);
+                }
+                gp->lm_mix_free();
+                gp->lm_mix_no = 0;
+                gp->lm_wave_free();
+                if (gp->di > 0 && gp->lmh_lent) {
+                    gp->lmh.clear();
+                    gp->lmh_bytes = 0;
+                    gp->lmh_lent = false;
+                    gp->lmh_off = gp->lmh_wk = 0;
+                }
+            }
+        }
+    } wave_free_end{*this};
     // moex (§63 step 2): the lent blocks back once every GPU is done with them (the rows' copies, the next stage's reads of
     // them, the engram fetch into them) - on every way out of the call
     struct LendEnd {
@@ -5191,16 +7749,18 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                     if (cst) cudaStreamSynchronize(cst);
             }
             m.stages[0]->eg_lm_drop();
-            Stage& g0 = *m.stages[0];
-            if (g0.lmh_lent) {   // (a call that failed before taking them still holds its own host rows: they stay)
-                g0.lmh.clear();
-                g0.lmh_bytes = 0;
-                g0.lmh_lent = false;
+            for (auto& gp : m.stages) {
+                if (gp->lmh_lent) {   // (a call that failed before taking them still holds its own host rows: they stay)
+                    gp->lmh.clear();
+                    gp->lmh_bytes = 0;
+                    gp->lmh_lent = false;
+                }
+                gp->lmh_off = gp->lmh_wk = 0;
             }
+            Stage& g0 = *m.stages[0];
             g0.egc.clear();
             g0.egc_d.clear();
             g0.egc_cap = 0;
-            g0.lmh_off = g0.lmh_wk = 0;
             m.cache_unlend();
             m.reset_dev_cache();
         }
@@ -5338,12 +7898,218 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                             : ("MemAvailable " + std::to_string((int) (avail / 1073741824.0)) + " GiB").c_str(),
                     g0.dev, lm_w > 0 ? (double) (base + g0.lm_extra_bytes(TM, 3, lm_w)) / 1073741824.0 : 0.0, (double) cap / 1073741824.0);
         }
+    } else if (lm_env && hp.arch == Arch::mistral5 && rio && !rec && !imx && plan.size() >= 2 && lm_ring <= kRingCap &&   // (imx:
+               // the imatrix counts a layer's tokens once a wave)
+               std::all_of(plan.begin(), plan.end(), [&](int T) { return mode_of(T) == 0; })) {
+        // Mistral 5 adaptive wave-partitioned layer-major: sizes each GPU's ring independently to its post-KV-growth loan
+        // budget (up to hp.n_expert = 512, down to kMinRing = 64 at 1M context), with optional 2-GPU LM_HOST=1/2.
+        const Stage& g0 = *stages[0];
+        const size_t cap0 = g0.lend_bytes(g0.lendable_lm());
+        const size_t rb0 = ring_blob(0);
+        const bool has_g1 = stages.size() >= 2;
+        const size_t cap1 = has_g1 ? stages[1]->lend_bytes(stages[1]->lendable_lm()) : 0;
+        const size_t rb1 = has_g1 ? ring_blob(1) : 0;
+        constexpr int kMinRing = 64;
+        const size_t wc_want = wcache_bytes_want();
+        const size_t wc_res = wc_want > 0 ? wc_want + 256 : 0;
+        auto stage_ring = [&](int si, int k, int kw) -> int {
+            const Stage& g = *stages[(size_t) si];
+            const size_t cap = si == 0 ? cap0 : cap1;
+            const size_t rb = si == 0 ? rb0 : rb1;
+            if (rb == 0) return 0;
+            const size_t fixed = Stage::prompt_bytes(*this, TM, sub, 0, g.last, g.di, 0, g.cand_rows()) +
+                                 g.lm_extra_bytes(TM, k, kw);
+            if (fixed >= cap) return 0;
+            // Reserve WCACHE headroom whenever ring >= kMinRing still fits so Stage::lend() never starves wcache on GPU 1.
+            const size_t avail = (wc_res > 0 && fixed + wc_res < cap && (cap - fixed - wc_res) / rb >= (size_t) kMinRing)
+                                     ? (cap - fixed - wc_res)
+                                     : (cap - fixed);
+            const int r = (int) std::min<size_t>((size_t) hp.n_expert, avail / rb);
+            return (r / kGroup) * kGroup;
+        };
+        // On 2 balanced GPUs, keep >= 4 overlapping windows (when >= 8 chunks) or >= 2 windows (when >= 4 chunks)
+        // so GPU 0 and GPU 1 pipeline concurrently instead of serializing the whole prompt into 1 window.
+        const int pipe_cap = has_g1
+                                 ? ((int) plan.size() >= 8 ? std::max(2, (int) plan.size() / 4)
+                                    : (int) plan.size() >= 4 ? std::max(2, (int) plan.size() / 2)
+                                    : (int) plan.size())
+                                 : (int) plan.size();
+        int best_k = 0, best_r0 = 0, best_r1 = 0;
+        for (const int min_r : {320, 256, kMinRing}) {
+            for (int k = std::min<int>(lm_max, pipe_cap); k >= 2 && best_k == 0; --k) {
+                const int r0 = stage_ring(0, k, 0);
+                const int r1 = has_g1 ? stage_ring(1, k, 0) : (int) hp.n_expert;
+                if (r0 >= min_r && (!has_g1 || r1 >= min_r)) {
+                    best_k = k;
+                    best_r0 = r0;
+                    best_r1 = has_g1 ? r1 : 0;
+                }
+            }
+            if (best_k > 0) break;
+        }
+        if (best_k == 0) {
+            for (int k = std::min<int>(lm_max, (int) plan.size()); k >= 2 && best_k == 0; --k) {
+                const int r0 = stage_ring(0, k, 0);
+                if (r0 >= kMinRing) {
+                    best_k = k;
+                    best_r0 = r0;
+                    best_r1 = 0;
+                }
+            }
+        }
+        // the window's routing buffers (Stage::lw_grow) are VRAM beside the loan: a GPU without room for them reads the prompt
+        // chunk by chunk, as without the switch, or in the smaller window that did fit
+        const auto room_for = [&](int k, bool on1) {
+            std::string e2;
+            const bool ok = stages[0]->lw_grow(2 * k, TM, e2) && (!on1 || stages[1]->lw_grow(2 * k, TM, e2));
+            if (!ok) fprintf(stderr, "strata-x: mistral5 layer-major: no windows of %d chunks (%s)\n", k, e2.c_str());
+            return ok;
+        };
+        if (best_k > 0 && !room_for(best_k, has_g1 && best_r1 >= kMinRing)) best_k = 0;
+        if (best_k > 0) {
+            lm_k = best_k;
+            lm_ring0 = best_r0;
+            if (has_g1 && best_r1 >= kMinRing) {
+                lm_k1 = best_k;
+                lm_ring1 = best_r1;
+            }
+        }
+        static const bool keep_long_one = ssd_policy::ssd_env("KEEP_LONG_ONE") && ssd_policy::ssd_env("KEEP_LONG_ONE")[0] == '1';
+        static const bool keep_done_lm = ssd_policy::ssd_env_flag("KEEP_DONE_LM", false);
+        if (lm_k >= (int) plan.size() && !keep_long_one) {
+            std::lock_guard<std::mutex> lk(rio->mu);
+            if (rio->long_now) {
+                rio->long_now = false;
+                rio->prefer_ge = -1;
+            }
+            if (keep_done_lm) {
+                stages[0]->one_piece = true;
+                if (has_g1 && lm_k1 >= (int) plan.size()) stages[1]->one_piece = true;
+            }
+        }
+        static const int lm_host_env = ssd_policy::ssd_env("LM_HOST") ? std::atoi(ssd_policy::ssd_env("LM_HOST")) : 0;
+        static const int lm_host_max = [] {
+            if (const char* e = ssd_policy::ssd_env("LM_HOST_MAX"); e && e[0]) return std::max(4, std::atoi(e));
+            return 32;
+        }();
+        if (lm_host_env >= 1 && (int) plan.size() > std::max(lm_k, 3)) {
+            const size_t tok = (size_t) hp.hc * hp.n_embd * sizeof(float);
+            lm_chunk_b = ((size_t) TM * tok + 255) & ~(size_t) 255;
+            const int lendable = cache_lendable(lm_chunk_b);
+            static const double keep_gib = ssd_policy::ssd_env("LM_HOST_KEEP_GIB") ? std::atof(ssd_policy::ssd_env("LM_HOST_KEEP_GIB"))
+                                                                                    : opt.resident_headroom_gib;
+            const uint64_t avail = lm_mem_available(), keep = (uint64_t) (keep_gib * 1073741824.0);
+            const uint64_t room = avail > keep ? avail - keep : 0;
+            const int nck = (int) plan.size() + (pctl ? (int) pctl->cuts.size() : 0);
+            const int kcap = std::min(nck, lm_host_max);
+            // what a window of k chunks pins beside its rows, on each GPU that runs it: the copies of its running state
+            // (Stage::lend) and, where the ring holds less than a layer's experts, the waves' staging (Stage::lm_wave_ensure:
+            // all of it, for a GPU with no VRAM to spare)
+            const auto host_extra = [&](int k, int r0, int r1) -> uint64_t {
+                uint64_t b = 0;
+                for (int si = 0; si < (has_g1 ? 2 : 1); ++si) {
+                    const int r = si == 0 ? r0 : r1;
+                    if (r < kMinRing) continue;
+                    b += (uint64_t) (2 * k + 1) * ((stages[(size_t) si]->run_state_bytes() + 255) & ~(size_t) 255);
+                    if (r < (int) hp.n_expert) {
+                        const uint64_t hx = (uint64_t) k * (uint64_t) TM * (uint64_t) hp.ex() * sizeof(float);
+                        b += hx + (m5_wave_gpu_accum_on() ? hx : hx * (uint64_t) hp.n_used);
+                    }
+                }
+                return b;
+            };
+            int kw = 0, hr0 = 0, hr1 = 0;
+            for (const int min_r1 : {320, 192, kMinRing}) {
+                const int min_r0 = min_r1 >= 320 ? 320 : min_r1 >= 192 ? 256 : kMinRing;
+                if (lm_host_env == 2 && nck >= 8) {
+                    int half = std::min({(nck + 1) / 2, kcap, lendable / 2});
+                    while (half >= 4) {
+                        const int r0 = stage_ring(0, 3, half);
+                        const int r1 = has_g1 ? stage_ring(1, 3, half) : (int) hp.n_expert;
+                        if (r0 >= min_r0 && (!has_g1 || r1 >= min_r1)) break;
+                        --half;
+                    }
+                    if (half >= 4 && (lm_k < 2 || (nck + half - 1) / half < (nck + lm_k - 1) / lm_k)) {
+                        kw = half;
+                        hr0 = stage_ring(0, 3, half);
+                        hr1 = has_g1 ? stage_ring(1, 3, half) : 0;
+                        lm_lend = true;
+                        lm_dbl = true;
+                        break;
+                    }
+                }
+                for (int k = kcap; k > 3 && kw == 0; --k) {
+                    const int r0 = stage_ring(0, 3, k);
+                    const int r1 = has_g1 ? stage_ring(1, 3, k) : (int) hp.n_expert;
+                    if (r0 < min_r0 || (has_g1 && r1 < min_r1)) continue;
+                    if (k <= lendable) {
+                        kw = k;
+                        hr0 = r0;
+                        hr1 = has_g1 ? r1 : 0;
+                        lm_lend = true;
+                    } else if ((uint64_t) k * (uint64_t) TM * tok + host_extra(k, r0, has_g1 ? r1 : 0) <= room) {
+                        kw = k;
+                        hr0 = r0;
+                        hr1 = has_g1 ? r1 : 0;
+                    }
+                }
+                if (kw > 0) break;
+            }
+            if (kw > lm_k && room_for(kw, has_g1 && hr1 >= kMinRing)) {
+                const int prev_k = lm_k, prev_k1 = lm_k1, prev_r0 = lm_ring0, prev_r1 = lm_ring1;
+                lm_k = 3;
+                lm_w = kw;
+                lm_ring0 = hr0;
+                if (has_g1 && hr1 >= kMinRing) {
+                    lm_k1 = 3;
+                    lm_w1 = kw;
+                    lm_ring1 = hr1;
+                }
+                if (lm_lend) {
+                    lend_end.on = true;
+                    const int nb = lm_dbl ? 2 * lm_w : lm_w;
+                    if (cache_lend(nb, lm_chunk_b, lm_blk) < nb) {
+                        cache_unlend();
+                        lm_blk.clear();
+                        lm_lend = false;
+                        lm_dbl = false;
+                        lend_end.on = false;
+                        lm_k = prev_k;
+                        lm_k1 = prev_k1;
+                        lm_w = 0;
+                        lm_w1 = 0;
+                        lm_ring0 = prev_r0;
+                        lm_ring1 = prev_r1;
+                    }
+                }
+                if (lm_w > 0 && !lm_dbl && lm_w >= nck) {
+                    std::lock_guard<std::mutex> lk(rio->mu);
+                    rio->deep_cap = 3 * (int) hp.n_expert;
+                    if (keep_done_lm && !keep_long_one) {
+                        if (rio->long_now) {
+                            rio->long_now = false;
+                            rio->prefer_ge = -1;
+                        }
+                        stages[0]->one_piece = true;
+                        if (has_g1 && lm_w1 >= nck) stages[1]->one_piece = true;
+                    }
+                }
+            } else {
+                lm_lend = false;
+                lm_dbl = false;
+            }
+        }
+        if (lm_w > 0 || lm_k > 0)
+            fprintf(stderr, "strata-x: mistral5 layer-major: %zu chunks of up to %d tokens, windows of %d%s (GPU 0 ring %d, GPU 1 ring %d)\n",
+                    plan.size(), TM, lm_w > 0 ? lm_w : lm_k, lm_w > 0 ? (lm_dbl ? " [LM_HOST=2]" : " [LM_HOST=1]") : "",
+                    lm_ring0, lm_ring1);
+        else
+            fprintf(stderr, "strata-x: mistral5 layer-major: no window fits - %zu chunks of up to %d tokens, one by one\n", plan.size(), TM);
     }
     // moex (DSV41_BACKLOG #78), STRATA_DSV41_STOP_LAYERS=1 (and a layer-major window, whose copies it uses): a stop between a
     // chunk's layers (DeepSeek-V4.1 on two or more stages, a call the serving layer controls: never an image span, which is
     // read whole)
-    static const bool stop_env = ssd_policy::ssd_env("STOP_LAYERS") && ssd_policy::ssd_env("STOP_LAYERS")[0] == '1';
-    stop_layers = (stop_env || lm_k > 0) && (hp.v41 || hp.arch == Arch::inkling2 || hp.arch == Arch::ernie) && stages.size() >= 2 && pctl != nullptr;
+    stop_layers = (stop_env || lm_k > 0) && stop_can;
     // moex (#76): opt-in STRATA_DSV41_EG_FIRST=1, a layer-major call's engram reads first (Impl::eg_first).  Off: with the
     // record reads held while each fetch ran, the cold 44K read took 650.4 s against 204.5 s without (the drive in its slow
     // mode, 2026-10-21) - every read waited behind the slowest
@@ -5407,7 +8173,8 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     if (lend_persist_on() && stages.size() >= 2) {
         for (size_t si = 0; si < stages.size(); ++si) {
             stages[si]->lm_k = si == 0 ? lm_k : (si == 1 ? lm_k1 : 0);
-            stages[si]->lm_win = si == 0 ? lm_w : 0;
+            stages[si]->lm_win = si == 0 ? lm_w : (si == 1 ? lm_w1 : 0);
+            stages[si]->lm_ring = si == 0 ? lm_ring0 : (si == 1 ? lm_ring1 : 0);
         }
         std::vector<std::string> lerrs(stages.size());
         std::vector<std::future<bool>> lfuts;
@@ -5415,7 +8182,8 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         for (size_t si = 0; si < stages.size(); ++si)
             lfuts.push_back(std::async(std::launch::async, [&, si] {
                 Stage& g = *stages[si];
-                return g.lend(TM, sub, g.lm_k > 0 ? lm_ring : ring, lerrs[si]);
+                const int gring = g.lm_k > 0 ? (g.lm_ring > 0 ? g.lm_ring : lm_ring) : ring;
+                return g.lend(TM, sub, gring, lerrs[si]);
             }));
         bool lend_ok = true;
         for (size_t si = 0; si < stages.size(); ++si)
@@ -5429,6 +8197,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                 g2->give_back_slots();
                 g2->lm_k = 0;
                 g2->lm_win = 0;
+                g2->lm_ring = 0;
             }
             return false;
         }
@@ -5436,12 +8205,15 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         for (size_t si = 0; si < stages.size(); ++si) {
             Stage& g = *stages[si];
             g.lm_k = si == 0 ? lm_k : (si == 1 ? lm_k1 : 0);
-            g.lm_win = si == 0 ? lm_w : 0;
-            if (!g.lend(TM, sub, g.lm_k > 0 ? lm_ring : ring, err)) {
+            g.lm_win = si == 0 ? lm_w : (si == 1 ? lm_w1 : 0);
+            g.lm_ring = si == 0 ? lm_ring0 : (si == 1 ? lm_ring1 : 0);
+            const int gring = g.lm_k > 0 ? (g.lm_ring > 0 ? g.lm_ring : lm_ring) : ring;
+            if (!g.lend(TM, sub, gring, err)) {
                 for (auto& g2 : stages) {
                     g2->give_back_slots();
                     g2->lm_k = 0;
                     g2->lm_win = 0;
+                    g2->lm_ring = 0;
                 }
                 return false;
             }
@@ -5472,7 +8244,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     }
     if (lm_w > 0 && lm_lend) {   // (§63 step 2) the rows and engram rows of chunk c in lent block c
         Stage& g0 = *stages[0];
-        const size_t bytes = (size_t) TM * (row_bytes + pre_bytes + (size_t) hp.idx_topk * sizeof(int32_t) +
+        const size_t bytes = (size_t) TM * (row_bytes + pre_bytes + (hp.v41 ? (size_t) hp.idx_topk * sizeof(int32_t) : 0) +
                                             (g0.cand_rows() ? lm_cand_row(*this) : 0));
         if (!g0.lmh_lent)
             for (uint8_t* hb : g0.lmh) host_free(hb);   // (a host window's own rows from an earlier call)
@@ -5497,7 +8269,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         g0.egc_cap = TM;
     } else if (lm_w > 0) {   // moex (§63): each chunk of a host window its pinned rows - [R | pre-mix | top-k lists | candidate
         Stage& g0 = *stages[0];   // masks], T rows each: the first two the hand-off's layout, so the next stage reads them where
-        const size_t bytes = (size_t) TM * (row_bytes + pre_bytes + (size_t) hp.idx_topk * sizeof(int32_t) +   // they are
+        const size_t bytes = (size_t) TM * (row_bytes + pre_bytes + (hp.v41 ? (size_t) hp.idx_topk * sizeof(int32_t) : 0) +   // they are
                                             (g0.cand_rows() ? lm_cand_row(*this) : 0));
         if (g0.lmh_lent) {   // (never: the call that lent them gave them back and cleared them)
             g0.lmh.clear();
@@ -5534,8 +8306,9 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     }
     for (auto& gp : stages) {
         gp->st.prefill_chunk = TM;
-        gp->st.prefill_ring = gp->lm_k > 0 ? lm_ring : ring;
+        gp->st.prefill_ring = gp->lm_k > 0 ? (gp->lm_ring > 0 ? gp->lm_ring : lm_ring) : ring;
         gp->run_pos = pos0;   // moex (#78): every stage's running state is at the call's start
+        gp->read_failed.store(0);   // (a call that was stopped can leave a mark that no check took: not this call's)
     }
     // moex (DSV41_BACKLOG #81), diagnostics on: a line every 20 s while a read of 4096 tokens or more runs - each GPU's chunk or
     // window, layer, stream and reads ahead, the window's engram fetches, the drive - so a read that stalls says where (the
@@ -5617,7 +8390,10 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         const bool lm_tap_dbl = lm_k > 0 && stages.size() >= 2;
         for (auto& gp : stages) {
             const int need_slots = gp->last ? std::max(1, wk_cap) : std::max(2, (lm_tap_dbl ? 2 : 1) * wk_cap);
-            if (!gp->ik_dspark_ensure_tap_host(need_slots, TM, err)) return false;
+            if (!gp->ik_dspark_ensure_tap_host(need_slots, TM, err)) {
+                for (auto& g2 : stages) g2->give_back_slots();
+                return false;
+            }
         }
     }
     const int pt_lvl = prefill_timing_level();
@@ -5821,8 +8597,10 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                     if (!pctl->on_cut || !std::binary_search(pctl->cuts.begin(), pctl->cuts.end(), pe)) continue;
                     if (const Stage::RunSnap* r = g0.run_snap_at(pe)) {
                         g0.lm_snap_src = r->d;
+                        g0.lm_snap_host = r->host;
                         pctl->on_cut(0, pe);
                         g0.lm_snap_src = nullptr;
+                        g0.lm_snap_host = false;
                     }
                 }
             if (stages.size() == 1) {
@@ -5871,8 +8649,15 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                     w1.push_back({nullptr, cks[i].T, pos0 + cks[i].c0, hand(i - a),
                                   n_nx > 0 ? toks + cks[i].c0 + 1 : nullptr, n_nx});
                 }
-                s1 = std::async(std::launch::async, [&, a, b, tap_off, w1 = std::move(w1)] {
+                s1 = std::async(std::launch::async, [&, a, b, hoff, tap_off, w1 = std::move(w1)] {
                     Stage& g1 = *stages[1];
+                    if (g1.lm_win > 0) {
+                        g1.lmh = g0.lmh;
+                        g1.lmh_bytes = g0.lmh_bytes;
+                        g1.lmh_lent = true;
+                        g1.lmh_off = (int) hoff;
+                        g1.lmh_wk = lm_dbl ? (int) wk : 0;
+                    }
                     if (ik_dsp) g1.ikd.tap_in_base = tap_off;
                     const auto t_win1 = clk::now();
                     if (!g1.prompt_window(w1, errs[1])) return false;
@@ -5887,8 +8672,10 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
                             if (pctl->on_cut && std::binary_search(pctl->cuts.begin(), pctl->cuts.end(), pe)) {
                                 if (const Stage::RunSnap* r = g1.run_snap_at(pe)) {
                                     g1.lm_snap_src = r->d;
+                                    g1.lm_snap_host = r->host;
                                     pctl->on_cut(1, pe);
                                     g1.lm_snap_src = nullptr;
+                                    g1.lm_snap_host = false;
                                 }
                             }
                             pctl->done = pe;
@@ -6044,9 +8831,12 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
         reset_dev_cache();
     }
     // moex (DSV41_BACKLOG #78): after a stop every stage's running state goes back to where the last stage got - the start
-    // of the chunk it did not finish, which each stage ahead of it kept (a stage that never got there keeps its own)
-    const bool stopped_layers = ok && stop_layers && pctl->stopped.load();
-    if (stopped_layers) {
+    // of the chunk it did not finish, which each stage ahead of it kept (a stage that never got there keeps its own).  After
+    // layer-major windows for every family and on one GPU too: a window's layers run past the position the call reports, and
+    // its copies (Stage::lend) hold that position; before, only the families and GPU counts of stop_layers went back, and
+    // the others' next request read on from a state ahead of its tokens
+    const bool stopped_call = ok && pctl != nullptr && pctl->stopped.load();
+    if (stopped_call && (stop_layers || lm_k > 0)) {
         const int64_t at = std::max<int64_t>(pos0, pctl->done);
         for (auto& gp : stages) {
             if (gp->run_pos == at) continue;
@@ -6092,6 +8882,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     for (auto& gp : stages) {   // moex (#76): the window's buffers were the loan's
         gp->lm_k = 0;
         gp->lm_win = 0;
+        gp->lm_ring = 0;
     }
     if (rio) rio->us_refill.fetch_add((int64_t) (ms_since(t_refill) * 1000.0), std::memory_order_relaxed);
     if (pt_lvl > 0) {
@@ -6129,7 +8920,7 @@ bool Engine::Impl::prompt(const int32_t* toks, int n, int64_t pos0, int n_avail,
     // stream
     const double ms = ms_since(t_all);
     const int nc = n_mode[0] + n_mode[1] + n_mode[2];   // a call whose chunks all took one mode measures it
-    if (stopped_layers) {   // moex (#78): a chunk cut short by a stop measures nothing
+    if (stopped_call || nc == 0) {   // moex (#78): a call cut short by a stop measures nothing, nor one of layer-major windows
     } else if (n_mode[1] == nc && n >= 128) {
         const double v = ms / n;
         cpu_ms_tok = cpu_ms_tok > 0.0 ? cpu_ms_tok + 0.3 * (v - cpu_ms_tok) : v;

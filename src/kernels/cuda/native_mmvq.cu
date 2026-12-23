@@ -43,6 +43,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <cstdio>
 #include <vector>
@@ -1218,6 +1219,23 @@ struct Q2KTraits {   // moex: load & unpack scales, quants, and dm ONCE per bloc
         }
         return r.dm.x * sumf_d - r.dm.y * sumf_m;
     }
+    __device__ static void apply_pair(const W& r0, const W& r1, const Q81Block* __restrict__ x, int iqs,
+                                      float& f0, float& f1) {
+        float sd0 = 0.0f, sm0 = 0.0f, sd1 = 0.0f, sm1 = 0.0f;
+        const int qi = iqs % 8;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int u = reinterpret_cast<const int*>(x[r0.bq8_offset + i].qs)[qi];
+            const float d8 = __low2float(x[r0.bq8_offset + i].ds);
+            const int sum_u = STRATA_DP4A(0x01010101, u, 0);
+            sd0 += d8 * (STRATA_DP4A(r0.vi[i], u, 0) * r0.sc[i]);
+            sm0 += d8 * ((r0.m[i] & 0xFF) * sum_u);
+            sd1 += d8 * (STRATA_DP4A(r1.vi[i], u, 0) * r1.sc[i]);
+            sm1 += d8 * ((r1.m[i] & 0xFF) * sum_u);
+        }
+        f0 = r0.dm.x * sd0 - r0.dm.y * sm0;
+        f1 = r1.dm.x * sd1 - r1.dm.y * sm1;
+    }
 };
 struct Q3KTraits {   // load & unpack scales and signed 3-bit weights ONCE per block (reused across all colliding tokens)
     using Block = Q3KBlock;
@@ -1228,12 +1246,29 @@ struct Q3KTraits {   // load & unpack scales and signed 3-bit weights ONCE per b
         W r;
         r.bq8_offset = 4 * (iqs / 8);
         const int scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
-        r.d = w->d;
         const uint32_t vl = static_cast<uint32_t>(load_int_b2(w->qs, iqs));
+#if !defined(__HIPCC__)
+        // All 16 lanes of each half-warp read the same Q3_K block: load scales/d on 4 lanes & hmask on 8 lanes, then broadcast
+        const int lane = int(threadIdx.x & 31);
+        const unsigned hmask = (lane < 16) ? 0x0000FFFFu : 0xFFFF0000u;
+        const int hbase = lane & 16;
+        uint32_t sv = 0u;
+        if (iqs < 3) sv = static_cast<uint32_t>(load_int_b2(w->scales, iqs));
+        else if (iqs == 3) sv = __float_as_uint(static_cast<float>(w->d));
+        const uint32_t s0 = __shfl_sync(hmask, sv, hbase + 0);
+        const uint32_t s1 = __shfl_sync(hmask, sv, hbase + 1);
+        const uint32_t s2 = __shfl_sync(hmask, sv, hbase + 2);
+        r.d = __uint_as_float(__shfl_sync(hmask, sv, hbase + 3));
+        const uint32_t hm_in = (iqs < 8) ? static_cast<uint32_t>(load_int_b2(w->hmask, iqs)) : 0u;
+        const uint32_t hm = __shfl_sync(hmask, hm_in, hbase + (iqs & 7));
+        const uint32_t vh = (~hm) >> r.bq8_offset;
+#else
+        r.d = w->d;
         const uint32_t vh = static_cast<uint32_t>(~load_int_b2(w->hmask, iqs % 8) >> r.bq8_offset);
         const uint32_t s0 = static_cast<uint32_t>(load_int_b2(w->scales, 0));
         const uint32_t s1 = static_cast<uint32_t>(load_int_b2(w->scales, 1));
         const uint32_t s2 = static_cast<uint32_t>(load_int_b2(w->scales, 2));
+#endif
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int isc = scale_offset + 2 * i;
@@ -1648,6 +1683,21 @@ struct GroupArgs {
 // of the row, kbx = tid / F::T + i F::BPI, and adds them in the same order; the warps' partials and the warp sum likewise), so
 // every output is bitwise the RS = 1 kernel's; fewer, longer blocks (a decode window's Q3_K down rows: 128 threads did one
 // step each, 155 GB/s on a 760 GB/s card).  STRATA_MMVQ_GROUPED_ROWS picks RS (native_mmvq_grouped)
+// The zero-activation skip of every MXFP4 grouped launch (made for Clamped-ReLU^2's down rows, where many activations are 0):
+// a thread whose 16 quantized activations, or whose block's scale, are 0 adds +0.0f to sums that start at +0.0f - the same bits
+// without its weight loads.  Two cases gave NaN there and give 0 with the skip: a weight block whose E8M0 scale is the format's
+// NaN code 0xFF (a broken file: moex/tools/mistral5/convert_gguf.cpp refuses it), and a block of 32 NaN activations (they
+// quantize to 0, their scale to NaN; a NaN in the residual itself stays there, for STRATA_NAN_GUARD to see)
+template<typename F>
+__device__ __forceinline__ bool grouped_skip_act(const Q81Block* __restrict__, int) { return false; }
+
+template<>
+__device__ __forceinline__ bool grouped_skip_act<SmallTraits<MXFP4Block, 4>>(const Q81Block* __restrict__ x, int iqs) {
+    if (__low2float(x->ds) == 0.0f) return true;
+    const int* q8 = reinterpret_cast<const int*>(x->qs) + iqs;
+    return (q8[0] | q8[1] | q8[4] | q8[5]) == 0;
+}
+
 template<typename F, bool PAIR, int RS>
 __launch_bounds__(WARPS * WARP, 4)
 __global__ void native_mmvq_grouped_kernel(const Q81Block* __restrict__ x, float* __restrict__ y, int n_in, int n_out,
@@ -1678,6 +1728,7 @@ __global__ void native_mmvq_grouped_kernel(const Q81Block* __restrict__ x, float
     for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
         const int kby = kbx * F::KBY;
         const int kqs = F::kqs(tid);
+        if (grouped_skip_act<F>(x + kby, kqs)) continue;
 #pragma unroll
         for (int r = 0; r < RS; ++r) {
             if (RS > 1 && row0 + r >= n_out) break;
@@ -1739,6 +1790,7 @@ __global__ void native_mmvq_grouped_pk2_kernel(const Q81Block* __restrict__ x, f
     for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
         const int kby = kbx * F::KBY;
         const int kqs = F::kqs(tid);
+        if (grouped_skip_act<F>(x + kby, kqs)) continue;
 #pragma unroll
         for (int r = 0; r < RS; ++r) {
             if (row0 + r >= n_out) break;
@@ -1768,7 +1820,7 @@ __global__ void native_mmvq_grouped_pk2_kernel(const Q81Block* __restrict__ x, f
 // l and 32 + l - each from 0.0f as there (tmp += apply) - then adds the second to the first (warp 1's partial onto warp 0's
 // sum) and warp_sum: every output that kernel's bits, without its shared memory and __syncthreads.  8 warps a block, R rows
 // a warp
-template<typename F, bool PAIR, int R>
+template<typename F, bool PAIR, int R, int STEPS = 2>
 __launch_bounds__(256)
 __global__ void native_mmvq_grouped_w_kernel(const Q81Block* __restrict__ x, float* __restrict__ y, int n_in, int n_out,
                                              GroupArgs ga) {
@@ -1795,21 +1847,34 @@ __global__ void native_mmvq_grouped_w_kernel(const Q81Block* __restrict__ x, flo
     x += std::size_t(p / ga.pairs_per_col) * x_stride;
     const int kb0 = lane / F::T, kb1 = (WARP + lane) / F::T;   // (the pk2 half's threads lane and 32 + lane)
     const int kq0 = F::kqs(lane), kq1 = F::kqs(WARP + lane);
+    const int kb2 = (2 * WARP + lane) / F::T;
+    const int kq2 = F::kqs(2 * WARP + lane);
+    const bool do0 = kb0 < blocks_per_row && !grouped_skip_act<F>(x + kb0 * F::KBY, kq0);
+    const bool do1 = kb1 < blocks_per_row && !grouped_skip_act<F>(x + kb1 * F::KBY, kq1);
+    const bool do2 = (STEPS >= 3) && kb2 < blocks_per_row && !grouped_skip_act<F>(x + kb2 * F::KBY, kq2);
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         if (row0 + r >= n_out) break;
         const typename F::Block* wr = w + std::size_t(row0 + r) * blocks_per_row;
         float t0 = 0.0f, t1 = 0.0f;
-        if (kb0 < blocks_per_row) {
+        if (do0) {
             const typename F::W wv = F::load(wr + kb0, kq0);
             t0 += F::apply(wv, x + kb0 * F::KBY, kq0);
         }
-        if (kb1 < blocks_per_row) {
+        if (do1) {
             const typename F::W wv = F::load(wr + kb1, kq1);
             t1 += F::apply(wv, x + kb1 * F::KBY, kq1);
         }
         float t = t0;
         t += t1;
+        if constexpr (STEPS >= 3) {
+            float t2 = 0.0f;
+            if (do2) {
+                const typename F::W wv = F::load(wr + kb2, kq2);
+                t2 += F::apply(wv, x + kb2 * F::KBY, kq2);
+            }
+            t += t2;
+        }
         t = warp_sum(t);
         if (lane == 0) yo[row0 + r] = t;
     }
@@ -1865,13 +1930,20 @@ bool grouped_pack_on() {
 template<typename F>
 void launch_grouped(const GroupArgs& ga, const void* x_q8_1, float* y, int n_in, int n_out, int n_pairs, cudaStream_t s) {
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    // moex (STRATA_MMVQ_GROUPED_WARP): those short rows one warp a row instead (native_mmvq_grouped_w_kernel - the same bits)
-    if (const int wr = grouped_warp_rows(); wr > 0 && grouped_rows() == 8 && n_in / F::DIV * F::T <= 64 && grouped_pack_on()) {
+    // moex (STRATA_MMVQ_GROUPED_WARP): short rows (<= 64: STEPS=2; 65..96 e.g. Mistral 5 Flash nx=1536: STEPS=3) one warp a row (bit-exact)
+    const int bpt = (n_in / F::DIV) * F::T;
+    if (const int wr = grouped_warp_rows(); wr > 0 && grouped_rows() == 8 && bpt <= 96 && grouped_pack_on()) {
         const unsigned nb = unsigned((n_out + 8 * wr - 1) / (8 * wr));
         const dim3 g(ga.y2 ? 2 * nb : nb, unsigned(n_pairs));
-        if (wr == 1) { if (ga.y2) native_mmvq_grouped_w_kernel<F, true, 1><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); else native_mmvq_grouped_w_kernel<F, false, 1><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); }
-        else if (wr == 2) { if (ga.y2) native_mmvq_grouped_w_kernel<F, true, 2><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); else native_mmvq_grouped_w_kernel<F, false, 2><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); }
-        else { if (ga.y2) native_mmvq_grouped_w_kernel<F, true, 4><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); else native_mmvq_grouped_w_kernel<F, false, 4><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); }
+        if (bpt <= 64) {
+            if (wr == 1) { if (ga.y2) native_mmvq_grouped_w_kernel<F, true, 1, 2><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); else native_mmvq_grouped_w_kernel<F, false, 1, 2><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); }
+            else if (wr == 2) { if (ga.y2) native_mmvq_grouped_w_kernel<F, true, 2, 2><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); else native_mmvq_grouped_w_kernel<F, false, 2, 2><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); }
+            else { if (ga.y2) native_mmvq_grouped_w_kernel<F, true, 4, 2><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); else native_mmvq_grouped_w_kernel<F, false, 4, 2><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); }
+        } else {
+            if (wr == 1) { if (ga.y2) native_mmvq_grouped_w_kernel<F, true, 1, 3><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); else native_mmvq_grouped_w_kernel<F, false, 1, 3><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); }
+            else if (wr == 2) { if (ga.y2) native_mmvq_grouped_w_kernel<F, true, 2, 3><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); else native_mmvq_grouped_w_kernel<F, false, 2, 3><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); }
+            else { if (ga.y2) native_mmvq_grouped_w_kernel<F, true, 4, 3><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); else native_mmvq_grouped_w_kernel<F, false, 4, 3><<<g, 256, 0, s>>>(x, y, n_in, n_out, ga); }
+        }
         return;
     }
     // short rows at 8 rows a block: two rows side by side (native_mmvq_grouped_pk2_kernel - the same bits)
@@ -1984,24 +2056,66 @@ __device__ __forceinline__ void coalesced_row_loop(const typename F::Block* __re
         pid[c] = p;
         col[c] = p / pairs_per_col;
     }
-    if constexpr (RPW == 2 && MC <= 4) {
+    if constexpr (RPW == 2) {
         const bool has1 = (row0 + 1 < n_out);
         const typename F::Block* wr0 = w + std::size_t(row0) * blocks_per_row;
         const typename F::Block* wr1 = w + std::size_t(has1 ? row0 + 1 : row0) * blocks_per_row;
         float acc0[MC], acc1[MC];
 #pragma unroll
         for (int c = 0; c < MC; ++c) { acc0[c] = 0.0f; acc1[c] = 0.0f; }
-        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WPB) {
-            const int kby = kbx * F::KBY;
-            const typename F::W wv0 = F::load(wr0 + kbx, kqs);
-            const typename F::W wv1 = has1 ? F::load(wr1 + kbx, kqs) : wv0;
+        auto accum_pair = [&](const typename F::W& wv0, const typename F::W& wv1, int kby) {
 #pragma unroll
             for (int c = 0; c < MC; ++c) {
                 if (c < m) {
                     const Q81Block* xc = x + std::size_t(col[c]) * x_stride + kby;
-                    acc0[c] += F::apply(wv0, xc, kqs);
-                    if (has1) acc1[c] += F::apply(wv1, xc, kqs);
+                    if constexpr (std::is_same_v<F, Q2KTraits>) {
+                        if (has1) {
+                            float f0, f1;
+                            Q2KTraits::apply_pair(wv0, wv1, xc, kqs, f0, f1);
+                            acc0[c] += f0;
+                            acc1[c] += f1;
+                        } else {
+                            acc0[c] += F::apply(wv0, xc, kqs);
+                        }
+                    } else {
+                        acc0[c] += F::apply(wv0, xc, kqs);
+                        if (has1) acc1[c] += F::apply(wv1, xc, kqs);
+                    }
                 }
+            }
+        };
+        if constexpr (WPB == 2) {
+            const int even_bpr = blocks_per_row & ~1;
+            for (int kbx = lane / F::T; kbx < even_bpr; kbx += 2) {
+                const int kby = kbx * F::KBY;
+                const typename F::W wv0 = F::load(wr0 + kbx, kqs);
+                const typename F::W wv1 = has1 ? F::load(wr1 + kbx, kqs) : wv0;
+                accum_pair(wv0, wv1, kby);
+            }
+            if (even_bpr < blocks_per_row) {
+                // Odd trailing block (e.g. Q3_K/Q2_K down bpr=9): pair row0 on lo half-warp + row1 on hi half-warp
+                const int kbx = even_bpr;
+                const int kby = kbx * F::KBY;
+                const bool hi = (lane >= F::T);
+                if (!hi || has1) {
+                    const typename F::W wv = F::load((hi ? wr1 : wr0) + kbx, kqs);
+#pragma unroll
+                    for (int c = 0; c < MC; ++c) {
+                        if (c < m) {
+                            const Q81Block* xc = x + std::size_t(col[c]) * x_stride + kby;
+                            const float v = F::apply(wv, xc, kqs);
+                            if (hi) acc1[c] += v;
+                            else acc0[c] += v;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WPB) {
+                const int kby = kbx * F::KBY;
+                const typename F::W wv0 = F::load(wr0 + kbx, kqs);
+                const typename F::W wv1 = has1 ? F::load(wr1 + kbx, kqs) : wv0;
+                accum_pair(wv0, wv1, kby);
             }
         }
 #pragma unroll

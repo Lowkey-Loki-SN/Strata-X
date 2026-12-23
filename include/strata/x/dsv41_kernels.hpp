@@ -69,7 +69,8 @@ inline int dsv41_cand_bytes(int max_rows, int bsize) { return ((max_rows + bsize
 /// (its time grows with the visible rows).  The same bits either way.
 inline int dsv41_cand_key_stride(int max_rows, int bsize) { return (max_rows + bsize - 1) / bsize; }
 void dsv41_candidates(const float* score, int max_rows, int ratio, int keep, int bsize, uint8_t* cand, int cand_bytes,
-                      int64_t pos0, int T, void* stream, const int64_t* pos_dev = nullptr, uint32_t* keys = nullptr);
+                      int64_t pos0, int T, void* stream, const int64_t* pos_dev = nullptr, uint32_t* keys = nullptr,
+                      bool keys_ready = false);
 
 /// The later index sources score only inside the candidates: score[t][j] = -inf where block j / bsize's bit is 0, j < n_vis.
 void dsv41_cand_mask(float* score, int max_rows, int ratio, const uint8_t* cand, int cand_bytes, int bsize, int64_t pos0,

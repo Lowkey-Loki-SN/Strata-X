@@ -37,8 +37,12 @@ WIDE_PUBLIC = {
     "q2_0_gguf_rows_multi_avx2_v", "q2_0_gguf_rows_multi_avx2_legacy", "q2_0_gguf_rows_multi_avx2_bitplane",
     "act_quant_q8_1_avx2", "q8k_quant_avx2", "kq256_gu_rows", "kq256_rows", "bf16_rows_dot_multi",
     "mx512_rows",   # moex: MXFP4 rows (mx_avx512.cpp); native_expert.cpp calls it only behind cpu_avx512bw_ok()
+    "mx512_nongated_rows", "mx512_nongated_rows_q8",   # moex: Mistral 5's non-gated MXFP4 rows (mx_avx512.cpp); reached
+                                                       # only behind mx512_enabled() = cpu_avx512bw_ok() (native_expert.cpp,
+                                                       # pool.cpp via native_nongated_fused_q8_ok)
     "mx512_gu_rows", "q2k512_rows", "q2k512_gu_rows", "q3k512_rows", "q3k512_gu_rows",
     "q3k512_rows_bsums", "q3k512_gu_rows_bsums",
+    "q8k_quant_avx512", "mx512_shared_pack_set", "mx512_shared_pack_clear",
 }
 WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "mx_avx512.cpp")
 

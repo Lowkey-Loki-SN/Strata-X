@@ -8,6 +8,7 @@
 // So this builds a fixture where that happens, computes the greedy pick under BOTH orders, and requires them to
 // DIFFER - then requires the kernel to agree with the specified one.  Without the first half, the test would
 // pass against either order.
+#include "strata/core/coupled_draft.hpp"
 #include "strata/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -424,6 +425,117 @@ std::vector<int> window_of(const std::vector<int>& hist, int hist_len, int t, in
     return std::vector<int>(row + (hist_len - h), row + hist_len);
 }
 
+// moex: the coupled draft of a request that samples the whole vocabulary (coupled_draft_sample).  Made from the logits of the
+// row that checks it, it must be the token that row draws - sample_tokens with that row's counter, the penalties counted over
+// the same history (the drafter's ring) - carry that token's softmax probability over every token, and be the ring's next
+// entry.  Without STRATA_SPEC_COUPLED_FULL=1: all of that over the 64 best logits only, the chain at top_k 64 with the same noise.
+int coupled_full_test() {
+    const char* e = std::getenv("STRATA_SPEC_COUPLED_FULL");
+    const bool full = e && e[0] == '1';
+    const int cap = 64;   // the ring's history; the draft goes into the slot after it
+    std::mt19937 rng(31);
+    std::normal_distribution<float> g(0.0f, 3.0f);
+    int cases = 0, differ = 0, prob_off = 0, ring_off = 0;
+    for (const int nv : {5000, 129280, 262144}) {
+        for (int shape = 0; shape < 3; ++shape) {   // spread out; a few tokens far ahead; every second one banned
+            std::vector<float> l((size_t) nv);
+            for (auto& v : l) v = g(rng);
+            if (shape == 1)
+                for (int i = 0; i < 5; ++i) l[(size_t) (rng() % (unsigned) nv)] = 22.0f + 0.5f * (float) i;
+            if (shape == 2)
+                for (int i = 0; i < nv; i += 2) l[(size_t) i] = -INFINITY;
+            std::vector<int> order((size_t) nv);
+            for (int i = 0; i < nv; ++i) order[(size_t) i] = i;
+            std::partial_sort(order.begin(), order.begin() + 8, order.end(),
+                              [&](int a, int b) { return l[(size_t) a] > l[(size_t) b]; });
+            std::vector<int> hist((size_t) cap, -1);   // unused slots, some of the likeliest tokens (one often), random ones
+            for (int i = 16; i < cap; ++i) hist[(size_t) i] = i % 3 ? order[(size_t) (i % 7)] : (int) (rng() % (unsigned) nv);
+            DeviceRows target(l, 1, hist, cap);
+            float *d_l = nullptr, *d_prob = nullptr;
+            int32_t *d_ring = nullptr, *d_step = nullptr, *d_id = nullptr;
+            strata::kernels::SamplerParams* d_p = nullptr;
+            void* scratch = nullptr;
+            check(cudaMalloc(&d_l, (size_t) nv * sizeof(float)), "coupled logits");
+            check(cudaMalloc(&d_prob, sizeof(float)), "coupled prob");
+            check(cudaMalloc(&d_ring, (size_t) (cap + 1) * sizeof(int32_t)), "coupled ring");
+            check(cudaMalloc(&d_step, sizeof(int32_t)), "coupled step");
+            check(cudaMalloc(&d_id, sizeof(int32_t)), "coupled id");
+            check(cudaMalloc(&d_p, sizeof(strata::kernels::SamplerParams)), "coupled params");
+            check(cudaMalloc(&scratch, strata::kernels::coupled_draft_scratch_bytes(nv)), "coupled scratch");
+            for (const bool pen : {false, true}) {
+                for (const float temp : {0.3f, 1.0f, 2.5f}) {
+                    for (const int32_t cell : {0, 977, 71234}) {
+                        strata::kernels::SamplerParams p;
+                        p.temperature = temp;
+                        p.top_k = 0;
+                        p.top_p = 1.0f;
+                        p.min_p = 0.0f;
+                        p.full_vocab = true;
+                        p.seed = 4242 + (uint64_t) shape;
+                        if (pen) {
+                            p.penalty_last_n = cap;
+                            p.penalty_repeat = 1.2f;
+                            p.penalty_freq = 0.05f;
+                            p.penalty_present = 0.3f;
+                        }
+                        strata::kernels::SamplerParams q = p;   // the row that checks the draft
+                        q.counter = strata::core::coupled_draft_counter(cell);
+                        if (!full) { q.full_vocab = false; q.top_k = 64; q.gumbel = true; }
+                        const int want = target.sample(q, nullptr)[0];
+
+                        std::vector<int32_t> ring(hist.begin(), hist.end());
+                        ring.push_back(-7);
+                        check(cudaMemcpy(d_l, l.data(), (size_t) nv * sizeof(float), cudaMemcpyHostToDevice), "coupled logits in");
+                        check(cudaMemcpy(d_ring, ring.data(), ring.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "coupled ring in");
+                        check(cudaMemcpy(d_step, &cell, sizeof cell, cudaMemcpyHostToDevice), "coupled step in");
+                        check(cudaMemcpy(d_p, &p, sizeof p, cudaMemcpyHostToDevice), "coupled params in");
+                        strata::kernels::coupled_draft_sample(d_l, nv, nullptr, nullptr, nv, d_p, d_ring, cap, 0, d_step, scratch,
+                                                              d_id, d_prob, nullptr);
+                        check(cudaDeviceSynchronize(), "coupled sync");
+                        int32_t id = -1, next = -1;
+                        float prob = -1.0f;
+                        check(cudaMemcpy(&id, d_id, sizeof id, cudaMemcpyDeviceToHost), "coupled id out");
+                        check(cudaMemcpy(&prob, d_prob, sizeof prob, cudaMemcpyDeviceToHost), "coupled prob out");
+                        check(cudaMemcpy(&next, d_ring + cap, sizeof next, cudaMemcpyDeviceToHost), "coupled ring out");
+
+                        std::vector<float> s = l;   // the host's softmax, after the penalties
+                        if (pen) {
+                            std::vector<int> n((size_t) nv, 0);
+                            for (const int v : hist) if (v >= 0) ++n[(size_t) v];
+                            for (int v = 0; v < nv; ++v) {
+                                float& x = s[(size_t) v];
+                                if (const int c = n[(size_t) v]; c > 0) {
+                                    x = x <= 0.0f ? x * p.penalty_repeat : x / p.penalty_repeat;
+                                    x -= (float) c * p.penalty_freq + p.penalty_present;
+                                }
+                            }
+                        }
+                        const float mine = id >= 0 && id < nv ? s[(size_t) id] : -INFINITY;
+                        if (!full) {
+                            std::nth_element(s.begin(), s.begin() + 63, s.end(), std::greater<float>());
+                            s.resize(64);
+                        }
+                        double top = -HUGE_VAL, sum = 0;
+                        for (const float x : s) top = std::max(top, (double) x);
+                        for (const float x : s) sum += std::exp(((double) x - top) / (double) temp);
+                        const double ref = std::exp(((double) mine - top) / (double) temp) / sum;
+                        ++cases;
+                        differ += id != want;
+                        prob_off += !(std::fabs((double) prob - ref) <= 1e-4 * ref + 1e-9);
+                        ring_off += next != id;
+                    }
+                }
+            }
+            for (void* m : {(void*) d_l, (void*) d_prob, (void*) d_ring, (void*) d_step, (void*) d_id, (void*) d_p, scratch}) cudaFree(m);
+        }
+    }
+    const bool wrong = differ || prob_off || ring_off;
+    std::printf("  %-34s %s (%d cases: %d other tokens, %d probabilities off, %d ring entries off)\n",
+                full ? "coupled draft = the row's own draw" : "coupled draft = the 64 best's draw", wrong ? "*** WRONG ***" : "matches",
+                cases, differ, prob_off, ring_off);
+    return wrong ? 1 : 0;
+}
+
 // `--bench`: the sampled path alone at the engine's vocabulary, per call, on the path the environment selects.
 void bench_sampled() {
     const int NV = std::getenv("STRATA_BENCH_NV") ? std::atoi(std::getenv("STRATA_BENCH_NV")) : 248320;   // moex: 129280 = V4.1
@@ -471,12 +583,14 @@ void bench_sampled() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool selftest = false, bench = false;
+    bool selftest = false, bench = false, coupled = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
         else if (std::string(argv[i]) == "--bench") bench = true;
-        else { std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench]\n"); return 2; }
+        else if (std::string(argv[i]) == "--coupled") coupled = true;   // moex: the coupled draft's fixture alone
+        else { std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench] [--coupled]\n"); return 2; }
     }
+    if (coupled) return coupled_full_test();
     {
         // the sampled path under test; ctest runs this binary once per path
         auto on = [](const char* n) { const char* e = std::getenv(n); return e && *e && std::strcmp(e, "0") != 0; };
@@ -1633,6 +1747,88 @@ int main(int argc, char** argv) {
             bad += differ != 0;
         }
     }
+
+    // ---- moex: a head split over two GPUs, each part's best token taken alone (sample_shard_best) and the two joined on the
+    // host - the larger score, the lower id at a tie - against sample_tokens on the whole rows: greedy with ties across the
+    // parts, the whole vocabulary at several temperatures, uneven splits, the not-finite mark
+    {
+        const int nv = 129280;
+        std::mt19937 rng(29);
+        std::normal_distribution<float> g(0.0f, 3.0f);
+        int cases = 0, differ = 0, marks = 0;
+        for (const int T : {1, 2, 5, 8}) {
+            std::vector<float> l((size_t) T * nv);
+            for (auto& v : l) v = g(rng);
+            for (int t = 0; t < T; ++t) {
+                float* row = l.data() + (size_t) t * nv;
+                if (t % 3 == 1)   // the maximum in both parts
+                    for (const int v : {90000, 11, 70001, 64640, 64639}) row[v] = 40.0f;
+                if (t % 3 == 2) std::fill(row, row + nv, 0.25f);   // every logit the same
+            }
+            DeviceRows whole(l, T, {}, 0);
+            for (const int cut : {nv / 2, 1, 40000, nv - 3}) {
+                std::vector<float> a((size_t) T * cut), b((size_t) T * (nv - cut));
+                for (int t = 0; t < T; ++t) {
+                    std::copy_n(l.data() + (size_t) t * nv, cut, a.data() + (size_t) t * cut);
+                    std::copy_n(l.data() + (size_t) t * nv + cut, nv - cut, b.data() + (size_t) t * (nv - cut));
+                }
+                DeviceRows pa(a, T, {}, 0), pb(b, T, {}, 0);
+                int32_t* best = nullptr;
+                check(cudaMalloc(&best, (size_t) 8 * T * sizeof(int32_t)), "best malloc");
+                for (const float temp : {0.0f, 0.3f, 1.0f, 2.5f}) {
+                    strata::kernels::SamplerParams p;
+                    p.greedy = temp == 0.0f;
+                    p.temperature = temp;
+                    p.full_vocab = true;
+                    p.top_k = 0;
+                    p.top_p = 1.0f;
+                    p.min_p = 0.0f;
+                    p.seed = 1234567 + (uint64_t) cut;
+                    p.counter = 91 + (uint64_t) T;
+                    const auto want = whole.sample(p, nullptr);
+                    strata::kernels::sample_shard_best(pa.l, T, cut, 0, nv, p, best, nullptr);
+                    strata::kernels::sample_shard_best(pb.l, T, nv - cut, cut, nv, p, best + 4 * T, nullptr);
+                    check(cudaDeviceSynchronize(), "shard sync");
+                    std::vector<int32_t> h((size_t) 8 * T);
+                    check(cudaMemcpy(h.data(), best, h.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "shard back");
+                    for (int t = 0; t < T; ++t) {
+                        double va = 0, vb = 0;
+                        std::memcpy(&va, &h[(size_t) 4 * t], 8);
+                        std::memcpy(&vb, &h[(size_t) 4 * (T + t)], 8);
+                        const int ia = h[(size_t) 4 * t + 2], ib = h[(size_t) 4 * (T + t) + 2];
+                        const int pick = va > vb || (va == vb && ia < ib) ? ia : ib;
+                        ++cases;
+                        differ += pick != want[(size_t) t];
+                        marks += h[(size_t) 4 * t + 3] != 0 || h[(size_t) 4 * (T + t) + 3] != 0;
+                    }
+                }
+                cudaFree(best);
+            }
+        }
+        // a logit that is not finite is reported by its part
+        int seen = 0;
+        for (const float x : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+            std::vector<float> l((size_t) 2 * 40000, 0.5f);
+            l[(size_t) 40000 + 39999] = x;   // row 1's last id
+            DeviceRows r(l, 2, {}, 0);
+            int32_t* best = nullptr;
+            check(cudaMalloc(&best, 8 * sizeof(int32_t)), "best malloc");
+            strata::kernels::SamplerParams p;
+            p.greedy = true;
+            strata::kernels::sample_shard_best(r.l, 2, 40000, 1000, nv, p, best, nullptr);
+            check(cudaDeviceSynchronize(), "shard sync");
+            int32_t h[8];
+            check(cudaMemcpy(h, best, sizeof h, cudaMemcpyDeviceToHost), "shard back");
+            seen += h[3] == 0 && h[7] == 1;
+            cudaFree(best);
+        }
+        const bool wrong = differ || marks || seen != 2;
+        std::printf("  %-34s %s (%d of %d rows differ; %d false not-finite marks; %d of 2 seen)\n", "split head: parts joined = whole row",
+                    wrong ? "*** WRONG ***" : "matches", differ, cases, marks, seen);
+        bad += wrong;
+    }
+
+    bad += coupled_full_test();
 
     std::printf("\nsampler: %d failures\n", bad);
     if (bad) return 1;

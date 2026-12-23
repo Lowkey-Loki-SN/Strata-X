@@ -24,7 +24,9 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 
 namespace strata::x {
@@ -606,6 +608,102 @@ void Engine::Impl::vmm_free(VmmArr& a) {
     a.h.clear();
 }
 
+/// Opt-in STRATA_SSD_RETIRE_RESCUE=1: before stage g's slots [new_n, n_slots) go, an expert in one of them that has been used
+/// more than the least used one in a slot that stays (at least its size, at most 1.25x) takes that slot, an empty one first;
+/// the other goes out in its place (hy4_retire_slots).  Which experts VRAM holds changes, so with a route bias the output can
+/// too.  The caller has landed every swap and synchronized every GPU
+void Engine::Impl::retire_rescue(Stage& g, int64_t new_n, int64_t& kept, int64_t& to_file) {
+    static const bool on = ssd_policy::ssd_env_flag("RETIRE_RESCUE", false);
+    if (!on || new_n <= 0 || new_n >= g.n_slots) return;
+    const int64_t NE = hp.n_expert;
+    // the queued checks name slots whose contents move below: read now; the moved experts are read in their new slots after.  A
+    // check that could not run leaves its slots queued for the next upkeep's
+    auto check = [&](const std::vector<std::pair<int32_t, int32_t>>& q) {
+        std::string verr;
+        const bool ran = q.empty() || verify_slots(q, false, verr);
+        if (!ran) {
+            cudaGetLastError();
+            fprintf(stderr, "strata-x: the moved slots' check: %s\n", verr.c_str());
+            verify_queue.insert(verify_queue.end(), q.begin(), q.end());
+        }
+        set_dev(g.dev);
+        return ran;
+    };
+    std::vector<std::pair<int32_t, int32_t>> q, moved;
+    q.swap(verify_queue);
+    if (!check(q)) return;   // (nothing moves: the queued pairs still name their slots)
+    std::vector<uint8_t> tmp;
+    bool ok = true;
+    for (int64_t ri = new_n; ok && ri < g.n_slots; ++ri) {
+        const int32_t r_sl = (int32_t) (g.slot_base + ri);
+        const int32_t r_key = owner[(size_t) r_sl];
+        if (slot_pinned[(size_t) r_sl] || slot_pending[(size_t) r_sl] || r_key < 0 || resident[(size_t) r_key] != r_sl) continue;
+        const uint64_t r_bytes = L[(size_t) (r_key / NE)].fmt.bytes, r_cap = slot_cap(r_sl);
+        const float r_heat = heat[(size_t) r_key];
+        int32_t best = -1;   // the slot it takes: the smallest empty one that fits, else the least used expert's
+        for (int64_t ki = 0; ki < new_n; ++ki) {
+            const int32_t k_sl = (int32_t) (g.slot_base + ki);
+            const uint64_t k_cap = slot_cap(k_sl);
+            if (slot_pinned[(size_t) k_sl] || slot_pending[(size_t) k_sl] || k_cap < r_bytes || k_cap * 100 > r_bytes * 125) continue;
+            const int32_t k_key = owner[(size_t) k_sl], b_key = best >= 0 ? owner[(size_t) best] : -1;
+            if (k_key < 0) {
+                if (best < 0 || b_key >= 0 || k_cap < slot_cap(best)) best = k_sl;
+                continue;
+            }
+            if (resident[(size_t) k_key] != k_sl || (best >= 0 && b_key < 0)) continue;
+            const float k_heat = heat[(size_t) k_key];
+            if (k_heat >= r_heat || L[(size_t) (k_key / NE)].fmt.bytes > r_cap) continue;   // (as warm: nothing to gain)
+            if (best < 0 || k_heat < heat[(size_t) b_key] || (k_heat == heat[(size_t) b_key] && k_cap < slot_cap(best))) best = k_sl;
+        }
+        if (best < 0) continue;
+        // a slot about to be written holds nothing until its copy is there: a copy that fails leaves it empty
+        const int32_t k_key = owner[(size_t) best];
+        const uint64_t k_bytes = k_key >= 0 ? L[(size_t) (k_key / NE)].fmt.bytes : 0;
+        // the expert that loses its slot: moved to the leaving one only when it can go on to an exchange blob from there; with a
+        // RAM copy, or with no blob left, nothing would read it
+        const bool k_moves = k_key >= 0 && ram_off[(size_t) k_key] < 0 && arena_pinned && !xpool.empty();
+        if (k_moves) {
+            if (tmp.size() < k_bytes) tmp.resize(k_bytes);
+            ok = cudaMemcpy(tmp.data(), slot_ptr(best), k_bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+            if (!ok) break;
+        }
+        if (k_key >= 0) {
+            resident[(size_t) k_key] = -1;
+            owner[(size_t) best] = -1;
+            if (!k_moves) {
+                if (ram_off[(size_t) k_key] >= 0) {
+                    ++kept;
+                } else {
+                    ++to_file;
+                    g.st.ram_file_grow++;
+                }
+            }
+        }
+        ok = cudaMemcpy(slot_ptr(best), slot_ptr(r_sl), r_bytes, cudaMemcpyDeviceToDevice) == cudaSuccess;
+        if (!ok) break;
+        owner[(size_t) best] = r_key;
+        resident[(size_t) r_key] = best;
+        owner[(size_t) r_sl] = -1;
+        moved.push_back({best, r_key});
+        if (k_moves) {
+            ok = cudaMemcpy(slot_ptr(r_sl), tmp.data(), k_bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+            if (!ok) break;
+            owner[(size_t) r_sl] = k_key;
+            resident[(size_t) k_key] = r_sl;
+        }
+    }
+    // (a copy inside a GPU does not wait: it ends before the check reads its slot and before the leaving slots are unmapped)
+    ok = cudaDeviceSynchronize() == cudaSuccess && ok;
+    if (!ok) {
+        cudaGetLastError();
+        fprintf(stderr, "strata-x: a copy between two slots failed: the other leaving slots' experts go out with them\n");
+    }
+    res_dirty = true;
+    // (a slot taken twice, by a warmer expert each time: only what it holds now is checked against its file)
+    std::erase_if(moved, [&](const std::pair<int32_t, int32_t>& m) { return resident[(size_t) m.second] != m.first; });
+    check(moved);
+}
+
 /// moex (STRATA_HY4_KV_GROW): stage g's slots [new_n, n_slots) leave the tier for good, their memory to the caches - the
 /// slot check's way out (resident and owner cleared, the residency republished before the next window: the CPU computes the
 /// expert), an expert held only in VRAM first copied to a free exchange blob (else the file serves it, as a victim with no
@@ -619,6 +717,8 @@ bool Engine::Impl::hy4_retire_slots(Stage& g, int64_t new_n, std::string& err) {
     const int64_t NE = hp.n_expert;
     int64_t to_blob = 0, to_file = 0, kept = 0;
     const int64_t old_end = g.slot_base + g.n_slots;
+    set_dev(g.dev);
+    retire_rescue(g, new_n, kept, to_file);
     set_dev(g.dev);
     while (new_n < g.n_slots && slot_pinned[(size_t) (g.slot_base + g.n_slots - 1)] == 0) {
         const int64_t slot = g.slot_base + g.n_slots - 1;
@@ -985,6 +1085,125 @@ void Engine::Impl::EgRowCache::put(uint64_t row, const uint8_t* in) {
     std::memcpy(data.get() + (s * 4 + w) * (uint64_t) rb, in, (size_t) rb);
     key[s * 4 + w] = row + 1;
     if (eg_clock_on()) victim[s] &= (uint8_t) ~(1u << (2 + w));
+}
+
+namespace {
+// The saved row cache (STRATA_DSV41_EG_CACHE_PATH): a head, then batches of (row number, row bytes), each batch followed by its
+// checksum - a batch is checked before a row of it is used
+constexpr char kEgCacheMagic[8] = {'S', 'E', 'G', 'C', '0', '0', '0', '2'};
+struct EgCacheHead {
+    char magic[8];
+    uint64_t sig;     ///< the table's identity (Engram::cache_sig)
+    uint64_t rb;      ///< bytes a row
+    uint64_t count;   ///< rows
+    uint64_t batch;   ///< rows a batch (the last: what is left)
+    uint64_t sum;     ///< the head's own checksum, over the fields before it
+};
+uint64_t eg_cache_sum(const void* p, size_t n) {   // FNV-1a's step over 8-byte words, the last one zero-padded
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    uint64_t h = 14695981039346656037ull ^ (uint64_t) n;
+    for (size_t i = 0; i < n; i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, b + i, std::min<size_t>(8, n - i));
+        h = (h ^ w) * 1099511628211ull;
+        h ^= h >> 32;
+    }
+    return h;
+}
+std::string eg_cache_name(const char* path) {   // (the log lines: the file's name, not the folder it lives in)
+    const std::string p(path);
+    return p.substr(p.find_last_of('/') + 1);
+}
+}  // namespace
+
+bool Engine::Impl::EgRowCache::save(const char* path, uint64_t sig) const {
+    if (!on() || !path || !*path || rb <= 0) return false;
+    const uint64_t total = n_sets * 4;
+    const size_t rec = 8 + (size_t) rb;
+    EgCacheHead h{};
+    std::memcpy(h.magic, kEgCacheMagic, 8);
+    h.sig = sig;
+    h.rb = (uint64_t) rb;
+    h.batch = std::max<uint64_t>(1, (4u << 20) / rec);
+    for (uint64_t i = 0; i < total; ++i) h.count += key[i] != 0;
+    if (h.count == 0) return false;
+    h.sum = eg_cache_sum(&h, offsetof(EgCacheHead, sum));
+    const std::string tmp = std::string(path) + ".tmp";
+    errno = 0;
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    bool ok = f != nullptr;
+    ok = ok && std::fwrite(&h, sizeof h, 1, f) == 1;
+    std::vector<uint8_t> buf(h.batch * rec);
+    size_t used = 0;
+    auto flush = [&] {
+        const uint64_t sum = eg_cache_sum(buf.data(), used);
+        ok = ok && std::fwrite(buf.data(), 1, used, f) == used && std::fwrite(&sum, sizeof sum, 1, f) == 1;
+        used = 0;
+    };
+    for (uint64_t i = 0; ok && i < total; ++i) {
+        if (key[i] == 0) continue;
+        const uint64_t row = key[i] - 1;
+        std::memcpy(buf.data() + used, &row, 8);
+        std::memcpy(buf.data() + used + 8, data.get() + i * (uint64_t) rb, (size_t) rb);
+        used += rec;
+        if (used == buf.size()) flush();
+    }
+    if (ok && used > 0) flush();
+    ok = ok && std::fflush(f) == 0 && fsync(fileno(f)) == 0;   // (on the drive before it takes the old file's place)
+    if (f && std::fclose(f) != 0) ok = false;
+    ok = ok && std::rename(tmp.c_str(), path) == 0;
+    if (!ok) {
+        const int why = errno;   // (std::remove sets its own)
+        std::remove(tmp.c_str());
+        fprintf(stderr, "strata-x: engram: the cached rows were not saved to %s: %s\n", eg_cache_name(path).c_str(),
+                why ? std::strerror(why) : "a write came up short");
+        return false;
+    }
+    fprintf(stderr, "strata-x: engram: saved %llu cached rows (%.1f MiB) to %s\n", (unsigned long long) h.count,
+            (double) h.count * (double) rec / 1048576.0, eg_cache_name(path).c_str());
+    return true;
+}
+
+size_t Engine::Impl::EgRowCache::load(const char* path, uint64_t sig, const std::function<bool(uint64_t)>& valid) {
+    if (!on() || !path || !*path || rb <= 0) return 0;
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return 0;
+    const std::string name = eg_cache_name(path);
+    EgCacheHead h{};
+    const size_t rec = 8 + (size_t) rb;
+    if (std::fread(&h, sizeof h, 1, f) != 1 || std::memcmp(h.magic, kEgCacheMagic, 8) != 0 ||
+        h.sum != eg_cache_sum(&h, offsetof(EgCacheHead, sum)) || h.sig != sig || h.rb != (uint64_t) rb || h.batch == 0 ||
+        h.batch > (64u << 20) / rec) {
+        std::fclose(f);
+        fprintf(stderr, "strata-x: engram: %s holds no rows of this table - the row cache starts empty\n", name.c_str());
+        return 0;
+    }
+    std::vector<uint8_t> buf(h.batch * rec);
+    size_t loaded = 0;
+    for (uint64_t at = 0; at < h.count;) {
+        const size_t n = (size_t) std::min<uint64_t>(h.batch, h.count - at);
+        uint64_t sum = 0;
+        bool good = std::fread(buf.data(), rec, n, f) == n && std::fread(&sum, sizeof sum, 1, f) == 1 && sum == eg_cache_sum(buf.data(), n * rec);
+        for (size_t i = 0; good && i < n; ++i) {
+            uint64_t row = 0;
+            std::memcpy(&row, buf.data() + i * rec, 8);
+            good = valid(row);
+        }
+        if (!good) {
+            fprintf(stderr, "strata-x: engram: %s is damaged after %zu rows - the rest is not used\n", name.c_str(), loaded);
+            break;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t row = 0;
+            std::memcpy(&row, buf.data() + i * rec, 8);
+            put(row, buf.data() + i * rec + 8);
+        }
+        loaded += n;
+        at += n;
+    }
+    std::fclose(f);
+    if (loaded > 0) fprintf(stderr, "strata-x: engram: restored %zu cached rows from %s\n", loaded, name.c_str());
+    return loaded;
 }
 
 bool Stage::hy_eg_grow(int rows, std::string& err) {
@@ -1373,14 +1592,25 @@ void Stage::hy4_attn(int il, int64_t pos0, int T, const float* in, float* out_r)
 
 // ------------------------------------------------------------------ the latent MoE's ends
 
+namespace {
+/// Opt-in STRATA_X_LATENT_CHUNK=1: a prompt chunk's BF16 / FP8 routed_down and routed_up in one product over all its rows, not
+/// one a sub-batch - cuBLAS may sum a wider product in another order, and a last short sub-batch leaves the decode's kernel:
+/// not the sub-batches' bits.  A decode window is one sub-batch either way
+int latent_rows(int T, int SB) {
+    static const bool chunk = [] { const char* e = std::getenv("STRATA_X_LATENT_CHUNK"); return e && e[0] == '1'; }();
+    return chunk ? std::max(T, 1) : SB;
+}
+}  // namespace
+
 void Stage::hy4_moe_in(int il, int T, const float* in_r) {
     const Layer& l = L[(size_t) il];
     const int n = (int) hp.n_embd, nx = (int) hp.ex();
     if (!l.r_down) return;   // (no latent: the experts read cur)
     const float* src = in_r ? in_r : cur;
     const bool q_dn = dt_needs_q(l.r_down);
-    for (int b0 = 0; b0 < T; b0 += SB) {   // (one sub-batch in a decode window)
-        const int tn = std::min(SB, T - b0);
+    const int step = q_dn ? SB : latent_rows(T, SB);   // (one sub-batch in a decode window)
+    for (int b0 = 0; b0 < T; b0 += step) {
+        const int tn = std::min(step, T - b0);
         if (q_dn) quant(src + (size_t) b0 * n, xq, n, tn);
         pj(l.r_down, src + (size_t) b0 * n, xq, hxl + (size_t) b0 * nx, tn);
     }
@@ -1395,8 +1625,9 @@ void Stage::hy4_moe_out(int il, int T, float* out_r, bool skip_shared_add) {
     if (l.latent_norm) rms_norm(hml, l.latent_norm.f(), hml, T, nx, hp.rms_eps, s);   // moex (ERNIE-5.5): the latent's norm
     // moex (the ERNIE-5.5 hill-climb): a BF16 or FP8 routed_up reads hml itself (pj): its Q8_1 copy is not made
     const bool q_up = !(l.r_up.type == GGML_TYPE_BF16 || l.r_up.type == kDtFP8);
-    for (int b0 = 0; b0 < T; b0 += SB) {
-        const int tn = std::min(SB, T - b0);
+    const int step = q_up ? SB : latent_rows(T, SB);
+    for (int b0 = 0; b0 < T; b0 += step) {
+        const int tn = std::min(step, T - b0);
         if (q_up) quant(hml + (size_t) b0 * nx, xq2, nx, tn);
         // (llama.cpp's name for this, ffn_moe_up, is also its experts' up: not probed)
         pj(l.r_up, hml + (size_t) b0 * nx, xq2, out_r + (size_t) b0 * n, tn);

@@ -17,6 +17,7 @@
 #include "ggml-cpu.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 
@@ -185,18 +186,46 @@ bool q8k_avx1(int type) {
     static const bool on = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_Q8K_AVX1") == nullptr;
     return on && type == (int) GGML_TYPE_Q8_K;
 }
+// moex: the AVX-512BW copy (mx_avx512.cpp), byte-identical too; STRATA_NO_Q8K_AVX2=1 turns it off with the AVX2 one.  Read
+// once: the pool's tasks quantize their own slices (native_quant_h_slice).
+bool q8k_avx512(int type) {
+    static const bool on = mx512_enabled() && std::getenv("STRATA_NO_Q8K_AVX2") == nullptr;
+    return on && type == (int) GGML_TYPE_Q8_K;
+}
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    if (q8k_avx512(f.gu_act)) { q8k_quant_avx512(x, dst, f.n_embd); return; }
     if (q8k_avx2(f.gu_act)) { q8k_quant_avx2(x, dst, f.n_embd); return; }
     if (q8k_avx1(f.gu_act)) { q8k_quant_avx1(x, dst, f.n_embd); return; }
     traits(f.gu_act)->from_float(x, dst, f.n_embd);
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+    if (q8k_avx512(f.d_act)) { q8k_quant_avx512(h, dst, f.n_ff); return; }
     if (q8k_avx2(f.d_act)) { q8k_quant_avx2(h, dst, f.n_ff); return; }
     if (q8k_avx1(f.d_act)) { q8k_quant_avx1(h, dst, f.n_ff); return; }
     traits(f.d_act)->from_float(h, dst, f.n_ff);
+}
+
+int native_quant_h_slice_align(const NativeFmt& f) noexcept {
+    if (f.d_act == (int) GGML_TYPE_Q8_K && f.n_ff >= 256 && (f.n_ff % 256) == 0) return 256;
+    return 0;
+}
+
+void native_quant_h_slice(const NativeFmt& f, const float* h_slice, void* hq_base, int r0, int r1) {
+    const int nr = r1 - r0;
+    if (nr <= 0) return;
+    if (f.d_act != (int) GGML_TYPE_Q8_K || (r0 & 255) != 0 || (nr & 255) != 0) {   // nothing else would quantize these rows
+        std::fprintf(stderr, "native_quant_h_slice: rows [%d, %d) are not whole Q8_K blocks\n", r0, r1);
+        std::abort();
+    }
+    static const size_t kQ8KBlkBytes = ggml_row_size(GGML_TYPE_Q8_K, 256);
+    uint8_t* dst = static_cast<uint8_t*>(hq_base) + (size_t) (r0 / 256) * kQ8KBlkBytes;
+    if (q8k_avx512(f.d_act)) { q8k_quant_avx512(h_slice, dst, nr); return; }
+    if (q8k_avx2(f.d_act)) { q8k_quant_avx2(h_slice, dst, nr); return; }
+    if (q8k_avx1(f.d_act)) { q8k_quant_avx1(h_slice, dst, nr); return; }
+    traits(f.d_act)->from_float(h_slice, dst, nr);
 }
 
 /// Whether the i-quant rows take iq_avx512.cpp: an AVX-512 CPU with VNNI and VBMI (Strata's gate), or - moex, opt-in
@@ -266,7 +295,8 @@ bool q2k_mt_enabled() noexcept {
     return on;
 }
 
-// 0 = ggml-cpu default; 1 = bit-exact AVX-512BW Q3_K; 2 = exact integer block dot via BlockQ8K::bsums (320 B/blk).
+// 0 = ggml-cpu's; 1 = AVX-512BW, the same bits; 2 = AVX-512BW through BlockQ8K::bsums: exact block sums, added up in another
+// order (rounding only).
 int q3k_mt_mode() noexcept {
     static const int mode = [] {
         const char* v = std::getenv("STRATA_Q3K_MT");
@@ -385,6 +415,10 @@ void native_gu_rows_separate(const NativeFmt& f, const uint8_t* gate, const uint
 }
 void native_nongated_rows(const NativeFmt& f, const uint8_t* w1, const void* const* act, int nt, float* const* ff,
                           int r0, int r1) {
+    if (f.gu_type == 39 && nt <= MAXT && mx512_enabled() && mx512_version() == 2 && nt >= mx512_min_tokens()) {
+        mx512_nongated_rows(w1, f.gu_row, (int) f.n_embd, act, nt, ff, r0, r1, f.relu2_clamp);
+        return;
+    }
     native_dot_rows(f.gu_type, w1, f.gu_row, (int) f.n_embd, act, nt, ff, r0, r1);
     const float lim = f.relu2_clamp;
     const float inv_lim = lim > 0.0f ? (1.0f / lim) : 0.0f;
@@ -445,10 +479,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
     // Opt-in AVX-512BW multi-token Q2_K (type 10, bit-exact against ggml_vec_dot_q2_K_q8_K for any nt >= 1)
     if (q2k_mt_enabled() && f.gu_type == 10 && f.n_embd > 0 && f.n_embd % 256 == 0) {
-        q2k512_gu_rows(blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, f.swiglu_limit);
+        q2k512_gu_rows(blob, blob + f.up_off, f.gu_row, (int) f.n_embd, act, nt, ff, r0, r1, f.swiglu_limit);
         return;
     }
-    // Opt-in AVX-512BW multi-token Q3_K (type 11: 1 = bit-exact, 2 = exact integer block dot via bsums)
+    // Opt-in AVX-512BW multi-token Q3_K (type 11: q3k_mt_mode's 1 and 2)
     const int q3m = q3k_mt_mode();
     if (q3m > 0 && f.gu_type == 11 && f.n_embd > 0 && f.n_embd % 256 == 0) {
         if (q3m == 2) q3k512_gu_rows_bsums(blob, blob + f.up_off, f.gu_row, (int) f.n_embd, act, nt, ff, r0, r1, f.swiglu_limit);
@@ -519,7 +553,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         q2k512_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    // Opt-in AVX-512BW multi-token Q3_K (type 11: 1 = bit-exact, 2 = exact integer block dot via bsums)
+    // Opt-in AVX-512BW multi-token Q3_K (type 11: q3k_mt_mode's 1 and 2)
     const int q3m = q3k_mt_mode();
     if (q3m > 0 && f.d_type == 11 && f.n_ff > 0 && f.n_ff % 256 == 0) {
         if (q3m == 2) q3k512_rows_bsums(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
@@ -583,8 +617,8 @@ void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate, const uint8_t
         native_gu_rows_separate(f, gate, up, act, nt, ff, r0, r1);
         return;
     }
-    if (q2k_mt_enabled() && f.gu_type == 10 && f.n_embd > 0 && f.n_embd % 256 == 0) {
-        native_gu_rows_separate(f, gate, up, act, nt, ff, r0, r1);
+    if (q2k_mt_enabled() && f.gu_type == 10 && f.n_embd > 0 && f.n_embd % 256 == 0) {   // (the blob's rows, STRATA_MX512_FAST_GLU too)
+        q2k512_gu_rows(gate, up, f.gu_row, (int) f.n_embd, act, nt, ff, r0, r1, f.swiglu_limit);
         return;
     }
     const int q3m = q3k_mt_mode();
@@ -667,6 +701,60 @@ int mx512_min_tokens() noexcept {
 int mx512_version() noexcept {
     static const int v = [] { const char* e = std::getenv("STRATA_MX512_V"); return e ? std::atoi(e) : 1; }();
     return v;
+}
+
+bool m5_avx512_tanh_enabled() noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_M5_AVX512_TANH");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+bool mx512_fast_glu_enabled() noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_MX512_FAST_GLU");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+void native_shared_pack_set(const NativeFmt& f, const void* const* act, int nt) {
+    if (!mx512_enabled() || nt <= 0 || nt > MAXT) return;
+    // only for gate / up rows that read it: the Q2_K / Q3_K kernels on Q8KPack, and MXFP4's version-2 rows on ActPackN2 -
+    // on any other layer it would be host time for nothing
+    const auto reads_q8k = [](int type) { return (type == 10 && q2k_mt_enabled()) || (type == 11 && q3k_mt_mode() == 2); };
+    const bool q8k = reads_q8k(f.gu_type) || (!f.non_gated && reads_q8k(f.up_type()));
+    const bool mx = f.gu_type == 39 || (!f.non_gated && f.up_type() == 39);
+    if (q8k && f.gu_act == (int) GGML_TYPE_Q8_K && f.n_embd > 0 && (f.n_embd % 256) == 0)
+        mx512_shared_pack_set((int) GGML_TYPE_Q8_K, act, nt, (int) f.n_embd);
+    else if (mx && f.gu_act == (int) GGML_TYPE_Q8_0 && f.n_embd > 0 && (f.n_embd % 32) == 0 && mx512_version() == 2 &&
+             nt >= mx512_min_tokens())
+        mx512_shared_pack_set((int) GGML_TYPE_Q8_0, act, nt, (int) f.n_embd);
+}
+
+void native_shared_pack_clear() {
+    if (mx512_enabled()) mx512_shared_pack_clear();
+}
+
+bool native_nongated_fused_q8_ok(const NativeFmt& f, int nt) noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_M5_FUSED_Q8");
+        return e == nullptr || e[0] != '0';
+    }();
+    // (a Q2_0 down matrix may run on kernels that read rows quantized for them: the pool's q2_down_job)
+    return enabled && f.non_gated && f.gu_type == 39 && f.d_act == (int) GGML_TYPE_Q8_0 && !q2_native_kernels(f.d_type) &&
+           f.n_ff > 0 && (f.n_ff % 32) == 0 && nt >= 1 && nt <= MAXT &&
+           mx512_enabled() && mx512_version() == 2 && nt >= mx512_min_tokens();
+}
+
+void native_nongated_rows_q8(const NativeFmt& f, const uint8_t* w1, const void* const* act, int nt,
+                             void* const* hq, int r0, int r1) {
+    if (((r0 | r1) & 31) != 0) {   // it writes whole 32-row blocks: a part of one would write a neighbour task's
+        std::fprintf(stderr, "native_nongated_rows_q8: rows [%d, %d) are not whole Q8_0 blocks\n", r0, r1);
+        std::abort();
+    }
+    mx512_nongated_rows_q8(w1, f.gu_row, (int) f.n_embd, act, nt, hq, r0, r1, f.relu2_clamp);
 }
 
 }  // namespace strata::kernels::cpu

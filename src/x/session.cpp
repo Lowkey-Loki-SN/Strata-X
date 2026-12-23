@@ -169,8 +169,14 @@ void Engine::Impl::snapshot(Checkpoint& c, int si) {
         return;
     }
     const uint8_t* src_d = g.lm_snap_src ? g.lm_snap_src : (snap_src && snap_src_si == si ? snap_src : nullptr);
+    const bool src_host = g.lm_snap_src ? g.lm_snap_host : false;
     if (src_d) {   // moex (#76): a layer-major window's copy of the state at this chunk end
-        cudaMemcpyAsync(c.blob[(size_t) si], src_d, total, cudaMemcpyDeviceToHost, g.s);
+        if (src_host) {
+            cudaStreamSynchronize(g.s);
+            std::memcpy(c.blob[(size_t) si], src_d, total);
+        } else {
+            cudaMemcpyAsync(c.blob[(size_t) si], src_d, total, cudaMemcpyDeviceToHost, g.s);
+        }
     } else {
         size_t off = 0;
         for (const auto& r : reg) {
@@ -205,9 +211,10 @@ void Stage::run_snap_take(int64_t pos) {
     run_snap_next = (run_snap_next + 1) % (int) run_snaps.size();
     std::vector<std::pair<void*, size_t>> reg;
     state_regions(reg);
+    const cudaMemcpyKind kind = r.host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
     size_t off = 0;
     for (const auto& x : reg) {
-        cudaMemcpyAsync(r.d + off, x.first, x.second, cudaMemcpyDeviceToDevice, s);
+        cudaMemcpyAsync(r.d + off, x.first, x.second, kind, s);
         off += x.second;
     }
     r.pos = pos;
@@ -224,9 +231,10 @@ Stage::RunSnap* Stage::run_snap_new(int64_t pos) {
 void Stage::run_snap_layer(int64_t il, RunSnap& r) {
     std::vector<std::pair<void*, size_t>> reg;
     state_regions_layer(il, reg);
+    const cudaMemcpyKind kind = r.host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
     size_t off = state_layer_offset(il);
     for (const auto& x : reg) {
-        cudaMemcpyAsync(r.d + off, x.first, x.second, cudaMemcpyDeviceToDevice, s);
+        cudaMemcpyAsync(r.d + off, x.first, x.second, kind, s);
         off += x.second;
     }
 }
@@ -242,9 +250,10 @@ bool Stage::run_snap_put(int64_t pos) {
         if (r.pos != pos) continue;
         std::vector<std::pair<void*, size_t>> reg;
         state_regions(reg);
+        const cudaMemcpyKind kind = r.host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
         size_t off = 0;
         for (const auto& x : reg) {
-            cudaMemcpyAsync(x.first, r.d + off, x.second, cudaMemcpyDeviceToDevice, s);
+            cudaMemcpyAsync(x.first, r.d + off, x.second, kind, s);
             off += x.second;
         }
         run_pos = pos;
@@ -303,15 +312,24 @@ void Engine::forget() {
 
 /// A parity probe (moex vision): STRATA_X_FIRST_TOP=N prints a request's first sampled distribution's top N as
 /// id:log-probability (llama-server's top_logprobs) to stderr.  `row`: that distribution's logits (device, last stage).
-void Engine::Impl::first_top_probe(const float* row, int64_t counter_pos) {
-    static const int first_top = std::getenv("STRATA_X_FIRST_TOP") ? std::atoi(std::getenv("STRATA_X_FIRST_TOP")) : 0;
+namespace {
+int first_top_n() {
+    static const int n = std::getenv("STRATA_X_FIRST_TOP") ? std::atoi(std::getenv("STRATA_X_FIRST_TOP")) : 0;
+    return n;
+}
+}  // namespace
+bool Engine::Impl::first_top_wants() const {
     // moex (DSV41_PLAN §75, for checks): STRATA_X_EVERY_TOP=1 - every sampled row's hash too ("token at position N | logits
     // H"), so two runs that part say at which token they do
     static const bool every_top = [] {
         const char* e = std::getenv("STRATA_X_EVERY_TOP");
         return e && e[0] == '1';
     }();
-    if (first_top <= 0 || (!first_top_pending && !every_top)) return;
+    return first_top_n() > 0 && (first_top_pending || every_top);
+}
+void Engine::Impl::first_top_probe(const float* row, int64_t counter_pos) {
+    if (!first_top_wants()) return;
+    const int first_top = first_top_n();
     const bool first = first_top_pending;
     first_top_pending = false;
     Stage& g = last_stage();

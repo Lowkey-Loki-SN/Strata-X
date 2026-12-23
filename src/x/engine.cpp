@@ -31,6 +31,10 @@ Engine::Impl::~Impl() {
     dspark_vram_profile_save(); // opt-in STRATA_DSV41_DSPARK_VRAM_PROFILE: persist DSpark VRAM heat on shutdown
     elastic_watchdog_stop();   // stop before freeing stages, rio, or lend_buf
     eg_help_stop();   // moex (DSV41_PLAN §42): the engram rows' helper (STRATA_DSV41_EG_LATE)
+    if (eg && eg->cache.on()) {
+        if (const char* cp = std::getenv("STRATA_DSV41_EG_CACHE_PATH"); cp && *cp)
+            eg->cache.save(cp, eg->cache_sig);
+    }
     if (eg && eg->pre.joinable()) {   // moex (DSV41_PLAN §18): the scale tables' pre-read ends first
         eg->pre_stop = true;
         eg->pre.join();
@@ -465,9 +469,15 @@ bool Engine::Impl::load_dense(std::string& err) {
         if (dot == std::string::npos) return false;
         const std::string rest = n.substr(dot + 1);
         for (const char* t : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
-                              "idx_wq_b.weight", "ffn_up.weight", "ffn_down.weight",
+                              "ffn_up.weight", "ffn_down.weight",
                               "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
             if (rest == t) return true;
+        if (hp.m5_idx_q_fp8 && rest == "idx_wq_b.weight") return true;
+        if (hp.m5_dense_mxfp8) {
+            for (const char* t : {"gdp_wq.weight", "gdp_wk.weight", "gdp_wv.weight", "gdp_wgate.weight", "gdp_wo.weight",
+                                  "ffn_down_lat.weight", "ffn_up_lat.weight"})
+                if (rest == t) return true;
+        }
         return false;
     };
     auto q8_of = [&](const strata::TensorInfo& ti) -> bool {
@@ -519,10 +529,7 @@ bool Engine::Impl::load_dense(std::string& err) {
     };
     // moex (§76): the head's split (below) - two GPUs, DeepSeek-V4.1, no drafter (or DSpark with opt-in
     // STRATA_DSV41_DRAFT_Q4_HEAD=1); ERNIE-5.5 and Inkling 2 too
-    static const bool dsp_split_head = [] {
-        const char* b = std::getenv("STRATA_DSV41_DRAFT_Q4_HEAD");
-        return b && b[0] == '1';
-    }();
+    const bool dsp_split_head = draft_q4_head_on();
     int64_t head_pct = 0;
     if ((hp.v41 || hp.arch == Arch::ernie || hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5) && stages.size() == 2 &&
         (hp.arch == Arch::inkling2 || hp.arch == Arch::bailingmoe3 || hp.arch == Arch::mistral5 || opt.dspark.empty() || ((hp.v41 || hp.arch == Arch::ernie) && dsp_split_head)) &&
@@ -1691,7 +1698,8 @@ bool Engine::Impl::forward(const int32_t* toks, int T, int64_t pos0, bool keep, 
     if (!g->upload_embd(toks, T, g->cur, pos0)) return fail(err, "token out of range");
     if (eg) {   // DeepSeek-V4.1's engram: the window's rows (the first stage's mapped buffer, as the graphs read them)
         cudaStreamSynchronize(g->s);   // an earlier window's kernels may still read the buffer
-        if (!eg_help_wait(err)) return false;   // (moex, §42: ... and the helper's job, STRATA_DSV41_EG_LATE)
+        std::string ignore;
+        eg_help_wait(ignore);   // (moex, §42: ... and the helper's job, STRATA_DSV41_EG_LATE - done, not its result: the rows are read below)
         eg_note(toks, pos0, T);
         if (!eg_rows(pos0, T, g->eg_win_h, kTmax, 0, err)) return false;
     }
@@ -1890,12 +1898,30 @@ int64_t Engine::Impl::choose_split(const std::vector<int>& devs) {
     // per layer: dense bytes on its GPU, decode state, the expert blob (the routed experts' native format)
     std::vector<uint64_t> dense((size_t) NL + 2, 0), state((size_t) NL + 1, 0), blob((size_t) NL + 1, 0);
     uint64_t head = 0;
+    const bool m5_fp8_est = hp.arch == Arch::mistral5 && hp.m5_dense_mxfp8 &&
+                            !(std::getenv("STRATA_DSV41_DENSE_FP8") && std::getenv("STRATA_DSV41_DENSE_FP8")[0] == '0');
+    auto m5_is_fp8_nm = [&](const std::string& nm) -> bool {
+        if (nm == "nextn.eh_proj.weight") return true;
+        if (nm.rfind("blk.", 0) != 0) return false;
+        const size_t dot = nm.find('.', 4);
+        if (dot == std::string::npos) return false;
+        const std::string rest = nm.substr(dot + 1);
+        for (const char* t : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                              "ffn_up.weight", "ffn_down.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+                              "gdp_wq.weight", "gdp_wk.weight", "gdp_wv.weight", "gdp_wgate.weight", "gdp_wo.weight",
+                              "ffn_down_lat.weight", "ffn_up_lat.weight"})
+            if (rest == t) return true;
+        return hp.m5_idx_q_fp8 && rest == "idx_wq_b.weight";
+    };
     for (size_t sh = 0; sh < gm->size(); ++sh)
         for (const auto& ti : gm->shard(sh).tensors()) {
             const std::string& nm = ti.name;
             if (nm == "token_embd.weight" || (nm.size() > 12 && nm.compare(nm.size() - 12, 12, "_exps.weight") == 0)) continue;
-            uint64_t b = (strata::tensor_payload_bytes(ti) + 255) & ~(uint64_t) 255;
+            const uint64_t fb = strata::tensor_payload_bytes(ti);
+            uint64_t b = (fb + 255) & ~(uint64_t) 255;
             if (router_as_bf16(hp.arch, nm, (int) ti.type)) b = (b / 2 + 255) & ~(uint64_t) 255;
+            else if (m5_fp8_est && (int) ti.type == GGML_TYPE_BF16 && ti.shape.size() >= 2 && ti.shape[0] % 32 == 0 && m5_is_fp8_nm(nm))
+                b = ((fb / 2 + fb / 64) + 255) & ~(uint64_t) 255;
             if (nm.rfind("blk.", 0) == 0) {
                 const int64_t il = std::strtoll(nm.c_str() + 4, nullptr, 10);
                 if (il >= 0 && il < NL) dense[(size_t) il] += b;
@@ -1929,7 +1955,7 @@ int64_t Engine::Impl::choose_split(const std::vector<int>& devs) {
             const strata::TensorInfo* d = gm->find("blk." + std::to_string(il) + ".ffn_down_exps.weight", &sd);
             kc::NativeFmt f;
             std::string ferr;
-            if (u && d && kc::native_fmt_nongated((int) u->type, (int) d->type, hp.ex(), hp.n_ff_exp, hp.m5_relu2_clamp, f, ferr))
+            if (u && d && kc::native_fmt_nongated((int) u->type, (int) d->type, hp.ex(), hp.ff_exp(il), hp.m5_relu2_clamp, f, ferr))
                 blob[(size_t) il] = (f.bytes + 255) & ~(size_t) 255;
             continue;
         }
@@ -1952,7 +1978,10 @@ int64_t Engine::Impl::choose_split(const std::vector<int>& devs) {
         if (hp.arch == Arch::mistral5) {
             const strata::TensorInfo* u = gm->find("blk." + std::to_string(NL) + ".ffn_up_exps.weight", &su);
             const strata::TensorInfo* d = gm->find("blk." + std::to_string(NL) + ".ffn_down_exps.weight", &sd);
-            if (u && d && kc::native_fmt_nongated((int) u->type, (int) d->type, hp.ex(), hp.n_ff_exp, hp.m5_relu2_clamp, f, ferr))
+            int dq_gu = -1, dq_d = -1;   // (made smaller at the load: init_cache)
+            const bool dq = parse_draft_exps_qtype(dq_gu, dq_d, ferr, "STRATA_SSD_DRAFT_EXPS_QTYPE");
+            if (u && d && kc::native_fmt_nongated(dq ? dq_gu : (int) u->type, dq ? dq_d : (int) d->type, hp.ex(), hp.ff_exp(NL),
+                                                  hp.m5_relu2_clamp, f, ferr))
                 head += (uint64_t) NE * ((f.bytes + 255) & ~(size_t) 255);
         } else {
             const strata::TensorInfo* g = gm->find("blk." + std::to_string(NL) + ".ffn_gate_exps.weight", &sg);
@@ -1990,15 +2019,23 @@ int64_t Engine::Impl::choose_split(const std::vector<int>& devs) {
             }
         }
     }
-    if ((hp.v41 && !opt.dspark.empty()) || (hp.arch == Arch::bailingmoe3 && mtp_on)) {
-        // Opt-in Q4_0 draft LM head: account for each GPU's share in auto split (leaves default split byte-identical)
-        const char* q4e = std::getenv("STRATA_DSV41_DRAFT_Q4_HEAD");
-        if (q4e && q4e[0] == '1') {
+    // Mistral 5 with sized slots (Flash): the plan below fills each GPU by the experts' own sizes
+    const bool slot_sized_plan = hp.arch == Arch::mistral5 && ssd_policy::ssd_env_flag("SLOT_SIZES", false);
+    if ((hp.v41 && !opt.dspark.empty()) || (hp.arch == Arch::bailingmoe3 && mtp_on) || (slot_sized_plan && mtp_on)) {
+        // Opt-in Q4_0 draft LM head: account for each GPU's share in auto split (leaves default split byte-identical; Mistral 5
+        // Nano's split leaves it out, as it always has)
+        if (draft_q4_head_on()) {
             const uint64_t q4_row = (uint64_t) (hp.n_embd / 32) * 18;
             const uint64_t q4_tot = (uint64_t) hp.n_vocab * q4_row;
             const char* hs = ssd_policy::ssd_env("HEAD_SPLIT");
-            const int64_t pct = hs && *hs ? std::clamp<int64_t>(std::atoll(hs), 0, 90)
-                                          : (hp.arch == Arch::bailingmoe3 ? 0 : 45);
+            int64_t pct = hs && *hs ? std::clamp<int64_t>(std::atoll(hs), 0, 90)
+                                    : (hp.arch == Arch::bailingmoe3 ? 0 : 45);
+            if (pct > 0) {   // (a split of its own, or none: load_draft_q4_head)
+                const char* ds = ssd_policy::ssd_env("DRAFT_HEAD_SPLIT");
+                const char* du = ssd_policy::ssd_env("DRAFT_HEAD_UNSPLIT");
+                if (du && du[0] == '1') pct = 0;
+                else if (ds && *ds) pct = std::clamp<int64_t>(std::atoll(ds), 1, 99);
+            }
             if (pct > 0 && hp.n_vocab >= 1024) {
                 const int64_t v0 = std::clamp<int64_t>((hp.n_vocab * pct / 100) & ~int64_t(63), 64, hp.n_vocab - 64);
                 head0 += (uint64_t) v0 * q4_row;
@@ -2039,24 +2076,42 @@ int64_t Engine::Impl::choose_split(const std::vector<int>& devs) {
     }
     reset_dev_cache();
     double best_mass = -1.0, all = 0;
-    for (const Hot& h : prof) all += h.c;
+    for (const Hot& h : prof) all += slot_sized_plan ? h.c * (double) blob[(size_t) h.il] : h.c;
     int64_t best = half, best_cap[2] = {0, 0}, half_cap[2] = {0, 0};
     double half_mass = 0;
     for (int64_t K = hp.n_dense + 1; K < NL; ++K) {
         int64_t cap[2];
+        uint64_t room_b[2] = {0, 0};
         for (int i = 0; i < 2; ++i) {
             uint64_t need = i == 1 ? head : head0;
             for (int64_t il = i == 0 ? 0 : K; il < (i == 0 ? K : NL); ++il) need += dense[(size_t) il] + state[(size_t) il];
-            cap[i] = free_b[i] > need ? (int64_t) ((free_b[i] - need) / slot) : 0;
+            room_b[i] = free_b[i] > need ? free_b[i] - need : 0;
+            cap[i] = (int64_t) (room_b[i] / slot);
         }
         double held = 0;
         int64_t used[2] = {0, 0};
+        uint64_t used_b[2] = {0, 0};
+        bool full[2] = {false, false};   // (sized slots end at the first expert that does not fit, as the VRAM tier fills them)
         for (const Hot& h : prof) {
-            if (blob[(size_t) h.il] == 0 || blob[(size_t) h.il] > slot) continue;
+            if (blob[(size_t) h.il] == 0 || (!slot_sized_plan && blob[(size_t) h.il] > slot)) continue;   // (sized slots hold any)
             const int st = h.il < K ? 0 : 1;
-            if (used[st] >= cap[st]) continue;
-            ++used[st];
-            held += h.c;
+            if (slot_sized_plan) {
+                const uint64_t sz = (blob[(size_t) h.il] + kSlotUnit - 1) / kSlotUnit * kSlotUnit;
+                if (full[st] || used_b[st] + sz > room_b[st]) {
+                    full[st] = true;
+                    continue;
+                }
+                used_b[st] += sz;
+                ++used[st];
+            } else {
+                if (used[st] >= cap[st]) continue;
+                ++used[st];
+            }
+            held += slot_sized_plan ? h.c * (double) blob[(size_t) h.il] : h.c;
+        }
+        if (slot_sized_plan) {
+            cap[0] = used[0];
+            cap[1] = used[1];
         }
         if (K == half) {
             half_mass = held;
@@ -2104,7 +2159,8 @@ bool Engine::load(const std::string& gguf, const EngineOptions& o, std::string& 
         const bool has_exps = m.gm->find(l0 + "ffn_gate_exps.weight") != nullptr ||
                               m.gm->find(l0 + "ffn_gate_up_exps.weight") != nullptr ||
                               m.gm->find(l0 + "ffn_up_exps.weight") != nullptr;
-        const bool ssd_family = m.hp.arch == Arch::inkling2 || m.hp.arch == Arch::bailingmoe3 || m.hp.arch == Arch::ernie;
+        const bool ssd_family = m.hp.arch == Arch::inkling2 || m.hp.arch == Arch::bailingmoe3 || m.hp.arch == Arch::ernie ||
+                                m.hp.arch == Arch::mistral5;
         if ((m.hp.v41 || (ssd_family && m.opt.ssd_cache_gib > 0.0 && m.opt.pack.empty())) && m.opt.experts_gguf.empty() && has_exps)
             m.opt.experts_gguf = gguf;
     }
@@ -2371,10 +2427,14 @@ bool Engine::imatrix_write(const std::string& path, std::string& err) const {
             cudaMemcpy(gu.data(), m.imx->gu[(size_t) il], gu.size() * sizeof(float), cudaMemcpyDeviceToHost);
             cudaMemcpy(dn.data(), m.imx->dn[(size_t) il], dn.size() * sizeof(float), cudaMemcpyDeviceToHost);
         }
+        // (a layer whose experts are narrower than the widest - pruned Mistral 5 Flash - has its down sums one expert after another at
+        // its own width, as moe_prompt adds them: each entry filled up with zeros to n_ff)
+        const int64_t nfl = m.hp.is_moe(il) ? m.hp.ff_exp(il) : nf;
+        const std::vector<float> pad((size_t) std::max<int64_t>(0, nf - nfl), 0.0f);
         for (int64_t e = 0; ok && e < E; ++e) {
             const uint32_t c = (uint32_t) std::min<uint64_t>(m.imx->cnt[(size_t) (il * E + e)], 0xFFFFFFFFu);
-            ok = fwrite(gu.data() + e * n, 4, (size_t) n, f) == (size_t) n && fwrite(dn.data() + e * nf, 4, (size_t) nf, f) == (size_t) nf &&
-                 fwrite(&c, 4, 1, f) == 1;
+            ok = fwrite(gu.data() + e * n, 4, (size_t) n, f) == (size_t) n && fwrite(dn.data() + e * nfl, 4, (size_t) nfl, f) == (size_t) nfl &&
+                 fwrite(pad.data(), 4, pad.size(), f) == pad.size() && fwrite(&c, 4, 1, f) == 1;
         }
     }
     m.reset_dev_cache();
@@ -2591,6 +2651,7 @@ bool Engine::argmax_rows(std::vector<int32_t>& out, std::string& err) {
     Stage& g = m.last_stage();
     m.set_dev(g.dev);
     const int T = std::max(1, m.logit_rows);
+    if (m.logits_stale) return m.fail(err, "no logits: the last window's were drawn on each GPU (STRATA_SSD_HEAD_SPLIT_FAST)");
     argmax_w(g.logits, (int) m.hp.n_vocab, g.amax, T, g.s);
     cudaMemcpyAsync(m.h_amax, g.amax, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, g.s);
     if (cudaStreamSynchronize(g.s) != cudaSuccess) return m.fail(err, "argmax failed");
@@ -2604,6 +2665,7 @@ bool Engine::logits(std::vector<float>& out, std::string& err, int row) {
     m.set_dev(g.dev);
     const int T = std::max(1, m.logit_rows);
     if (row < 0) row = T - 1;
+    if (m.logits_stale) return m.fail(err, "no logits: the last window's were drawn on each GPU (STRATA_SSD_HEAD_SPLIT_FAST)");
     out.resize((size_t) m.hp.n_vocab);
     if (cudaMemcpyAsync(out.data(), g.logits + (size_t) row * m.hp.n_vocab, out.size() * sizeof(float),
                         cudaMemcpyDeviceToHost, g.s) != cudaSuccess ||

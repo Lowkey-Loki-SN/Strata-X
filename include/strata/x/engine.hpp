@@ -135,7 +135,13 @@ struct Hparams {
     float m5_max_forget = 0.1f, m5_relu2_clamp = 16.0f, m5_gdp_decay_lb = 0.0f;
     bool m5_bias_on_logits = false, m5_fp8_indexer = true, m5_fp8_kv = true;
     bool m5_mtp_shortcut = false, m5_mtp_fp8_indexer = true, m5_mtp_fp8_kv = false;
+    bool m5_dense_mxfp8 = false;    ///< GDP + latent MoE dense linears are OCP MXFP8-in-BF16 (e.g. Flash MXFP8)
+    bool m5_idx_q_fp8 = true;       ///< idx_wq_b is OCP FP8-in-BF16 (false when quantize_indexer_q_projection=false)
     std::vector<int> m5_ffn_type;   ///< per block (incl. MTP): 0 = none, 1 = dense, 2 = moe
+    std::vector<int64_t> m5_ff_exp_l;   ///< per block (incl. MTP): routed expert width where pruned (empty: uniform n_ff_exp)
+    int64_t ff_exp(int64_t il) const {
+        return (il >= 0 && il < (int64_t) m5_ff_exp_l.size() && m5_ff_exp_l[(size_t) il] > 0) ? m5_ff_exp_l[(size_t) il] : n_ff_exp;
+    }
     bool is_m5_gdp(int64_t il) const { return arch == Arch::mistral5 && il < (int64_t) head_kv.size() && head_kv[(size_t) il] == 0; }
     bool is_m5_mqa(int64_t il) const { return arch == Arch::mistral5 && il < (int64_t) head_kv.size() && head_kv[(size_t) il] != 0; }
     int m5_ffn(int64_t il) const { return (arch == Arch::mistral5 && il < (int64_t) m5_ffn_type.size()) ? m5_ffn_type[(size_t) il] : 0; }

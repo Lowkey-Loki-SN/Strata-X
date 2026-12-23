@@ -158,7 +158,10 @@ void dsv4_lid_scores(const float* iq, const uint16_t* lid_k, const float* w, flo
 bool dsv4_lid_scores_mma(const float* iq, const uint16_t* lid_k, const float* w, float* score, int max_rows, int64_t pos0,
                          int T, void* stream, const int64_t* pos_dev = nullptr, int ratio = 4, bool packed = false,
                          const int32_t* clist = nullptr, const int32_t* ccount = nullptr, int ccap = 0, int cbsize = 0,
-                         int heads = 64, int q_stride_heads = 64);   // moex (DSV41_PLAN §59 P2): 32 = V4.1's heads
+                         int heads = 64, int q_stride_heads = 64,
+                         uint32_t* cand_keys = nullptr, int cand_key_stride = 0, int cand_bsize = 0);
+/// Workspace size (in uint32_t words per token row) for multi-CTA dsv4_lid_select at long context (n_vis > 32768).
+constexpr int kDsv4LidSelWsWords = 16 + 2 * 4096;
 /// Whether dsv4_lid_scores_mma is active on this device (dsv4_mma_supported() and STRATA_DSV4_MMA_LID != 0).
 bool dsv4_lid_mma_on();
 /// Whether the *_mma kernels run here (compute capability 8.0+ and STRATA_DSV4_MMA != 0).
@@ -170,9 +173,10 @@ bool dsv4_mma_supported();
 /// sel: (T, top_k), the rows ASCENDING (the order llama.cpp's masked attention sums them in), then -1 padding; count
 /// (T, may be null) = min(n_vis(t), top_k).  As a set this is llama.cpp's top_k + mask (deepseek4.cpp:673, 679-706).
 /// n_vis(t) = (p + 1 - excl) / ratio (at least 0) for token t at p; moex (ERNIE-5.5): excl = the window its DSA layers
-/// attend apart (0: V4's and V4.1's, unchanged).
+/// attend apart (0: V4's and V4.1's, unchanged).  Optional `ws` (T * kDsv4LidSelWsWords uint32s) enables bit-exact
+/// multi-CTA compaction across SMs when n_vis > 32768 (with a host position: up to where its one threshold usually holds).
 void dsv4_lid_select(const float* score, int max_rows, int top_k, int32_t* sel, int32_t* count, int64_t pos0, int T,
-                     void* stream, const int64_t* pos_dev = nullptr, int ratio = 4, int excl = 0);
+                     void* stream, const int64_t* pos_dev = nullptr, int ratio = 4, int excl = 0, uint32_t* ws = nullptr);
 
 /// dsv4_lid_select for scores that count only inside listed blocks (DeepSeek-V4.1's index sources after its candidates'
 /// source): the rows dsv4_lid_select picks once every row outside the blocks is -inf, in the same order, read from the listed
@@ -217,6 +221,9 @@ void dsv4_attn(const float* q, const uint16_t* raw, int raw_rows, const uint16_t
 /// moex: STRATA_DSV41_ATTN_PF's choice for this process (1 on, 0 off, -1 the environment's / the default: on for packed
 /// compressed rows) - a tool's A/B
 void dsv4_attn_pf_set(int on);
+/// moex: STRATA_DSV41_ATTN_RAW_SHARE's choice for this process (1 on, 0 off, -1 the environment's / the default, on): two
+/// tokens of a window without compressed rows share one read of their raw rows, the same bits - a test's A/B
+void dsv4_attn_raw_share_set(int on);
 bool dsv4_attn_mma(const float* q, const uint16_t* raw, int raw_rows, const uint16_t* comp, int ratio, const int32_t* sel,
                    int top_k, const float* sinks, float scale, float* out, float* scratch, int64_t pos0, int T, void* stream,
                    const int64_t* pos_dev = nullptr, int noncausal = 0, bool packed = false);

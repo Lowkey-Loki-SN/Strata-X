@@ -65,9 +65,12 @@ public:
         uint8_t* fix_buf = nullptr;   ///< 512 bytes, 4096-aligned (std::aligned_alloc; freed with the request)
         ~Request() { std::free(fix_buf); }
         std::atomic<int> cls{0};
-        std::atomic<uint32_t> pending{0};   // pieces not yet read
+        std::atomic<uint32_t> pending{0};     // pieces not yet read
+        std::atomic<uint32_t> p1_pending{0};  // Phase-1 (gate+up) pieces not yet read
+        uint64_t cut = 0;                     // where Phase 1 ends in a single-extent request (4 KiB aligned; 0: no Phase 1)
         std::atomic<bool> cancelled{false};
         std::atomic<int> error{0};
+        std::atomic<bool> p1_done{false};     // Phase-1 (gate+up) bytes landed in dst; without a Phase 1: set with done
         std::atomic<bool> done{false};
     };
     using Handle = std::shared_ptr<Request>;
@@ -84,16 +87,23 @@ public:
     }
 
     // offset, length and dst must be 4 KiB aligned (O_DIRECT).
-    Handle submit(int fd, uint64_t offset, uint64_t length, uint8_t* dst, IoClass cls) {
+    // p1_bytes > 0: the pieces of [0, p1_bytes), rounded up to 4 KiB, are cut from the rest, and p1_done signals once they have
+    // landed; 0: the pieces of a plain read, and p1_done comes with done (never before the bytes are there).
+    Handle submit(int fd, uint64_t offset, uint64_t length, uint8_t* dst, IoClass cls, uint64_t p1_bytes = 0) {
         if ((offset | length | reinterpret_cast<uintptr_t>(dst)) & 4095) throw std::invalid_argument("unaligned read");
         auto r = std::make_shared<Request>();
         r->fd = fd; r->offset = offset; r->length = length; r->dst = dst; r->cls = int(cls);
-        const uint32_t n = uint32_t((length + piece_ - 1) / piece_);
+        const uint64_t cut = std::min<uint64_t>((p1_bytes + 4095) & ~uint64_t(4095), length);
+        r->cut = cut;
+        const uint32_t p1_n = uint32_t((cut + piece_ - 1) / piece_);
+        const uint32_t n = p1_n + uint32_t((length - cut + piece_ - 1) / piece_);
         r->pending = n;
-        if (n == 0) { r->done = true; return r; }
+        r->p1_pending = p1_n;
+        if (n == 0) { r->p1_done = true; r->done = true; return r; }
         {
             std::lock_guard<std::mutex> g(mu_);
-            for (uint32_t i = 0; i < n; ++i) q_[int(cls)].push_back({r, uint64_t(i) * piece_});
+            for (uint64_t off = 0; off < cut; off += piece_) q_[int(cls)].push_back({r, off | kP1Bit});
+            for (uint64_t off = cut; off < length; off += piece_) q_[int(cls)].push_back({r, off});
         }
         cv_.notify_all();
         return r;
@@ -102,16 +112,19 @@ public:
     // moex (the GGUF set): several extents of one file as one request (a GGUF expert's gate, up and down slices, each into
     // its place in the record's slot), done when all are read; `fix` (optional): its segment is a 512-byte sector read into
     // the request's own buffer, whose bytes [skip, skip + len) then go to fix.dst.  Offsets and lengths: multiples of 512;
-    // the destinations' alignment: the caller's check (the device's dma_alignment)
-    Handle submit(int fd, const Seg* segs, int nseg, const Fix* fix, IoClass cls) {
+    // the destinations' alignment: the caller's check (the device's dma_alignment).
+    // p1_segs > 0 marks segments [0, p1_segs) (gate+up) so p1_done signals once they land while down finishes reading.
+    Handle submit(int fd, const Seg* segs, int nseg, const Fix* fix, IoClass cls, int p1_segs = 0) {
         if (nseg < 1 || nseg > kMaxSegs) throw std::invalid_argument("ExpertIo: segments");
         auto r = std::make_shared<Request>();
         r->fd = fd; r->cls = int(cls); r->nseg = nseg;
-        uint32_t n = 0;
+        uint32_t n = 0, p1_n = 0;
         for (int s = 0; s < nseg; ++s) {
             r->seg[s] = segs[s];
             if ((segs[s].offset | segs[s].length) & 511) throw std::invalid_argument("unaligned read");
-            n += uint32_t((segs[s].length + piece_ - 1) / piece_);
+            const uint32_t np = uint32_t((segs[s].length + piece_ - 1) / piece_);
+            n += np;
+            if (s < p1_segs) p1_n += np;
         }
         if (fix && fix->seg >= 0) {
             if (fix->seg >= nseg || segs[fix->seg].length != 512 || fix->skip + fix->len > 512) throw std::invalid_argument("ExpertIo: fix");
@@ -121,11 +134,15 @@ public:
             r->seg[fix->seg].dst = r->fix_buf;
         }
         r->pending = n;
-        if (n == 0) { r->done = true; return r; }
+        r->p1_pending = p1_n;
+        if (n == 0) { r->p1_done = true; r->done = true; return r; }
         {
             std::lock_guard<std::mutex> g(mu_);
-            for (int s = 0; s < nseg; ++s)
-                for (uint64_t at = 0; at < segs[s].length; at += piece_) q_[int(cls)].push_back({r, (uint64_t(s) << kSegShift) | at});
+            for (int s = 0; s < nseg; ++s) {
+                const uint64_t tag = (s < p1_segs) ? kP1Bit : 0;
+                for (uint64_t at = 0; at < segs[s].length; at += piece_)
+                    q_[int(cls)].push_back({r, (uint64_t(s) << kSegShift) | at | tag});
+            }
         }
         cv_.notify_all();
         return r;
@@ -170,6 +187,30 @@ public:
         return hit;
     }
 
+    // Block until at least one handle in hs[0..n) is done OR (if !p1_started[i]) has Phase-1 (gate+up) ready.  A request with a
+    // failed piece is ready only when it is done: its caller has nothing to start before that (it would ask again at once).
+    size_t wait_any_ready(const Handle* hs, const uint8_t* p1_started, size_t n) {
+        if (n == 0) return 0;
+        auto ready = [&](size_t i) {
+            return !hs[i] || hs[i]->done.load(std::memory_order_acquire) ||
+                   (!p1_started[i] && hs[i]->p1_done.load(std::memory_order_acquire) &&
+                    hs[i]->error.load(std::memory_order_acquire) == 0);
+        };
+        for (size_t i = 0; i < n; ++i)
+            if (ready(i)) return i;
+        std::unique_lock<std::mutex> g(done_mu_);
+        size_t hit = n;
+        done_cv_.wait(g, [&] {
+            for (size_t i = 0; i < n; ++i)
+                if (ready(i)) {
+                    hit = i;
+                    return true;
+                }
+            return false;
+        });
+        return hit;
+    }
+
     static int open_direct(const std::string& path) {
         const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
         if (fd < 0) throw std::runtime_error("open " + path + ": " + std::strerror(errno));
@@ -203,15 +244,17 @@ private:
                 }
                 if (stop_ && !p.req) return;
             }
-            const bool spec = p.at & kSpecBit;
+            const bool spec = (p.at & kSpecBit) != 0;
+            const bool p1 = (p.at & kP1Bit) != 0;
             const int si = r_seg(p);   // moex: a multi-extent request's segment (-1: the single extent)
-            const uint64_t at = p.at & ~kSpecBit & kOffMask;
+            const uint64_t at = p.at & kOffMask;
             Request& r = *p.req;
             if (!r.cancelled.load(std::memory_order_relaxed)) {
                 const uint64_t base = si < 0 ? r.offset : r.seg[si].offset;
                 uint8_t* const dst = si < 0 ? r.dst : r.seg[si].dst;
                 const int fd = si >= 0 && r.seg[si].fd >= 0 ? r.seg[si].fd : r.fd;
-                const uint64_t len = std::min<uint64_t>(piece_, (si < 0 ? r.length : r.seg[si].length) - at);
+                const uint64_t end = si >= 0 ? r.seg[si].length : at < r.cut ? r.cut : r.length;   // (no piece crosses the cut)
+                const uint64_t len = std::min<uint64_t>(piece_, end - at);
                 const uint64_t call = g_ ? std::min<uint64_t>(len, g_->call_bytes()) : len;   // the guard's floor: 128 KB
                 uint64_t got = 0;
                 while (got < len) {
@@ -233,18 +276,26 @@ private:
                 if (g_) --running_;
             }
             cv_.notify_one();
-            if (r.pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                { std::lock_guard<std::mutex> g(done_mu_); r.done.store(true, std::memory_order_release); }
+            const bool p1_last = p1 && r.p1_pending.fetch_sub(1, std::memory_order_acq_rel) == 1;
+            const bool all_last = r.pending.fetch_sub(1, std::memory_order_acq_rel) == 1;
+            if (p1_last || all_last) {
+                {
+                    std::lock_guard<std::mutex> g(done_mu_);
+                    if (p1_last || all_last) r.p1_done.store(true, std::memory_order_release);
+                    if (all_last) r.done.store(true, std::memory_order_release);
+                }
                 done_cv_.notify_all();
             }
         }
     }
 
     static constexpr uint64_t kSpecBit = 1ull << 63;
+    static constexpr uint64_t kP1Bit   = 1ull << 62;
+    static constexpr uint64_t kFlagBits = kSpecBit | kP1Bit;
     // moex: a multi-extent request's piece carries its segment in bits 56..58 (a piece offset stays far below 2^56)
     static constexpr int kSegShift = 56;
     static constexpr uint64_t kOffMask = (1ull << kSegShift) - 1;
-    static int r_seg(const Piece& p) { return p.req->nseg ? int(((p.at & ~kSpecBit) >> kSegShift) & 7) : -1; }
+    static int r_seg(const Piece& p) { return p.req->nseg ? int(((p.at & ~kFlagBits) >> kSegShift) & 7) : -1; }
     const uint64_t piece_;
     const int spec_cap_;
     DriveGuard* const g_ = DriveGuard::get();   ///< moex (§18): the drive guard, or null

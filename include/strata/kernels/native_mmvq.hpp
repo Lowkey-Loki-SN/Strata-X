@@ -141,9 +141,9 @@ void native_mmvq_grouped(int ggml_type, const uint8_t* slot_base, std::size_t sl
 /// per group with zero shared-memory barriers.
 /// Buffer contract: grp_slot >= n_pairs, grp_cnt >= n_pairs, grp_pairs >= 8 * n_pairs, max_groups = n_pairs (callers
 /// should fall back to native_mmvq_grouped when n_pairs > 128).
-/// Rounding: bitwise equal to native_mmvq_grouped on IQ formats (routed to iq_mmvq_grouped_coalesced); on K/Q/FP4
-/// formats, one warp per row accumulates in a different order than the 4-warp grouped kernel whenever a row exceeds
-/// one pass (n_in > 2048 for Q4_0/Q5_0/IQ4_NL/MXFP4/Q2_K..Q5_K, > 1024 for Q8_0/Q6_K, > 4096 for IQ4_XS/NVFP4/Q2_0).
+/// Rounding: bitwise equal to native_mmvq_grouped on the IQ1 to IQ3 formats (routed to iq_mmvq_grouped_coalesced;
+/// mmvq_grouped_parity compares all of them but IQ1_M); on the others (K, Q and FP4 formats, IQ4_XS, IQ4_NL) one warp per row accumulates in a different order than the 4-warp
+/// grouped kernel, and the last bits can differ at any width.
 bool native_mmvq_grouped_coalesced_built() noexcept;
 void native_mmvq_coalesce_slots(const int32_t* slot, int n_pairs, int32_t* grp_slot, int32_t* grp_cnt,
                                 int32_t* grp_pairs, void* stream);

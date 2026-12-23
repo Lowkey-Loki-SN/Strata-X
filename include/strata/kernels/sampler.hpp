@@ -53,6 +53,21 @@ struct SamplerParams {
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
 
+/// moex: whether a row's pick can be taken part by part (sample_shard_best): greedy, or the whole vocabulary at a temperature
+/// with nothing cut; no penalties and no bias (neither is a function of one part's logits alone here).
+inline bool shard_best_ok(const SamplerParams& p) {
+    const bool pen = p.penalty_last_n > 0 && (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f);
+    if (p.logit_bias != nullptr || pen) return false;
+    return p.greedy || p.temperature <= 0.0f || (p.full_vocab && p.top_p >= 1.0f && p.min_p <= 0.0f);
+}
+/// moex: the best token of each row among the ids [id_off, id_off + n_shard), whose logits `logits` (n_tokens, n_shard) holds -
+/// one part of a head split over two GPUs.  `out_best` (device or mapped memory) gets 4 int32 a row: the score's two halves
+/// (a double: the logit when greedy, else sample_tokens' Gumbel-max value of that token id), the id, and 1 if a logit was not
+/// finite.  The larger score of the parts, the lower id at a tie, is sample_tokens' pick over the whole row.  Only for the
+/// parameters shard_best_ok takes.
+void sample_shard_best(const float* logits, int n_tokens, int n_shard, int id_off, int n_vocab,
+                       const SamplerParams& p, int32_t* out_best, void* stream);
+
 // The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (sm_90+, CUDA; S19): the same token as
 // sample_tokens' one-block argmax, which takes it unless STRATA_ARGMAX_MULTI=0.  False (nothing launched) where it
 // cannot run: HIP, a card or a build below sm_90.  Device pointers; capturable.
@@ -71,7 +86,10 @@ void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapp
 // `*params`, the penalty window ring[cap + j - h, cap + j), Philox counter coupled_draft_counter(step_rec[0]).
 // `sub_to_id` / `id_to_sub` map the draft head's subset to token ids and back (null: the whole vocabulary,
 // `id_vocab` ids).  Writes the token id to *out_id, its probability under the final distribution to *out_prob, and
-// the id to ring[cap + j].
+// the id to ring[cap + j].  (moex, opt-in STRATA_SPEC_COUPLED_FULL=1: a target that samples the whole vocabulary - full_vocab,
+// top_p 1, min_p 0 - draws its draft from all of it, so that probability is over every token; by default the draft is from the 64
+// best and the probability over them, a little higher.  What reads it - --spec-min-p, the cost gate - sees the smaller number;
+// the tokens a request gets do not depend on it.)
 void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                           const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                           void* scratch, int32_t* out_id, float* out_prob, void* stream);

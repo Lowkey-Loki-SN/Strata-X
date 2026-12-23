@@ -3,7 +3,9 @@
 //
 // The references below are transcriptions of glm_ref.cpp's functions, not calls into it: this test must build
 // without ggml.  Tolerances are relative L2 over each output; integer outputs (expert ids, cells) must agree as sets.
+#include "strata/x/bailingmoe3_kernels.hpp"
 #include "strata/x/kernels.hpp"
+#include "strata/kernels/glu_act.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 
@@ -44,7 +46,10 @@ struct Dev {
     explicit Dev(size_t n_) : n(n_) { CK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T))); }
     Dev(const std::vector<T>& v) : Dev(v.size()) { up(v); }
     ~Dev() { cudaFree(p); }
-    void up(const std::vector<T>& v) { CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); }
+    void up(const std::vector<T>& v) {
+        CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+        CK(cudaStreamSynchronize(nullptr));   // (a pageable copy can return before its last piece has landed: the tests launch on
+    }                                         // streams of their own, which do not wait for it)
     std::vector<T> down(size_t m = 0) const {
         std::vector<T> v(m ? m : n);
         CK(cudaDeviceSynchronize());
@@ -1773,6 +1778,57 @@ void test_dspark_bf16_kernels() {
 
 }  // namespace
 
+/// The prompt MoE's SwiGLU and MMQ quantisation in one launch (swiglu_clamp_quant_mmq) against the two launches it stands for,
+/// byte for byte: the three block layouts, whole and part 512-value rows, rows a float4 load cannot take, both clamps (the
+/// product's and Ling-3's, on the SiLU), ERNIE-5.5's SiTU-GLU, zero blocks, products under and near FP32's smallest normal
+/// number
+void test_swiglu_quant() {
+    namespace mmq = strata::prefill::mmq;
+    int cases = 0, bad = 0;
+    for (const int type : {39 /* MXFP4: D4 */, 12 /* Q4_K: DS4 */, 10 /* Q2_K: D2S6 */})
+        for (const int nf : {512, 1536, 2816, 3072, 1000})
+            for (const int extra : {0, 512, 2}) {
+                const int rows = 7, ld = 2 * nf + extra;
+                auto gu = randn((size_t) rows * ld, 3.0f);
+                for (int r = 0; r < rows; ++r)
+                    for (int i = 0; i < nf; ++i) {
+                        float &a = gu[(size_t) r * ld + i], &b = gu[(size_t) r * ld + nf + i];
+                        const int bl = r * 97 + i / 32;
+                        if (bl % 7 == 3) b = 0.0f;                                       // an all-zero block
+                        else if (bl % 11 == 5) b = std::ldexp(b, -128), a = std::fabs(a);   // denormal products
+                        else if (bl % 13 == 6) b = std::ldexp(b, -126), a = std::fabs(a);   // ... and around the smallest normal
+                        else if (bl % 17 == 8) b = std::ldexp(b, 30);
+                        else if (bl % 5 == 2 && i % 32 != 9) b = 0.0f;                   // one value alone in its block
+                    }
+                Dev<float> src(gu);
+                for (const float limit : {0.0f, 10.0f, strata::kernels::kSituGlu})
+                    for (const bool post : {false, true}) {
+                        const size_t qb = mmq::q8_bytes(rows, nf);
+                        Dev<float> tmp(gu);
+                        Dev<uint8_t> f(qb), w(qb);
+                        CK(cudaMemset(f.p, 0x5A, qb));
+                        CK(cudaMemset(w.p, 0x5A, qb));
+                        const bool took = g::swiglu_clamp_quant_mmq(src.p, ld, f.p, type, rows, nf, limit, post, nullptr);
+                        if (post && limit > 0.0f) g::bailingmoe3_swiglu_clamp_inplace(tmp.p, rows, nf, limit, nullptr, ld);
+                        else g::swiglu_clamp_inplace(tmp.p, rows, nf, limit, nullptr, ld);
+                        // (mmq::quantize reads four floats at a time: the rows of a stride that is no multiple of 4 come packed)
+                        const bool packed = ld % 4 != 0;
+                        Dev<float> pk(packed ? (size_t) rows * nf : 1);
+                        if (packed)
+                            CK(cudaMemcpy2D(pk.p, (size_t) nf * 4, tmp.p, (size_t) ld * 4, (size_t) nf * 4, (size_t) rows, cudaMemcpyDeviceToDevice));
+                        mmq::quantize(packed ? pk.p : tmp.p, nullptr, w.p, type, nf, packed ? nf : ld, rows, nullptr);
+                        const auto vf = f.down(), vw = w.down();
+                        size_t n = 0;
+                        for (size_t i = 0; i < qb; ++i) n += vf[i] != vw[i];
+                        ++cases;
+                        if ((!took || n) && ++bad <= 8)
+                            printf("  swiglu_clamp_quant_mmq type %d nf %d ld %d limit %g clamp on %s: %zu of %zu bytes differ%s\n", type, nf, ld,
+                                   limit, post ? "the SiLU" : "the product", n, qb, took ? "" : " (not taken)");
+                    }
+            }
+    report_bool("SwiGLU + MMQ quantise, 1 launch = 2", bad == 0, "(" + std::to_string(cases) + " cases, " + std::to_string(bad) + " differ)");
+}
+
 int main() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -1825,6 +1881,11 @@ int main() {
         printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (const char* only = std::getenv("STRATA_X_PARITY_ONLY"); only && std::string(only) == "swiglu_quant") {
+        test_swiglu_quant();
+        printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (const char* only = std::getenv("STRATA_X_PARITY_ONLY"); only && std::string(only) == "dspark_bf16") {
         test_dspark_bf16_kernels();
         printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
@@ -1847,6 +1908,7 @@ int main() {
     test_gqa_shared();
     test_split3();
     test_dspark_bf16_kernels();
+    test_swiglu_quant();
     printf("%s: %d failure(s)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }
